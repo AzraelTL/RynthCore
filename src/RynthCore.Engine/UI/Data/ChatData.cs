@@ -20,10 +20,12 @@
 //    Copy  it to a tab as well (it stays where it was),
 //    Hide  it everywhere, or
 //    Colour it only,
-//  and it can colour the whole line or just the matched text. Order: top to
-//  bottom. Copy rules add up; the first matching Move or Hide decides and
-//  stops the routing. The first matching line colour wins; matched-text
-//  colours add up, a higher rule winning where two overlap.
+//  and it can colour the whole line, just the matched text, or (2026-11-01)
+//  highlight the line with a band behind it. Order: top to bottom. Copy rules
+//  add up; the first matching Move or Hide decides and stops the routing. The
+//  first matching line colour wins, and so does the first matching highlight
+//  (on its own: a line can have both); matched-text colours add up, a higher
+//  rule winning where two overlap.
 //
 //  Threads: rules are evaluated ONLY on the pump (ChatSource) - each new line
 //  once, and every kept line again when the rules change (in 8 ms slices, newest
@@ -76,6 +78,10 @@ internal sealed unsafe class ChatSource : UiSource<ChatLine[]>
     // RynthChat 0.3.0+: how many lines its ring keeps. Null for an older plugin (it keeps 500).
     private delegate* unmanaged[Cdecl]<int, int> _setCapacity;
     private int _sentCapacity;
+    // RynthChat 0.4.0+: how many player lines its ring keeps past that. Null for an older plugin.
+    private delegate* unmanaged[Cdecl]<int, int> _setPlayerCapacity;
+    private bool _playerCapacityMissing;
+    private int _sentPlayerCapacity;
     private ulong _sinceSeq;
     private long _nextId = 1;
     private bool _boundLogged;
@@ -118,14 +124,15 @@ internal sealed unsafe class ChatSource : UiSource<ChatLine[]>
             ChatModel.SendLinePtr = PluginExportBinder.Resolve("RynthChat", "RynthChatSendLine");
         ChatModel.PluginBound = _get != null;
         int maxLines = ChatModel.HistoryLines;
-        if (_get != null) SyncPluginCapacity(maxLines);
+        int playerLines = ChatModel.PlayerHistoryLines;
+        if (_get != null) SyncPluginCapacity(maxLines, playerLines);
         ChatModel.PumpLog(null);
 
         // The rules (or the name mentions look for) changed: route the kept lines again.
         long version = ChatModel.FiltersVersion;
         string name = ChatModel.PumpCharacterName();
         ChatRouter router = ChatModel.PumpRouter(name);
-        TrimToLength(maxLines);
+        TrimToLength(maxLines, playerLines);
         if (version != _routedVersion || name != _routedName)
         {
             _routedVersion = version;
@@ -158,15 +165,24 @@ internal sealed unsafe class ChatSource : UiSource<ChatLine[]>
         }
 
         var added = new List<ChatLine>(dtos.Length);
+        long now = Environment.TickCount64;
         foreach (RynthChatLineDto dto in dtos)
         {
             if (dto.Seq <= _sinceSeq) continue;
             _sinceSeq = dto.Seq;
+            // An NPC's tell is told from a player's by AC's name link, so before the links go.
+            bool npcTell = ChatPlayerText.IsNpcTell(dto.Type, dto.Text);
             string text = StripAcLinks(dto.Text ?? "", out string? linkedName);
+            // A plugin's own colour for it (ChatOwnColors), matched by the text as AC printed it,
+            // and its own colour runs (offsets into that text: kept only while it's unchanged).
+            uint? ownArgb = ChatOwnColors.Lines.Take(dto.Text, dto.Type, Environment.TickCount64, out ChatSpan[]? ownSpans);
             var line = new ChatLine(_nextId++, dto.Ts ?? "", dto.Chan ?? "Other", dto.Type,
-                                    dto.Sender is { Length: > 0 } s ? StripAcLinks(s, out _) : linkedName, text)
+                                    dto.Sender is { Length: > 0 } s ? StripAcLinks(s, out _) : linkedName, text, npcTell)
             {
                 Seq = dto.Seq,
+                OwnArgb = ownArgb,
+                OwnSpans = ChatOwnColors.ArrivedSpans(ownSpans, dto.Text, text),
+                ArrivedMs = now,
             };
             line.Route = router.Evaluate(line, null);
             if (line.Route.Mention) ChatModel.PumpMentionSound();
@@ -179,7 +195,13 @@ internal sealed unsafe class ChatSource : UiSource<ChatLine[]>
         }
 
         ChatLine[] old = Current?.Value ?? Array.Empty<ChatLine>();
-        Publish(ChatHistory.Merge(old, added, maxLines));
+        // "Collapse repeated lines": a line again within seconds replaces its earlier copy, with a count
+        // (ChatRepeats). Only the scrollback: the chat log and the Discord relay get every arrival.
+        IReadOnlyList<ChatLine> publish = added;
+        if (ChatModel.CollapseRepeats)
+            (old, publish) = ChatRepeats.Fold(old, added);
+        // Player chat outlasts the rest (ChatHistory.MergeKeep, "Player chat history").
+        Publish(ChatHistory.MergeKeep(old, publish, maxLines, playerLines, IsPlayerLine));
         ChatModel.PumpLog(added);
         RelayRead(added);
     }
@@ -225,16 +247,37 @@ internal sealed unsafe class ChatSource : UiSource<ChatLine[]>
         return lo - 1;
     }
 
-    /// <summary>The setting was lowered: drop the oldest kept lines now, not only when new ones arrive.</summary>
-    private void TrimToLength(int maxLines)
+    private static readonly Func<ChatLine, bool> IsPlayerLine = l => l.IsPlayerChat;
+
+    /// <summary>A setting was lowered: drop the oldest kept lines now, not only when new ones arrive.</summary>
+    private void TrimToLength(int maxLines, int playerLines)
     {
         ChatLine[]? kept = Current?.Value;
-        if (kept != null && ChatHistory.Trim(kept, maxLines) is { } trimmed) Publish(trimmed);
+        if (kept != null && ChatHistory.TrimKeep(kept, maxLines, playerLines, IsPlayerLine) is { } trimmed) Publish(trimmed);
     }
 
-    /// <summary>Tells RynthChat (0.3.0+) the history length once it's bound and whenever the setting moves.</summary>
-    private void SyncPluginCapacity(int maxLines)
+    /// <summary>
+    /// Tells RynthChat (0.3.0+) the history length once it's bound and whenever the setting moves,
+    /// and (0.4.0+, RynthChatSetPlayerCapacity) how many player lines its ring keeps past that.
+    /// </summary>
+    private void SyncPluginCapacity(int maxLines, int playerLines)
     {
+        if (_setPlayerCapacity == null && !_playerCapacityMissing)
+        {
+            _setPlayerCapacity = (delegate* unmanaged[Cdecl]<int, int>)PluginExportBinder.Resolve("RynthChat", "RynthChatSetPlayerCapacity");
+            // An older RynthChat: its ring keeps only the history length, so player lines older than
+            // that are gone after a reload, or after the chat was closed for a while.
+            _playerCapacityMissing = _setPlayerCapacity == null;
+        }
+        if (_setPlayerCapacity != null && _sentPlayerCapacity != playerLines)
+        {
+            int kept = _setPlayerCapacity(playerLines);
+            if (kept > 0)
+            {
+                _sentPlayerCapacity = playerLines;
+                RynthLog.UI($"ChatSource: RynthChat keeps {kept} player lines (player chat history {playerLines}).");
+            }
+        }
         if (_setCapacity == null)
         {
             _setCapacity = (delegate* unmanaged[Cdecl]<int, int>)PluginExportBinder.Resolve("RynthChat", "RynthChatSetCapacity");
@@ -337,6 +380,9 @@ internal sealed unsafe class ChatSource : UiSource<ChatLine[]>
         _get = null;
         _setCapacity = null;
         _sentCapacity = 0;
+        _setPlayerCapacity = null;
+        _playerCapacityMissing = false;
+        _sentPlayerCapacity = 0;
         _sinceSeq = 0;
         Discord.ChatDiscord.PumpSourceReset();
         ChatModel.SendLinePtr = IntPtr.Zero;
@@ -354,9 +400,10 @@ internal static class ChatModel
     /// settings), else the built-in one (ChatLineColors.BuiltInTabArgb).</summary>
     public static uint ChannelArgb(string chan) => ChatLineColors.TabArgb(chan);
 
-    /// <summary>The line's colour: a rule's line colour, else the colour set for its kind
-    /// (say, fellowship, [General]...), else its channel's. 0xAARRGGBB.</summary>
-    public static uint LineArgb(ChatLine line) => ChatLineColors.Resolve(line.Route.LineArgb, line.ColorKind, line.Channel);
+    /// <summary>The line's colour: a rule's line colour, else the one its plugin asked for, else
+    /// the colour set for its kind (say, fellowship, [General]...), else its channel's. 0xAARRGGBB.</summary>
+    public static uint LineArgb(ChatLine line) =>
+        ChatLineColors.ResolveLine(line.Route.LineArgb, line.OwnArgb, line.ColorKind, line.Channel, line.ChatType);
 
     /// <summary>
     /// What a rule's "When" can be: (stored value, label). Channel tabs, then
@@ -366,7 +413,8 @@ internal static class ChatModel
     {
         ("", "Any line"),
         ("chan:Chat", "Chat tab (say, tells, allegiance, fellowship)"),
-        ("chan:Channels", "Channels tab (General, Trade, LFG...)"),
+        // Lines filed under Channels; the tab also shows the rest of player chat (ChatPlayerText).
+        ("chan:Channels", "Channel lines (General, Trade, LFG...)"),
         ("chan:System", "System tab"),
         ("chan:Combat", "Combat tab (combat and magic)"),
         ("chan:Rynth", "Rynth tab (plugin output)"),
@@ -429,6 +477,21 @@ internal static class ChatModel
     public static volatile int HistoryLines = ChatHistory.DefaultLines;
     /// <summary>The tabs in a row across the top (wrapping), as before 2026-10-09, instead of the channels drawer.</summary>
     public static volatile bool TabsAcross;
+    /// <summary>Damage lines shortened and coloured by element in the chat window ("→ Drudge 120 fire";
+    /// ChatCompact). Display only: rules, copy-as-AC-printed, the log and plugins keep the game's line. Off by default.</summary>
+    public static volatile bool CompactCombat;
+    /// <summary>A line that comes again within seconds replaces its earlier copy with a "×N" count and a
+    /// short flash, instead of piling up (ChatRepeats; never player chat). On by default.</summary>
+    public static volatile bool CollapseRepeats = true;
+
+    /// <summary>Turns compact combat lines on or off: every chat window lays its lines out again.</summary>
+    public static void SetCompactCombat(bool on)
+    {
+        if (CompactCombat == on) return;
+        CompactCombat = on;
+        BumpRoutes();
+        SaveSettings();
+    }
 
     public static void SetHistoryLines(int lines)
     {
@@ -438,10 +501,64 @@ internal static class ChatModel
         SaveSettings();
     }
 
+    /// <summary>How many player lines (ChatPlayerText) the scrollback keeps past "Chat history"
+    /// (ChatHistory.MergeKeep; "Player chat history" in the gear menu, 2026-11-22).</summary>
+    public static volatile int PlayerHistoryLines = ChatHistory.DefaultPlayerLines;
+    /// <summary>The Channels tab shows every player line (tells, say, fellowship, allegiance...),
+    /// not only the General / Trade / LFG channels (2026-11-22; on unless turned off).</summary>
+    public static volatile bool ChannelsAllPlayerChat = true;
+
+    public static void SetPlayerHistoryLines(int lines)
+    {
+        lines = ChatHistory.ClampPlayer(lines);
+        if (lines == PlayerHistoryLines) return;
+        PlayerHistoryLines = lines;
+        SaveSettings();
+    }
+
+    public static void SetChannelsAllPlayerChat(bool on)
+    {
+        if (on == ChannelsAllPlayerChat) return;
+        ChannelsAllPlayerChat = on;
+        BumpRoutes();   // what the Channels tab shows changed: the faces rebuild and recount
+        SaveSettings();
+    }
+
     public static void SetCtrlGatedClickThrough(bool on)
     {
         CtrlGatedClickThrough = on;
         AvaloniaOverlay.ChatCtrlGatedClickThrough = on;
+        SaveSettings();
+    }
+
+    /// <summary>The chat windows in Minimal mode (ChatMinimal; keys "Chat", "Chat 2".."), replaced, never changed in place.</summary>
+    private static string[] _minimalWindows = Array.Empty<string>();
+
+    /// <summary>The chat windows in Minimal mode now. Any thread.</summary>
+    public static string[] MinimalWindows => Volatile.Read(ref _minimalWindows);
+
+    /// <summary>True when the chat window <paramref name="key"/> is in Minimal mode. Any thread; cheap (read every frame).</summary>
+    public static bool IsMinimal(string key)
+    {
+        string[] set = Volatile.Read(ref _minimalWindows);
+        return set.Length != 0 && ChatMinimal.IsOn(set, key);
+    }
+
+    /// <summary>Minimal mode on or off for one chat window; saved. Any thread.</summary>
+    public static void SetMinimal(string key, bool on)
+    {
+        string[] now = Volatile.Read(ref _minimalWindows), next = ChatMinimal.With(now, key, on);
+        if (next.AsSpan().SequenceEqual(now)) return;
+        Volatile.Write(ref _minimalWindows, next);
+        SaveSettings();
+    }
+
+    /// <summary>Minimal mode on or off for every chat window; saved. Any thread.</summary>
+    public static void SetMinimalAll(bool on)
+    {
+        string[] now = Volatile.Read(ref _minimalWindows), next = ChatMinimal.WithAll(on);
+        if (next.AsSpan().SequenceEqual(now)) return;
+        Volatile.Write(ref _minimalWindows, next);
         SaveSettings();
     }
 
@@ -682,6 +799,8 @@ internal static class ChatModel
             if (string.Equals(preset.Tab, tab, StringComparison.OrdinalIgnoreCase))
                 preset.Tab = newName;
         if (string.Equals(ActiveChannel, tab, StringComparison.OrdinalIgnoreCase)) ActiveChannel = newName;
+        // The extra chat windows showing it follow (their tabs are saved in the panel layout).
+        RynthCore.Engine.ImGuiBackend.Panels.ChatWindowFace.OnTabRenamed(tab, newName);
         FiltersChanged();
         return true;
     }
@@ -704,7 +823,8 @@ internal static class ChatModel
     }
 
     /// <summary>Is the line shown under <paramref name="tab"/> (rules applied, no search)?</summary>
-    public static bool LineInTab(ChatLine line, string tab) => line.Route.ShowsIn(tab, line.Channel);
+    public static bool LineInTab(ChatLine line, string tab) =>
+        line.Route.ShowsIn(tab, line.Channel, line.IsPlayerChat && ChannelsAllPlayerChat);
 
     public static bool LineVisible(ChatLine line, string tab, string search) =>
         LineInTab(line, tab)
@@ -866,7 +986,8 @@ internal static class ChatModel
             _ => "move",
         },
         When = f.When.Length > 0 ? f.When : null,
-        ColorMode = f.ColorMode switch { ChatColorMode.Line => "line", ChatColorMode.Match => "match", _ => null },
+        // "highlight" since 2026-11-01; an older RynthCore reads it as no colour (ChatColorModes.Parse).
+        ColorMode = ChatColorModes.ToJson(f.ColorMode),
         // Kept while the rule is set to "No colour" too, so switching colour back on
         // after a relaunch finds the colour that was picked.
         Color = f.ColorMode != ChatColorMode.None || f.ColorArgb != ChatFilterRule.DefaultColor ? FormatColor(f.ColorArgb) : null,
@@ -897,12 +1018,7 @@ internal static class ChatModel
                 _ => tab.Length == 0 ? ChatRuleAction.Hide : ChatRuleAction.Move,
             },
             When = f.When ?? "",
-            ColorMode = (f.ColorMode ?? "").ToLowerInvariant() switch
-            {
-                "line" => ChatColorMode.Line,
-                "match" or "text" => ChatColorMode.Match,
-                _ => ChatColorMode.None,
-            },
+            ColorMode = ChatColorModes.Parse(f.ColorMode),
             ColorArgb = ParseColor(f.Color) ?? ChatFilterRule.DefaultColor,
             // Absent (every file before 2026-10-05): Regex, as those rules always were.
             Mode = ChatRuleMatching.Parse(f.Mode),
@@ -948,15 +1064,95 @@ internal static class ChatModel
         ChatHooks.ChatPanelShown = n > 0;
         if (n == 0 && Win32Backend.ChatCaptureActive)
         {
-            // Abandon a half-typed line rather than keep swallowing keys for a closed panel.
+            // Stop swallowing keys for a closed panel; the half-typed line stays, as after Escape.
             Win32Backend.ChatCaptureActive = false;
-            SetInput("", 0, null);
         }
+    }
+
+    // ── Chat target (the menu left of the input line; ChatTalkTargets.cs) ──
+
+    // RynthChat's own choice, not the client's talk focus: RynthChat sends each line with an explicit
+    // command, so the client's value isn't needed, and setting it behind the hidden retail chat would
+    // leave that box's menu showing something else. Not saved: it starts at All with each login.
+    private static int _talkTarget = (int)TalkTarget.All;
+    private static TalkState _talkState = TalkState.Unknown;
+    private static long _nextTalkPollMs;
+    private static string _talkLogged = "";
+
+    /// <summary>Who plain words typed in RynthChat go to. Any thread.</summary>
+    public static TalkTarget TalkTarget => (TalkTarget)Volatile.Read(ref _talkTarget);
+
+    /// <summary>What can be picked, at most 250 ms old while the chat is open. Any thread.</summary>
+    public static TalkState TalkState => Volatile.Read(ref _talkState);
+
+    /// <summary>A row of the target menu was clicked. Any thread.</summary>
+    public static void PickTalkTarget(TalkTarget target)
+    {
+        if (!ChatTalkTargets.IsEnabled(target, TalkState)) return;
+        if (target == TalkTarget.Squelch) Win32Backend.RequestSquelchSelected();
+        else Volatile.Write(ref _talkTarget, (int)target);
+    }
+
+    public static void ResetTalkTarget()
+    {
+        Volatile.Write(ref _talkTarget, (int)TalkTarget.All);
+        Volatile.Write(ref _talkState, TalkState.Unknown);
+    }
+
+    /// <summary>MainThreadSnapshots, AC's main thread: 4 times a second while the chat is open.</summary>
+    internal static void PollTalkState()
+    {
+        if (!ChatHooks.ChatPanelShown) return;
+        long now = Environment.TickCount64;
+        if (now < _nextTalkPollMs) return;
+        _nextTalkPollMs = now + 250;
+        TalkState state = ReadTalkState();
+        TalkTarget keep = ChatTalkTargets.Keep(TalkTarget, state, Win32Backend.ChatCaptureActive || InputText.Length > 0);
+        if (keep != TalkTarget) Volatile.Write(ref _talkTarget, (int)keep);
+    }
+
+    private static TalkState ReadTalkState()
+    {
+        TalkState old = TalkState;
+        bool known = ClientTalkFocus.TryRead(out uint mask, out uint focus);
+        string name = "";
+        bool player = false;
+        if (LoginLifecycleHooks.HasObservedLoginComplete && TryGetSelectedTellName(out string selected))
+        {
+            name = selected.Trim();
+            // The client's own test for a player's id (HearDirectSpeech).
+            player = SelectedTargetHooks.ReadCurrentSelectedId() is >= 0x50000001 and <= 0x6FFFFFFF;
+        }
+        if (old.Known == known && old.Mask == mask && old.ClientFocus == focus
+            && old.SelectedIsPlayer == player && old.SelectedName == name) return old;
+        var state = new TalkState(known, mask, focus, name, player);
+        Volatile.Write(ref _talkState, state);
+        return state;
+    }
+
+    /// <summary>The target menu opened: one log line with the client's values, when they changed since the last.</summary>
+    public static void NoteTalkMenuOpened()
+    {
+        string line = ChatTalkTargets.Describe(TalkState);
+        if (Interlocked.Exchange(ref _talkLogged, line) != line)
+            RynthLog.UI($"ChatTalkTargets: {line}");
+    }
+
+    /// <summary>
+    /// The menu's Squelch: "/squelch name" in the input line, for the player to send with Enter
+    /// (it is kept by the server, so a click alone doesn't do it). AC's main thread.
+    /// </summary>
+    private static void BeginSquelchSelected()
+    {
+        TalkState state = ReadTalkState();
+        if (!ChatTalkTargets.IsEnabled(TalkTarget.Squelch, state)) return;
+        AddHistory(_input.Text);   // a half-typed line: Up brings it back
+        BeginLine($"/squelch {state.SelectedName}");
     }
 
     // ── Input line (AC's main thread: the WndProc hook) ──────────────────
 
-    private sealed record InputState(string Text, int Cursor, string? Hint);
+    private sealed record InputState(string Text, int Cursor, string? Hint, int Anchor = -1);
     private static InputState _input = new("", 0, null);
     private static readonly List<string> History = new();
     private static int _historyIndex = -1;
@@ -967,18 +1163,32 @@ internal static class ChatModel
     public static int InputCursor => Volatile.Read(ref _input).Cursor;
     /// <summary>Shown in the empty input box instead of the usual hint (e.g. "select an NPC first").</summary>
     public static string? InputHint => Volatile.Read(ref _input).Hint;
+    /// <summary>
+    /// The line, caret and selected range as one snapshot, for the panels that draw it (the
+    /// range is read with its own text, never torn from it). Report R-20261208-173730-db55.
+    /// </summary>
+    public static ChatInputLine InputLine
+    {
+        get { InputState s = Volatile.Read(ref _input); return new ChatInputLine(s.Text, s.Cursor, s.Anchor); }
+    }
     public static long InputVersion => Interlocked.Read(ref _inputVersion);
 
     /// <summary>Raised on AC's main thread after the input line changes.</summary>
     public static event Action? InputChanged;
 
-    private static void SetInput(string text, int cursor, string? hint)
+    private static void SetInput(string text, int cursor, string? hint, int anchor = -1)
     {
-        Volatile.Write(ref _input, new InputState(text, Math.Clamp(cursor, 0, text.Length), hint));
+        Volatile.Write(ref _input, new InputState(text, Math.Clamp(cursor, 0, text.Length), hint,
+            anchor < 0 ? -1 : Math.Clamp(anchor, 0, text.Length)));
         Interlocked.Increment(ref _inputVersion);
         try { InputChanged?.Invoke(); }
         catch (Exception ex) { RynthLog.UI($"ChatModel: InputChanged handler threw {ex.GetType().Name}: {ex.Message}"); }
     }
+
+    /// <summary>The line as ChatInputLine edits it (the selected range included).</summary>
+    private static ChatInputLine Line => InputLine;
+
+    private static void SetLine(ChatInputLine line) => SetInput(line.Text, line.Cursor, null, line.Anchor);
 
     /// <summary>Clicking the input box starts typing, like Enter. AC's main thread.</summary>
     public static void BeginTyping()
@@ -995,29 +1205,26 @@ internal static class ChatModel
         _inputInstalled = true;
         Win32Backend.OnChatCaptureActivated = OnActivated;
         Win32Backend.OnChatTellSelected = () => BeginTellToSelected();
+        Win32Backend.OnChatSquelchSelected = BeginSquelchSelected;
         Win32Backend.OnChatChar = c =>
         {
             // Ctrl+Backspace arrives as WM_CHAR 0x7F (DEL): it used to go into the line
             // as an invisible character and be sent with it.
             if (c == (char)0x7F) return;
-            InputState s = _input;
             _historyIndex = -1;
-            SetInput(s.Text[..s.Cursor] + c + s.Text[s.Cursor..], s.Cursor + 1, null);
+            SetLine(Line.Type(c));
         };
-        Win32Backend.OnChatBackspace = () =>
-        {
-            InputState s = _input;
-            if (s.Cursor > 0) SetInput(s.Text[..(s.Cursor - 1)] + s.Text[s.Cursor..], s.Cursor - 1, null);
-        };
-        Win32Backend.OnChatDelete = () =>
-        {
-            InputState s = _input;
-            if (s.Cursor < s.Text.Length) SetInput(s.Text[..s.Cursor] + s.Text[(s.Cursor + 1)..], s.Cursor, null);
-        };
-        Win32Backend.OnChatLeft = () => { InputState s = _input; SetInput(s.Text, s.Cursor - 1, null); };
-        Win32Backend.OnChatRight = () => { InputState s = _input; SetInput(s.Text, s.Cursor + 1, null); };
-        Win32Backend.OnChatHome = () => SetInput(_input.Text, 0, null);
-        Win32Backend.OnChatEnd = () => SetInput(_input.Text, _input.Text.Length, null);
+        // Text-box editing (ChatInputLine, report R-20261208-173730-db55): Shift with a caret key
+        // selects, Ctrl moves (or with Backspace / Delete deletes) a word, and Backspace / Delete
+        // take the selected range; a plain caret key drops the selection.
+        Win32Backend.OnChatBackspace = ctrl => SetLine(Line.Backspace(ctrl));
+        Win32Backend.OnChatDelete = ctrl => SetLine(Line.Delete(ctrl));
+        Win32Backend.OnChatLeft = (shift, ctrl) => SetLine(Line.Left(shift, ctrl));
+        Win32Backend.OnChatRight = (shift, ctrl) => SetLine(Line.Right(shift, ctrl));
+        Win32Backend.OnChatHome = shift => SetLine(Line.Home(shift));
+        Win32Backend.OnChatEnd = shift => SetLine(Line.End(shift));
+        // Ctrl+A selects the whole line, as AC's own chat box does (report R-20261127-191107-edb8).
+        Win32Backend.OnChatSelectAll = () => SetLine(Line.SelectAll());
         Win32Backend.OnChatUp = () =>
         {
             if (History.Count == 0) return;
@@ -1033,39 +1240,50 @@ internal static class ChatModel
             else { _historyIndex = -1; text = ""; }
             SetInput(text, text.Length, null);
         };
-        // The line has no selection: copy and cut take all of it, paste goes in at the caret.
+        // Copy and cut take the selected range, or all of the line with nothing selected; paste
+        // goes in at the caret or replaces the range. (Ctrl+C copies the chat's selected text
+        // instead when there is some.)
         Win32Backend.OnChatPaste = () =>
         {
-            InputState s = _input;
-            string text = ChatInputPaste.Insert(s.Text, s.Cursor, GetClipboardText(), out int cursor);
-            if (ReferenceEquals(text, s.Text)) return;
+            ChatInputLine before = Line, after = before.Paste(GetClipboardText());
+            if (after == before) return;
             _historyIndex = -1;
-            SetInput(text, cursor, null);
+            SetLine(after);
         };
+        // Text selected in a chat window wins over the input line (ChatView.CopyActiveSelection).
+        Win32Backend.OnChatSelectionCopy = RynthCore.Engine.ImGuiBackend.Panels.ChatView.CopyActiveSelection;
         Win32Backend.OnChatCopy = () =>
         {
-            string text = _input.Text;
+            string text = Line.CopyText;
             if (text.Length > 0) SetClipboardText(text);
         };
         Win32Backend.OnChatCut = () =>
         {
-            string text = _input.Text;
+            ChatInputLine after = Line.Cut(out string text);
             if (text.Length == 0 || !SetClipboardText(text)) return;
             _historyIndex = -1;
-            SetInput("", 0, null);
+            SetLine(after);
         };
         Win32Backend.OnChatSend = OnSend;
+        // Escape leaves the line, as retail's chat does: the half-typed text stays in the box
+        // (it used to be erased), and Enter or a click on the box carries on typing it.
         Win32Backend.OnChatCancel = () =>
         {
             _historyIndex = -1;
-            SetInput("", 0, null);
+            InputState s = _input;
+            SetInput(s.Text, s.Cursor, null);
         };
     }
 
+    /// <summary>
+    /// Typing starts again (Enter, or a click on the box): the text left there by Escape is
+    /// kept, with the caret at its end. A sent line was already cleared by OnSend.
+    /// </summary>
     private static void OnActivated()
     {
         _historyIndex = -1;
-        SetInput("", 0, null);
+        string text = _input.Text;
+        SetInput(text, text.Length, null);
     }
 
     /// <summary>
@@ -1085,12 +1303,25 @@ internal static class ChatModel
     }
 
     /// <summary>Starts "/tell &lt;name&gt;, " and keeps typing. AC's main thread.</summary>
-    private static void BeginTellTo(string name)
+    private static void BeginTellTo(string name) => BeginLine($"/tell {name}, ");
+
+    /// <summary>Puts <paramref name="text"/> in the input line and keeps typing. AC's main thread.</summary>
+    private static void BeginLine(string text)
     {
-        string text = $"/tell {name}, ";
         _historyIndex = -1;
         Win32Backend.ChatCaptureActive = true;   // keys now go to this line
         SetInput(text, text.Length, null);
+    }
+
+    /// <summary>
+    /// A click on a name in a chat window: "/tell name, " in the input line, ready to type. It never
+    /// sends. A line already half typed goes to the history (Up brings it back). AC's main thread.
+    /// </summary>
+    public static void StartTell(string name)
+    {
+        if (!ChatHooks.RynthChatOwnsChat) return;   // no input line to fill
+        AddHistory(_input.Text);
+        BeginTellTo(name);
     }
 
     private static void AddHistory(string text)
@@ -1132,12 +1363,30 @@ internal static class ChatModel
                 return;
             }
         }
+        // Plain words go to the target picked in the menu; the history keeps them as typed.
+        TalkTarget target = TalkTarget;
+        if (!ChatTalkTargets.TryRoute(text, target, target == TalkTarget.All ? TalkState : ReadTalkState(), out string routed))
+        {
+            // It can't be used any more (left the fellowship, nobody selected). Not said aloud: the
+            // line stays, the target goes back to All, and Enter again says it.
+            Volatile.Write(ref _talkTarget, (int)TalkTarget.All);
+            BeginLine(text);
+            AcMainThreadQueue.EnqueueWriteToChat($"[RynthCore] Not sent: \"{ChatTalkTargets.Label(target)}\" isn't available now. The chat target is back to Chat to All; press Enter to say the line, or pick another target.", 1);
+            return;
+        }
         AddHistory(text);
         SetInput("", 0, null);
+        text = routed;
         IntPtr send = SendLinePtr;
         if (text.Length == 0 || send == IntPtr.Zero) return;
         IntPtr ptr = Marshal.StringToHGlobalAnsi(text);
-        try { ((delegate* unmanaged[Cdecl]<IntPtr, void>)send)(ptr); }
+        // RynthChat sends the line through Host.InvokeChatParser, on this thread: an engine /rc
+        // command in it is the player's, so it answers in chat (RynthCoreChatCommands.PlayerLine).
+        try
+        {
+            using (RynthCoreChatCommands.PlayerLine())
+                ((delegate* unmanaged[Cdecl]<IntPtr, void>)send)(ptr);
+        }
         finally { Marshal.FreeHGlobal(ptr); }
     }
 
@@ -1324,6 +1573,8 @@ internal static class ChatModel
     // rynthchat_settings.v1.bak, and the next save writes version 2.
     // "lineColors" (2026-10-08, ChatLineColors) is written only once a colour
     // is set, so it needs no version bump: a file without it loads as before.
+    // "colorMode": "highlight" (2026-11-01) needs none either: "colorMode" is a
+    // string, and a RynthCore without it reads an unknown value as no colour.
 
     public const int SettingsVersion = 2;
     private static readonly object SaveLock = new();
@@ -1346,6 +1597,17 @@ internal static class ChatModel
     // last write, so its own saves don't count as a change.
     private static readonly SharedFileWatch SettingsWatch = new(pollMs: 2000);
 
+    // A client could still save before it saw another client's change (chat window closed, so it
+    // never polled; or the change under 2 s old) and write its stale rules back over it. A save
+    // now merges with the file (ChatSettingsMerge) against the text this client's settings in
+    // memory come from: its last load, or its own last write.
+    private static string? _baseJson;
+    // A save that took in another client's settings: applied here on the pump thread at the next
+    // poll, unless this client asked for a newer save since (that one merges again).
+    private sealed record PendingReload(string Json, long SaveSeq);
+    private static PendingReload? _pendingReload;
+    private static long _saveSeq;
+
     /// <summary>
     /// Pump thread (ChatSource.Poll): reloads the settings when another client saved the file.
     /// Rules, standard filters, tabs and display options follow; this client's selected tab stays.
@@ -1353,6 +1615,12 @@ internal static class ChatModel
     internal static void PollSettingsFile()
     {
         if (Volatile.Read(ref _settingsLoaded) == 0) return;
+        PendingReload? merged = Interlocked.Exchange(ref _pendingReload, null);
+        if (merged != null && merged.SaveSeq == Interlocked.Read(ref _saveSeq))
+        {
+            RynthLog.UI("ChatModel: a save took in another client's chat settings; applying them here too.");
+            LoadSettings(merged.Json, reload: true);
+        }
         try
         {
             string? json = SettingsWatch.Changed(Environment.TickCount64, SettingsPath);   // null: nobody else saved
@@ -1413,8 +1681,15 @@ internal static class ChatModel
             MentionSound = dto.MentionSound;
             MentionWords = dto.MentionWords ?? "";
             HistoryLines = ChatHistory.Clamp(dto.HistoryLines ?? 0);   // absent before 2026-10-11: the default
+            PlayerHistoryLines = ChatHistory.ClampPlayer(dto.PlayerHistoryLines ?? 0);   // absent before 2026-11-22: the default
+            ChannelsAllPlayerChat = dto.ChannelsAllPlayerChat ?? true;   // absent (and while on): on
             TabsAcross = dto.TabsAcross ?? false;   // absent before 2026-10-20 (and while off): the drawer
+            CollapseRepeats = dto.CollapseRepeats ?? true;   // absent before 2026-12-11 (and while on): on
+            bool compact = dto.CompactCombat ?? false;   // absent before 2026-12-11 (and while off): off
+            if (compact != CompactCombat) { CompactCombat = compact; BumpRoutes(); }
+            Volatile.Write(ref _minimalWindows, ChatMinimal.Normalize(dto.MinimalWindows));   // absent before 2026-11-28 (and while none is): off
             ChatLineColors.Load(dto.LineColors);   // absent before 2026-10-08: nothing set
+            ChatLineColors.RetailColors = dto.RetailColors ?? true;   // absent before 2026-10-28 (and while on): on
 
             var tabs = new List<string>();
             foreach (string t in dto.CustomTabs ?? Array.Empty<string>())
@@ -1456,6 +1731,7 @@ internal static class ChatModel
                 ActiveChannel = dto.ActiveChannel;
             else if (reload && !AllTabs().Contains(ActiveChannel, StringComparer.OrdinalIgnoreCase))
                 ActiveChannel = "All";   // the tab this client was on was removed elsewhere
+            Volatile.Write(ref _baseJson, json);
         }
         catch (Exception ex) when (reload)
         {
@@ -1502,8 +1778,14 @@ internal static class ChatModel
             MentionWords = MentionWords,
             // Left out at the default, so a file follows the default if it ever changes.
             HistoryLines = HistoryLines == ChatHistory.DefaultLines ? null : HistoryLines,
+            PlayerHistoryLines = PlayerHistoryLines == ChatHistory.DefaultPlayerLines ? null : PlayerHistoryLines,
+            ChannelsAllPlayerChat = ChannelsAllPlayerChat ? null : false,   // left out while on (the default)
             TabsAcross = TabsAcross ? true : null,
+            CompactCombat = CompactCombat ? true : null,   // left out while off (the default)
+            CollapseRepeats = CollapseRepeats ? null : false,   // left out while on (the default)
+            MinimalWindows = MinimalWindows.Length == 0 ? null : MinimalWindows,   // left out while none is
             LineColors = ChatLineColors.ToJson(),   // null (left out) until a colour is set
+            RetailColors = ChatLineColors.RetailColors ? null : false,   // left out while on (the default)
             CustomTabs = Volatile.Read(ref _customTabs),
             Filters = Filters.Select(ToDto).ToArray(),
             // Only presets the user touched: new presets in later builds start off.
@@ -1512,6 +1794,10 @@ internal static class ChatModel
                 .Select(p => new RynthChatPresetDto { Id = p.Id, Enabled = p.Enabled, Tab = p.Tab.Length > 0 ? p.Tab : null })
                 .ToArray(),
         };
+        // The base goes with these settings, not the write: a reload of another client's file between
+        // here and the write must not make these (older) settings look current.
+        string? baseJson = Volatile.Read(ref _baseJson);
+        long seq = Interlocked.Increment(ref _saveSeq);
         UiBackgroundWriter.Enqueue("persist chat settings", () =>
         {
             lock (SaveLock)
@@ -1524,11 +1810,18 @@ internal static class ChatModel
                 string tmp = $"{path}.{Environment.ProcessId}.tmp";   // every client shares the file
                 try
                 {
-                    string json = JsonSerializer.Serialize(dto, RynthChatJsonContext.Default.RynthChatSettingsDto);
+                    string mine = JsonSerializer.Serialize(dto, RynthChatJsonContext.Default.RynthChatSettingsDto);
+                    string json = MergeWithFile(path, mine, baseJson);
                     // Before the swap: PollSettingsFile must see this text as ours, not another client's.
                     SettingsWatch.Saved(json);
                     File.WriteAllText(tmp, json);
                     File.Move(tmp, path, overwrite: true);
+                    // This client's own settings written as they are: they are the base now. A merge:
+                    // memory lacks the other client's part until PollSettingsFile applies it.
+                    if (string.Equals(json, mine, StringComparison.Ordinal))
+                        Volatile.Write(ref _baseJson, json);
+                    else
+                        Volatile.Write(ref _pendingReload, new PendingReload(json, seq));
                 }
                 catch
                 {
@@ -1537,5 +1830,31 @@ internal static class ChatModel
                 }
             }
         });
+    }
+
+    /// <summary>
+    /// Writer thread, under SaveLock: <paramref name="mine"/>, or a merge with the file when another
+    /// client saved it after <paramref name="baseJson"/> (ChatSettingsMerge). A file that can't be read,
+    /// or a merge that doesn't load back as settings, leaves <paramref name="mine"/>.
+    /// </summary>
+    private static string MergeWithFile(string path, string mine, string? baseJson)
+    {
+        if (baseJson == null || !File.Exists(path)) return mine;
+        string theirs;
+        try { theirs = File.ReadAllText(path); }
+        catch (Exception ex)
+        {
+            RynthLog.UI($"ChatModel: couldn't read the settings before saving ({ex.GetType().Name}); saving this client's.");
+            return mine;
+        }
+        string merged = ChatSettingsMerge.Merge(baseJson, mine, theirs);
+        if (string.Equals(merged, mine, StringComparison.Ordinal)) return mine;
+        try
+        {
+            if (JsonSerializer.Deserialize(merged, RynthChatJsonContext.Default.RynthChatSettingsDto) == null) return mine;
+        }
+        catch (JsonException) { return mine; }
+        RynthLog.UI("ChatModel: another client changed the chat settings since this one read them; saved this client's change on top of theirs.");
+        return merged;
     }
 }

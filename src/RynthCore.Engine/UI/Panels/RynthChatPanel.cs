@@ -21,6 +21,7 @@ using System.Collections.Generic;
 using System.Linq;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Presenters;
 using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Layout;
@@ -176,10 +177,87 @@ internal static class RynthChatPanel
         };
         ToolTip.SetTip(tellButton, "Select an NPC or player in the game, then click to start /tell <name>, — or type /tell and press Enter.");
         tellButton.Click += (_, _) => Win32Backend.RequestTellSelected();
-        var inputRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
+        // The chat target (retail's talk focus menu; ChatTalkTargets.cs). The menu is an overlay in
+        // the panel, like the settings, not a popup window of its own.
+        var targetButton = new Button
+        {
+            FontSize = 10,
+            Height = 22,
+            Padding = new Thickness(6, 0),
+            Margin = new Thickness(2, 1, 0, 1),
+            VerticalContentAlignment = VerticalAlignment.Center,
+            Background = new SolidColorBrush(Color.FromArgb(0xFF, 0x0E, 0x2E, 0x3A)),
+        };
+        ToolTip.SetTip(targetButton, "Chat target: lines you type here without a command go to it. Click to change.");
+        var targetGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,Auto") };
+        var targetMenu = new Border
+        {
+            IsVisible           = false,
+            Background          = new SolidColorBrush(Color.FromArgb(0xF2, 0x06, 0x0C, 0x14)),
+            BorderBrush         = new SolidColorBrush(Color.FromArgb(0xFF, 0x26, 0x4C, 0x59)),
+            BorderThickness     = new Thickness(1),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment   = VerticalAlignment.Bottom,
+            Margin              = new Thickness(2, 0, 0, 26),
+            Padding             = new Thickness(4),
+            Child               = targetGrid,
+        };
+        var targetItems = new Dictionary<TalkTarget, Button>();
+        void AddTarget(TalkTarget t, int row, int column)
+        {
+            var item = new Button
+            {
+                Content = ChatTalkTargets.Label(t),
+                FontSize = 10,
+                Padding = new Thickness(6, 2),
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Left,
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+            };
+            item.Click += (_, _) =>
+            {
+                ChatModel.PickTalkTarget(t);
+                targetMenu.IsVisible = false;
+                ShowTarget();
+            };
+            Grid.SetRow(item, row);
+            Grid.SetColumn(item, column);
+            targetGrid.Children.Add(item);
+            targetItems[t] = item;
+        }
+        for (int i = 0; i < ChatTalkTargets.Rows.Length; i++)
+        {
+            targetGrid.RowDefinitions.Add(new RowDefinition(GridLength.Auto));
+            AddTarget(ChatTalkTargets.Rows[i].Left, i, 0);
+            AddTarget(ChatTalkTargets.Rows[i].Right, i, 1);
+        }
+        void ShowTarget()
+        {
+            TalkTarget current = ChatModel.TalkTarget;
+            targetButton.Content = ChatTalkTargets.ShortLabel(current);
+            targetButton.Foreground = current == TalkTarget.All ? Brushes.White : Brushes.Gold;
+        }
+        targetButton.Click += (_, _) =>
+        {
+            if (targetMenu.IsVisible) { targetMenu.IsVisible = false; return; }
+            ChatModel.NoteTalkMenuOpened();
+            TalkState state = ChatModel.TalkState;
+            foreach ((TalkTarget t, Button item) in targetItems)
+            {
+                item.IsEnabled = ChatTalkTargets.IsEnabled(t, state);
+                item.Foreground = !item.IsEnabled ? Brushes.Gray : t == ChatModel.TalkTarget ? Brushes.Gold : Brushes.White;
+            }
+            targetMenu.IsVisible = true;
+        };
+        ShowTarget();
+
+        var inputRow = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto") };
+        inputRow.Children.Add(targetButton);
         inputRow.Children.Add(chatInputBox);
         inputRow.Children.Add(tellButton);
-        Grid.SetColumn(tellButton, 1);
+        Grid.SetColumn(chatInputBox, 1);
+        Grid.SetColumn(tellButton, 2);
 
         // ── Main layout ────────────────────────────────────────────────
         var mainLayout = new DockPanel
@@ -399,6 +477,7 @@ internal static class RynthChatPanel
         root.Children.Add(mainLayout);
         root.Children.Add(settingsOverlay);
         root.Children.Add(newTabOverlay);
+        root.Children.Add(targetMenu);
         root.Children.Add(flashLabel);
 
         // ── Helpers ────────────────────────────────────────────────────
@@ -614,9 +693,24 @@ internal static class RynthChatPanel
 
         void ShowInput()
         {
-            string text = ChatModel.InputText;
+            ChatInputLine line = ChatModel.InputLine;
+            string text = line.Text;
             chatInputBox.Text = text;
-            chatInputBox.CaretIndex = Math.Min(ChatModel.InputCursor, text.Length);
+            chatInputBox.CaretIndex = Math.Min(line.Cursor, text.Length);
+            // The selected range (Ctrl+A, or Shift with a caret key: report R-20261208-173730-db55),
+            // anchor first so the caret stays at the moving end. The keys never reach the box, so
+            // it is usually unfocused: Avalonia's TextBox turns its presenter's selection highlight
+            // off when it loses focus (a click on the box gives it focus), so it is turned back on
+            // here, or the range would be selected but not drawn.
+            if (line.HasSelection)
+            {
+                int anchor = line.Cursor == line.SelectionEnd ? line.SelectionStart : line.SelectionEnd;
+                chatInputBox.SelectionStart = anchor;
+                chatInputBox.SelectionEnd = Math.Min(line.Cursor, text.Length);
+                if (chatInputBox.GetVisualDescendants().OfType<TextPresenter>().FirstOrDefault() is { } presenter)
+                    presenter.ShowSelectionHighlight = true;
+            }
+            else chatInputBox.ClearSelection();
             chatInputBox.Watermark = ChatModel.InputHint ?? defaultWatermark;
             chatInputBox.BorderBrush = Win32Backend.ChatCaptureActive ? activeBorderBrush : defaultBorderBrush;
         }
@@ -628,6 +722,7 @@ internal static class RynthChatPanel
         timer.Tick += (_, _) =>
         {
             statusLabel.Text = ChatModel.PluginBound ? "" : "Plugin not bound";
+            ShowTarget();
 
             long filtersVersion = ChatModel.ViewVersion;
             string current = ChatModel.CurrentTab();

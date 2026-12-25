@@ -8,6 +8,7 @@ namespace RynthCore.Engine.Compatibility;
 /// <summary>
 /// Reads the current account name via Client::GetInstance() + Client::GetAccountName().
 /// Captures the world/server name by hooking ECM_Login::SendNotice_WorldName (cdecl),
+/// or reads the client's own copy (ClientWorldName) when it was announced before that,
 /// with a fallback to the launcher's per-process JSON context file.
 ///
 /// Client::GetInstance() — static cdecl, Map: 000104C0 → live VA: 0x004114C0
@@ -74,8 +75,10 @@ internal static class AccountHooks
     private static SendNoticeWorldNameDelegate?  _originalSendNoticeWorldName;
     private static SendNoticeWorldNameDelegate?  _sendNoticeWorldNameDetour;
     private static string? _cachedAccountName;
-    private static string? _cachedWorldName;
-    private static volatile string? _announcedWorldName;
+    // An engine hot reload starts these empty, and the server does not announce the world again:
+    // the name the last generation captured is taken back from the process environment.
+    private static string? _cachedWorldName = WorldNameCarry.Read();
+    private static volatile string? _announcedWorldName = WorldNameCarry.Read();
 
     public static bool IsInitialized     { get; private set; }
     public static bool WorldHookInstalled { get; private set; }
@@ -153,8 +156,7 @@ internal static class AccountHooks
                         string? name = Marshal.PtrToStringAnsi(bufferPtr + PStringBufferDataOffset, len - 1);
                         if (!string.IsNullOrEmpty(name))
                         {
-                            _cachedWorldName = name;
-                            _announcedWorldName = name;
+                            KeepWorldName(name);
                             RynthLog.Verbose($"Compat: world name captured - \"{name}\".");
                         }
                     }
@@ -171,9 +173,37 @@ internal static class AccountHooks
         return result;
     }
 
+    private static void KeepWorldName(string name)
+    {
+        _cachedWorldName = name;
+        _announcedWorldName = name;
+        WorldNameCarry.Store(name);
+    }
+
+    private static long _nextWorldNameReadMs;
+
     /// <summary>
-    /// The world name the server itself announced at login (the SendNotice_WorldName hook),
-    /// or null. Unlike TryGetWorldName it never falls back to the launcher's profile name,
+    /// Main thread only. The announcement came before the hook was in: the name is taken from the client, which
+    /// keeps it (ClientWorldName). At most every 250 ms until there is one; a single null check after that.
+    /// </summary>
+    private static void ReadWorldNameFromClient()
+    {
+        if (_announcedWorldName != null || _getClientInstance == null || !MainThreadGuard.IsOnMainThread())
+            return;
+        long now = Environment.TickCount64;
+        if (now < _nextWorldNameReadMs)
+            return;
+        _nextWorldNameReadMs = now + 250;
+        string? name = ClientWorldName.Read(_getClientInstance(), IsReadable);
+        if (name == null)
+            return;
+        KeepWorldName(name);
+        RynthLog.Compat($"AccountHooks: the server had said its name (\"{name}\") before the world-name hook was in; read from the client.");
+    }
+
+    /// <summary>
+    /// The world name the server itself announced at login (the SendNotice_WorldName hook,
+    /// or the client's own copy when the hook was too late), or null. Unlike TryGetWorldName it never falls back to the launcher's profile name,
     /// which the player chose (ServerInfo's detection wants what the server said). Any thread.
     /// </summary>
     public static string? AnnouncedWorldName => _announcedWorldName;
@@ -208,10 +238,12 @@ internal static class AccountHooks
     /// <summary>
     /// Main thread only (MainThreadSnapshots.Tick, and the end of the
     /// SendNotice_WorldName detour). Fills the account-name cache while it is cold,
-    /// at most every 500 ms; a single null check once it is warm.
+    /// at most every 500 ms; a single null check once it is warm. The world name too,
+    /// when its announcement was missed.
     /// </summary>
     internal static void WarmFromMainThread()
     {
+        try { ReadWorldNameFromClient(); } catch { }
         if (Volatile.Read(ref _cachedAccountName) != null || !MainThreadGuard.IsOnMainThread())
             return;
         long now = Environment.TickCount64;
@@ -269,8 +301,9 @@ internal static class AccountHooks
 
     /// <summary>
     /// Returns the world/server name. Populated by the ECM_Login::SendNotice_WorldName hook
-    /// when the server announces it during login. Falls back to the RynthCore launcher's
-    /// per-process JSON context file if the hook hasn't fired yet.
+    /// when the server announces it during login (kept across an engine hot reload, see
+    /// WorldNameCarry), or from the client's own copy when that was before the hook. Falls back to the RynthCore launcher's per-process JSON context file
+    /// if the hook hasn't fired yet in this client.
     /// </summary>
     public static bool TryGetWorldName(out string name)
     {

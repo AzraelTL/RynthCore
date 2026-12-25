@@ -68,6 +68,8 @@ internal static class HotkeyService
     private static string _captureNote = string.Empty;
 
     private static HotkeyGate _lastGate = HotkeyGate.Fire;
+    private const long HeldBackLogMs = 2000;
+    private static long _lastHeldLogAt;
     private static readonly uint OurPid = (uint)Environment.ProcessId;
 
     // The ILT section's panels are offered only where the bar shows its ILT button.
@@ -159,6 +161,9 @@ internal static class HotkeyService
         Commit(Current with { Bindings = list });
         return true;
     }
+
+    /// <summary>All the bindings at once (AcKeymapLive: a key taken for a shortcut slot comes off the others).</summary>
+    public static void SetAll(List<HotkeyBinding> bindings) => Commit(Current with { Bindings = new List<HotkeyBinding>(bindings) });
 
     public static bool RemoveAt(int index)
     {
@@ -315,11 +320,18 @@ internal static class HotkeyService
         if (b == null) return false;
 
         HotkeyGate gate = HotkeyRules.Check(ReadTypingState(rynthTextFocus), combo);
-        if (gate != _lastGate)
+        // Every held-back press is logged (at most one line per HeldBackLogMs), not only a change
+        // of reason: a stamina kit on a hotkey "rarely goes off" and the log showed one held-back
+        // line, so the presses that followed for the same reason left no trace (report
+        // R-20261106-040904-bb4b, 2026-11-05). AC's focus element says which text box had the keys.
+        long now = Environment.TickCount64;
+        if (gate != HotkeyGate.Fire && (gate != _lastGate || now - _lastHeldLogAt >= HeldBackLogMs))
         {
-            _lastGate = gate;
-            if (gate != HotkeyGate.Fire) RynthLog.UI($"Hotkeys: {combo} held back - {HotkeyRules.Describe(gate)}.");
+            _lastHeldLogAt = now;
+            RynthLog.UI($"Hotkeys: {combo} held back - {HotkeyRules.Describe(gate)}."
+                + (gate == HotkeyGate.AcTyping ? " " + AcKeyboardFocus.Describe() : ""));
         }
+        _lastGate = gate;
         if (gate != HotkeyGate.Fire) return false;
 
         Tracker.Took(vk);
@@ -350,7 +362,8 @@ internal static class HotkeyService
         if (b.IsCommand)
         {
             if (b.Command.Trim().Length == 0) return;
-            if (!AcMainThreadQueue.EnqueueChatCommand(b.Command.Trim()))
+            // The player pressed it: a /rc command answers in chat, as typed.
+            if (!AcMainThreadQueue.EnqueueChatCommand(b.Command.Trim(), ChatCommandOrigin.Player))
                 Reply("Hotkey: the chat command queue is full; try again.");
             return;
         }
@@ -377,13 +390,13 @@ internal static class HotkeyService
 
         if (a.Chat != null)
         {
-            // VTank-style actions that are RynthAi /ra commands (the same as typing them).
+            // The VTank group's actions ("More bot actions") are RynthAi /ra commands (the same as typing them).
             if (a.HasParam && b.Command.Trim().Length == 0)
             {
                 Reply($"Hotkey {b.Combo}: '{a.Name}' has no {a.Param!.ToLowerInvariant()} (edit it in Settings > Hotkeys).");
                 return;
             }
-            if (!AcMainThreadQueue.EnqueueChatCommand(HotkeyActions.ChatFor(a, b)))
+            if (!AcMainThreadQueue.EnqueueChatCommand(HotkeyActions.ChatFor(a, b), ChatCommandOrigin.Player))
                 Reply("Hotkey: the chat command queue is full; try again.");
             return;
         }
@@ -400,6 +413,7 @@ internal static class HotkeyService
             case "vt:cancelforcebuff": UI.Data.RynthAiCommands.CancelForceRebuff(); break;
             case "patrol": UI.Data.RynthAiCommands.SendNavCommand("{\"Cmd\":\"dunPatrol\"}", refreshPatrol: true); break;
             case "autosort": UI.Data.RynthSortCommands.ToggleAuto(); break;
+            case HotkeyActions.AppraiseId: Appraise(b); break;
             case "reload":
                 // As /rc rl and the bar's RL: signalled from a pool thread (the reload shuts this engine down).
                 RynthLog.Compat("Hotkeys: engine reload requested.");
@@ -410,6 +424,19 @@ internal static class HotkeyService
                 Reply($"Hotkey {b.Combo}: '{a.Name}' isn't wired up in this engine.");
                 break;
         }
+    }
+
+    /// <summary>
+    /// The Appraise hotkey: reports the object under the mouse (else the selection) as the player's pick
+    /// (PlayerPicks Hotkey, API v100 GetPlayerPick); the plugin showing appraisals opens on it. AC's main thread.
+    /// </summary>
+    private static void Appraise(HotkeyBinding b)
+    {
+        uint selected = 0;
+        try { selected = Compatibility.ClientHelperHooks.GetSelectedItemId(); } catch { }
+        uint id = HotkeyActions.AppraiseTarget(Compatibility.SmartBoxMouseHooks.ObjectUnderCursor(), selected);
+        if (id == 0) { Reply($"Hotkey {b.Combo}: nothing is under the mouse or selected to appraise."); return; }
+        Compatibility.PlayerPicks.Record(id, Compatibility.PlayerPicks.Kind.Hotkey, $"hotkey {b.Combo}");
     }
 
     private static void Reply(string text) => AcMainThreadQueue.EnqueueWriteToChat("[RynthCore] " + text, 1);

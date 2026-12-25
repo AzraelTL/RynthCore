@@ -8,8 +8,8 @@
 //    Go      the destination box (searches the Atlas as you type: places,
 //            dungeons, towns, portals, with type and distance; takes
 //            coordinates too), favorites and recent places while it's empty,
-//            Go / Route / Arrow / Stop, the "Use portals and recalls" and
-//            "Recalls" switches, the path markers switches (RynthNav 0.6.6:
+//            Go / Route / Arrow / Stop, the "Use portals and recalls",
+//            "Recalls" and "Town Network by Recall Aphus" switches, the path markers switches (RynthNav 0.6.6:
 //            the trip on the ground, labels, guide line), the route step by
 //            step (the current step highlighted, with the distance left) and
 //            "save as nav route" (a RynthAi .nav in NavProfiles), then two sections that
@@ -18,7 +18,8 @@
 //            folder, the route graph, tiles; Load / Test / Preview and the
 //            movement pad).
 //    Atlas   every place: search by name and type, Nearby, Favorites,
-//            Recent; the star, Arrow and Go per row; details on a click.
+//            Recent; the star, Arrow and Go per row; details on a click; the
+//            "Learn new vendors from their shops" switch.
 //    Arrow   the arrow's target, distance and direction; show or hide the
 //            arrow overlay (RynthNavArrowFace), Go / Stop / Clear / favorite,
 //            set it to a place or coordinates, the arrival radius.
@@ -88,6 +89,8 @@ internal sealed class RynthNavFace : IImGuiPanel
     private AtlasRow? _pick;
     private string _pickArg = "", _pickCoord = "", _pickLine = "", _typedLine = "", _typedCoord = "";
     private bool _recallsOpen, _infoOpen;
+    // This server's own portals (RynthNav "custom"): the section open, and Clear asked once (a second click forgets them).
+    private bool _customOpen, _customClearArmed;
 
     public void OnShown()
     {
@@ -107,8 +110,12 @@ internal sealed class RynthNavFace : IImGuiPanel
     {
         if (on == _atlasSubscribed) return;
         _atlasSubscribed = on;
-        if (on) { UiSources.RynthNavAtlas.Subscribe(); UiSources.RynthNavAtlas.RequestRefresh(); }
-        else UiSources.RynthNavAtlas.Unsubscribe();
+        if (on)
+        {
+            UiSources.RynthNavAtlas.Subscribe(); UiSources.RynthNavAtlas.RequestRefresh();
+            UiSources.MobLocations.Subscribe(); UiSources.MobLocations.RequestRefresh();   // the Atlas's Mob places
+        }
+        else { UiSources.RynthNavAtlas.Unsubscribe(); UiSources.MobLocations.Unsubscribe(); }
     }
 
     public int PopOutIdleHz => _tab == TabArrow ? 20 : 10;
@@ -134,7 +141,9 @@ internal sealed class RynthNavFace : IImGuiPanel
             if (Button("##rnav_worldmap", PhosphorIcons.GlobeHemisphereWest + " Map", new Vector2(p.X + w - 62, p.Y - 1), new Vector2(62, 22),
                     mapOpen ? Teal : Text, mapOpen ? Selected : BtnFill, border: mapOpen ? Teal : 0))
                 UI.PanelRouter.Toggle(WorldMapFace.Title);
-            if (Button("##rnav_minimap", "Mini", new Vector2(p.X + w - 62 - 4 - 40, p.Y - 1), new Vector2(40, 22),
+            // Only where there is a Mini Map (rynth-host has none: its Map button opens RynthRadar).
+            if (ImGuiPanelHost.HasFace(MiniMapFace.Title)
+                && Button("##rnav_minimap", "Mini", new Vector2(p.X + w - 62 - 4 - 40, p.Y - 1), new Vector2(40, 22),
                     miniOpen ? Teal : Text, miniOpen ? Selected : BtnFill, border: miniOpen ? Teal : 0))
                 UI.PanelRouter.Toggle(MiniMapFace.Title);
         }
@@ -193,9 +202,12 @@ internal sealed class RynthNavFace : IImGuiPanel
         const float h = 22;
         bool walking = st?.Goto == true;
         bool stop = walking && _tab != TabGo;
-        float textRight = p.X + w - (stop ? 26 : 6);
+        bool paused = walking && st!.Paused;
+        // Pause sits left of Stop while a goto runs, on every tab (the Go tab's own Stop is in its row).
+        float pauseX = p.X + w - (stop ? 46 : 22);
+        float textRight = walking ? pauseX - 4 : p.X + w - 6;
         dl.AddRectFilled(p, p + new Vector2(w, h), PanelBg, 3);
-        uint col = st == null ? Mute : !walking ? Text
+        uint col = st == null ? Mute : !walking ? Text : paused ? Amber
             : st.GoPhase == "portal" ? Purple : st.GoPhase == "recall" ? Amber : st.GoPhase == "town" ? Teal : RunGreen;
         dl.AddCircleFilled(p + new Vector2(9, h * 0.5f), 3.5f, walking ? col : Mute);
         string text = st == null ? "RynthNav isn't answering (is it loaded?)" : st.StatusLine.Length > 0 ? st.StatusLine : "ready";
@@ -206,11 +218,20 @@ internal sealed class RynthNavFace : IImGuiPanel
         ImGuiNET.ImGui.SetCursorScreenPos(p);
         ImGuiNET.ImGui.InvisibleButton("##rnav_status", new Vector2(Math.Max(1, textRight - p.X), h));
         if (text.Length > 40) SafeImGui.SetItemTooltip(text);
+        if (walking)
+        {
+            if (IconButton("##rnav_status_pause", paused ? PhosphorIcons.Play : PhosphorIcons.Pause, new Vector2(pauseX, p.Y + 1), new Vector2(20, 20),
+                    paused ? Amber : Text, paused ? Selected : BtnFill, border: paused ? Amber : 0, font: UiFont.Ui11))
+                RynthNavCommands.Command(paused ? "resume" : "pause");
+            ImGuiNET.ImGui.SetItemTooltip(paused
+                ? "Resume: carry on with the trip from here (/rnav resume)"
+                : "Pause: stop walking and keep the route on the map; drive by hand meanwhile (/rnav pause)");
+        }
         if (stop)
         {
             if (IconButton("##rnav_status_stop", PhosphorIcons.Stop, new Vector2(p.X + w - 22, p.Y + 1), new Vector2(20, 20), Text, StopBg, font: UiFont.Ui11))
                 RynthNavCommands.Move(5);
-            ImGuiNET.ImGui.SetItemTooltip("Stop walking");
+            ImGuiNET.ImGui.SetItemTooltip("Stop walking (ends the trip)");
         }
         NextLine(p, h + 6);
     }
@@ -313,7 +334,7 @@ internal sealed class RynthNavFace : IImGuiPanel
         if (Button("##go_stop", PhosphorIcons.Stop + " Stop", new Vector2(p.X + 3 * (bw + 4), p.Y), new Vector2(bw, 26),
                 walking ? Text : Red, walking ? StopBg : BtnFill, border: walking ? Red : 0))
             RynthNavCommands.Move(5);
-        SafeImGui.SetItemTooltip(walking ? "Stop walking" : "Stop any movement");
+        SafeImGui.SetItemTooltip(walking ? "Stop walking (the trip's markers go too)" : "Stop any movement and take a planned trip's markers off the ground");
         NextLine(p, 32);
 
         // Switches
@@ -338,9 +359,11 @@ internal sealed class RynthNavFace : IImGuiPanel
                     Faded(Mute), BtnFill, leftAlign: true);
                 ImGuiNET.ImGui.SetItemTooltip("Recalls are part of routes: turn on \"Use portals and recalls\" first.");
             }
-            NextLine(p, 28);
+            NextLine(p, st.HasAphus ? 26 : 28);
+            if (st.HasAphus) AphusRow(st, w);
             if (st.HasAvoid) AvoidRows(st, w);
             if (st.HasMarkers) MarkerRow(st, w);
+            if (st.HasFollow || st.HasInside) WalkRow(st, w);
             if (st.HasMesh) MeshRows(st, w);
         }
         Line(w);
@@ -354,6 +377,7 @@ internal sealed class RynthNavFace : IImGuiPanel
             DrawRouteView(st, cw);
             ImGuiNET.ImGui.Dummy(new Vector2(0, 4));
             if (Fold("##go_fold_recalls", _recallsOpen ? RecallsOpenLabel : RecallsShutLabel, ref _recallsOpen, cw)) DrawRecalls(st, cw);
+            if (st != null && st.HasCustom && Fold("##go_fold_custom", _customOpen ? CustomOpenLabel : CustomShutLabel, ref _customOpen, cw)) DrawCustomPortals(st, cw);
             if (Fold("##go_fold_info", _infoOpen ? InfoOpenLabel : InfoShutLabel, ref _infoOpen, cw)) DrawInfo(st, cw);
         }
         ImGuiNET.ImGui.EndChild();
@@ -465,7 +489,101 @@ internal sealed class RynthNavFace : IImGuiPanel
     private const string RecallsOpenLabel = PhosphorIcons.CaretDown + "  RECALLS AND PORTAL TIES",
         RecallsShutLabel = PhosphorIcons.CaretRight + "  RECALLS AND PORTAL TIES",
         InfoOpenLabel = PhosphorIcons.CaretDown + "  INFO, LOAD / TEST, MOVEMENT",
-        InfoShutLabel = PhosphorIcons.CaretRight + "  INFO, LOAD / TEST, MOVEMENT";
+        InfoShutLabel = PhosphorIcons.CaretRight + "  INFO, LOAD / TEST, MOVEMENT",
+        CustomOpenLabel = PhosphorIcons.CaretDown + "  THIS SERVER'S OWN PORTALS",
+        CustomShutLabel = PhosphorIcons.CaretRight + "  THIS SERVER'S OWN PORTALS";
+
+    // The Town Network entered only by Recall Aphus Lassel (RynthNav "aphus"): a choice about the recalls routes cast,
+    // so it sits under Recalls and only counts while that and portals are on. Each click sends /rnav aphus on|off.
+    private const string AphusLabel = "Town Network by Recall Aphus";
+
+    private static void AphusRow(RynthNavStatus st, float w)
+    {
+        Vector2 p = ImGuiNET.ImGui.GetCursorScreenPos();
+        if (st.PortalsOn && st.RecallsOn)
+        {
+            if (Toggle("##go_aphus", AphusLabel, st.AphusOn, p, w))
+                RynthNavCommands.Command(st.AphusOn ? "aphus off" : "aphus on");
+            SafeImGui.SetItemTooltip("When you know Recall Aphus Lassel, routes enter the Town Network only by it: its landing is a few yards from a network portal.\n"
+                + "Off: the nearest network portal (/rnav aphus on|off).");
+        }
+        else
+        {
+            Button("##go_aphus_off", (st.AphusOn ? PhosphorIcons.CheckSquare : PhosphorIcons.Square) + " " + AphusLabel, p, new Vector2(w, 22),
+                Faded(Mute), BtnFill, leftAlign: true);
+            SafeImGui.SetItemTooltip("It chooses a recall for routes: turn on \"Use portals and recalls\" and \"Recalls\" first.");
+        }
+        NextLine(p, 28);
+    }
+
+    // Walks keep to the trip's path, and a go to someone inside a dungeon walks on to them by RynthAi's dungeon map
+    // (RynthNav "follow" / "inside"). Each click sends /rnav follow ... or /rnav inside walk ... (saved by RynthNav).
+    private static void WalkRow(RynthNavStatus st, float w)
+    {
+        Vector2 p = ImGuiNET.ImGui.GetCursorScreenPos();
+        float half = (w - 4) * 0.5f;
+        float x = p.X;
+        if (st.HasFollow)
+        {
+            if (Toggle("##wk_follow", "Keep to the path", st.FollowOn, new Vector2(x, p.Y), st.HasInside ? half : w))
+                RynthNavCommands.Command(st.FollowOn ? "follow off" : "follow on");
+            SafeImGui.SetItemTooltip("Walks keep to the trip's path (the one the path markers draw): each re-plan aims a few yards along it.\n"
+                + "Off: the walk finds its own way to the route's next crossing, as before (/rnav follow on|off).");
+            x += half + 4;
+        }
+        if (st.HasInside)
+        {
+            if (Toggle("##wk_inside", "Walk inside dungeons", st.InsideWalk, new Vector2(x, p.Y), st.HasFollow ? half : w))
+                RynthNavCommands.Command(st.InsideWalk ? "inside walk off" : "inside walk on");
+            SafeImGui.SetItemTooltip("Go to someone inside a dungeon (a person or a vendor in the Atlas): once through the portal in,\n"
+                + "RynthAi walks the dungeon's map to their room (/ra dunnav-to cell). A walk only, unless Fight on the way in is on.\n"
+                + "Off: the go stops just inside (/rnav inside walk on|off).");
+        }
+        NextLine(p, 26);
+        // The walk inside fights on the way, or is a walk only (RynthNav "inside" "fight"; hidden on an older RynthNav).
+        if (st.HasInsideFight)
+        {
+            p = ImGuiNET.ImGui.GetCursorScreenPos();
+            if (Toggle("##wk_fight", "Fight on the way in", st.InsideFight, p, w))
+                RynthNavCommands.Command(st.InsideFight ? "inside fight off" : "inside fight on");
+            SafeImGui.SetItemTooltip("The walk inside a dungeon to someone (Walk inside dungeons) fights, loots and buffs on the way: RynthAi's macro as set.\n"
+                + "Off (the default): a walk only. Fighting, looting, buffing and the meta are off for the walk and put back as they were\n"
+                + "when it ends, stops or fails (/rnav inside fight on|off).");
+            NextLine(p, 26);
+        }
+    }
+
+    // This server's own portals (RynthNav "custom"): counts, use them in routes, scan, list, clear.
+    private void DrawCustomPortals(RynthNavStatus st, float cw)
+    {
+        string server = st.CustomServer.Length > 0 ? st.CustomServer : "not logged in";
+        Wrapped($"{server}: {st.CustomSaved} saved, {st.CustomRoutable} routable. Portals the world data doesn't have: written down by a scan, "
+            + "and a route link once you've taken one (its landing is learned).", Mute, cw);
+        Vector2 p = ImGuiNET.ImGui.GetCursorScreenPos();
+        if (Toggle("##cp_on", "Use them in routes", st.CustomOn, p, cw))
+            RynthNavCommands.Command(st.CustomOn ? "portals custom off" : "portals custom on");
+        SafeImGui.SetItemTooltip("Go, Route and the arrow plan with this server's own portals as well as the world data's (/rnav portals custom on|off).");
+        NextLine(p, 26);
+        p = ImGuiNET.ImGui.GetCursorScreenPos();
+        float bw = (cw - 8) / 3f;
+        bool logged = st.CustomServer.Length > 0;
+        if (Button("##cp_scan", PhosphorIcons.MagnifyingGlass + " Scan here", p, new Vector2(bw, 22), Text, BtnFill, enabled: logged))
+            RynthNavCommands.Command("portals scan");
+        SafeImGui.SetItemTooltip($"Write down every portal around you ({st.CustomRange} yd) that the world data doesn't have (/rnav portals scan [yd]).");
+        if (Button("##cp_list", "List in chat", new Vector2(p.X + bw + 4, p.Y), new Vector2(bw, 22), Text, BtnFill, enabled: logged && st.CustomSaved > 0))
+            RynthNavCommands.Command("portals list");
+        SafeImGui.SetItemTooltip("Say this server's saved portals in chat, nearest first, and where each goes (/rnav portals list).");
+        string clearLabel = _customClearArmed ? "Click to confirm" : PhosphorIcons.Eraser + " Clear";
+        if (Button("##cp_clear", clearLabel, new Vector2(p.X + 2 * (bw + 4), p.Y), new Vector2(bw, 22), _customClearArmed ? Red : Text, BtnFill,
+                enabled: logged && st.CustomSaved > 0, border: _customClearArmed ? Red : 0))
+        {
+            if (_customClearArmed) RynthNavCommands.Command("portals clear confirm");
+            _customClearArmed = !_customClearArmed;
+        }
+        SafeImGui.SetItemTooltip(_customClearArmed ? "Click again to forget every saved portal of this server" : "Forget this server's saved portals (asks first; /rnav portals clear confirm)");
+        NextLine(p, 26);
+        if (st.CustomLast.Length > 0) Wrapped("Last: " + st.CustomLast, Mute, cw);
+    }
 
     /// <summary>A section header that folds: click to open or shut. Returns whether it's open.</summary>
     private static bool Fold(string id, string label, ref bool open, float w)
@@ -497,6 +615,7 @@ internal sealed class RynthNavFace : IImGuiPanel
         ImGuiNET.ImGui.PushFont(ImGuiFonts.Get(UiFont.UiBold11));
         Wrapped(st.RouteHeader, Text, cw);
         ImGuiNET.ImGui.PopFont();
+        DrawOtherWays(st, cw);
         var dl = ImGuiNET.ImGui.GetWindowDrawList();
         for (int i = 0; i < st.Route.Length && i < st.RouteLines.Length; i++)
         {
@@ -562,6 +681,15 @@ internal sealed class RynthNavFace : IImGuiPanel
                 SectionLabel("WHERE YOUR RECALLS LAND");
                 foreach (string line in st.MineLines) Wrapped(line, Text, iw);
             }
+            // Lifestone Recall's landing, learned from the lifestone selected or stood at (/rnav tie lifestone).
+            {
+                Vector2 p = ImGuiNET.ImGui.GetCursorScreenPos();
+                const string LsLabel = PhosphorIcons.MapPin + " My lifestone is the one selected";
+                if (Button("##rc_tiels", LsLabel, p, new Vector2(Math.Min(iw, ButtonWidth(LsLabel) + 8), 22), Text, BtnFill))
+                    RynthNavCommands.Command("tie lifestone");
+                ImGuiNET.ImGui.SetItemTooltip("Select the lifestone you are tied to (or stand at it), then click: routes can use\nLifestone Recall from then on, without casting it once first. Also: /rnav tie lifestone");
+                NextLine(p, 26);
+            }
         }
         else Wrapped("Update RynthNav (0.6.1) to see your portal ties here and answer \"which tie was it?\" with a button.", Mute, iw);
 
@@ -591,6 +719,7 @@ internal sealed class RynthNavFace : IImGuiPanel
             if (st.InfoTiles.Length > 0) InfoRow("Tiles", st.InfoTiles, iw);
             InfoRow("Route graph", st.InfoGraph, iw);
             InfoRow("Town Network", st.InfoTownNet, iw);
+            if (st.InfoTimes.Length > 0) InfoRow("Trip times", st.InfoTimes, iw);   // what the trip planner costs teleports with
             InfoRow("Atlas", st.InfoAtlas, iw);
             InfoRow("Navmesh", st.InfoStatus, iw);
         }
@@ -698,7 +827,7 @@ internal sealed class RynthNavFace : IImGuiPanel
             RynthNavCommands.Command(st.MarkersOn ? "markers off" : "markers on");
         SafeImGui.SetItemTooltip("Show the planned trip on the ground, the way RynthAi shows its nav routes: rings at the\n"
             + "waypoints, lines between them, the portals, recalls and the goal in their own colours.\n"
-            + "They go when the trip ends, you stop, or you land somewhere that isn't on it."
+            + "They go when the trip ends, you stop, you reach a plan's goal, or you land somewhere that isn't on it."
             + (st.MarkerStatus.Length > 0 ? "\n\nNow: " + st.MarkerStatus : ""));
         if (Toggle("##mk_labels", "Labels", st.MarkerLabels, new Vector2(p.X + w1 + 4, p.Y), w2))
             RynthNavCommands.Command(st.MarkerLabels ? "markers labels off" : "markers labels on");
@@ -707,6 +836,17 @@ internal sealed class RynthNavFace : IImGuiPanel
             RynthNavCommands.Command(st.MarkerGuide ? "markers guide off" : "markers guide on");
         ImGuiNET.ImGui.SetItemTooltip("A line from your feet to the next waypoint (to the nearest marker for a plan you're not walking).");
         NextLine(p, 26);
+        // A trip on the ground now (a plan stays until you get there): take it off without the switch.
+        if (st.MarkersShown)
+        {
+            p = ImGuiNET.ImGui.GetCursorScreenPos();
+            const string ClearLabel = PhosphorIcons.Eraser + " Clear the trip's markers";
+            if (Button("##mk_clear", ClearLabel, p, new Vector2(w, 22), Text, BtnFill, leftAlign: true))
+                RynthNavCommands.Command("markers clear");
+            SafeImGui.SetItemTooltip("Take this trip's rings, lines and labels off the ground now (/rnav markers clear).\n"
+                + "Path markers stays on: the next Route or Go shows its own.");
+            NextLine(p, 26);
+        }
     }
 
     // The navmesh drawn in the world (RynthNav 0.6.7+): green where nav can walk, red walls where
@@ -718,7 +858,8 @@ internal sealed class RynthNavFace : IImGuiPanel
         if (Toggle("##ms_on", "Show navmesh", st.MeshOn, p, w1))
             RynthNavCommands.Command(st.MeshOn ? "mesh off" : "mesh on");
         SafeImGui.SetItemTooltip("Draw the navigation mesh in the world: green where nav can walk, red walls where the mesh ends\n"
-            + "(buildings, trees, rocks, cliffs, steep ground and the margin round them). Not drawn in dungeons."
+            + "(buildings, trees, rocks, cliffs, steep ground and the margin round them). In a dungeon it draws the dungeon's\n"
+            + "own mesh when RynthNav has one for it. It stays on (after a relog too) until you turn it off here (/rnav mesh off)."
             + (st.MeshOn ? $"\n\nNow: {st.MeshDrawn} triangles drawn." : ""));
         if (Toggle("##ms_floor", "Green", st.MeshFloor, new Vector2(p.X + w1 + 4, p.Y), w2))
             RynthNavCommands.Command(st.MeshFloor ? "mesh floor off" : "mesh floor on");
@@ -758,6 +899,29 @@ internal sealed class RynthNavFace : IImGuiPanel
     /// Below the route: a name (the place's, to start with) and Save, which writes the trip as a
     /// RynthAi nav route into NavProfiles (/rnav saveroute). A name already taken: Replace.
     /// </summary>
+    /// <summary>
+    /// Another way (RynthNav from 11-19): the next of the ways there, cheapest first; a goto under way
+    /// switches to it. Go this way walks the way shown (Go on the place plans the way chosen too).
+    /// </summary>
+    private static void DrawOtherWays(RynthNavStatus st, float cw)
+    {
+        if (st.RouteWays <= 1) return;
+        Vector2 p = ImGuiNET.ImGui.GetCursorScreenPos();
+        float bw = st.RouteActive ? cw : (cw - 4) * 0.5f;
+        if (Button("##route_next", PhosphorIcons.ArrowRight + " Another way", p, new Vector2(bw, 22), Teal, BtnFill))
+            RynthNavCommands.Command("route next");
+        SafeImGui.SetItemTooltip($"Way {st.RouteWay} of {st.RouteWays}, cheapest first. Shows the next way there"
+            + (st.RouteActive ? ", and the walk switches to it." : "; Go this way walks it.")
+            + "\nEach leaves out a portal or recall the ways before it took.");
+        if (!st.RouteActive)
+        {
+            if (Button("##route_go", PhosphorIcons.PersonSimpleRun + " Go this way", new Vector2(p.X + bw + 4, p.Y), new Vector2(bw, 22), Text, BtnFill))
+                RynthNavCommands.Command("route go");
+            SafeImGui.SetItemTooltip("Walk to " + st.RouteFor + " this way");
+        }
+        NextLine(p, 26);
+    }
+
     private void DrawSaveRoute(RynthNavStatus st, float cw)
     {
         if (!st.HasSave || !st.CanSave) return;
@@ -797,6 +961,10 @@ internal sealed class RynthNavFace : IImGuiPanel
             ImGuiNET.ImGui.PopFont();
         }
     }
+
+    /// <summary>Someone (or something) inside a dungeon that a RynthNav with "inside" can go to by name: not a way in, not a recall.</summary>
+    private bool InsideGo(AtlasRow r) =>
+        !r.OnMap && _st?.HasInside == true && r.Type is not ("Portal" or "Dungeon" or "Coordinates") && r.Type != RynthNavAtlasRecalls.Type;
 
     private static bool Toggle(string id, string label, bool on, Vector2 pos, float width)
     {
@@ -858,6 +1026,29 @@ internal sealed class RynthNavFace : IImGuiPanel
         ImGuiNET.ImGui.PushFont(ImGuiFonts.Get(UiFont.Ui9));
         Label(view.Summary.Length > 0 ? view.Summary : RynthNavAtlas.Status.Length > 0 ? RynthNavAtlas.Status : "Loading…", Mute);
         ImGuiNET.ImGui.PopFont();
+        // Vendors the Atlas doesn't have, learned from their shops (RynthNav "vendorLearn"; /rnav vendors on|off).
+        if (st?.HasVendorLearn == true)
+        {
+            Vector2 vp = ImGuiNET.ImGui.GetCursorScreenPos();
+            if (Toggle("##atl_learn", "Learn new vendors from their shops", st.VendorLearnOn, vp, w))
+                RynthNavCommands.Command(st.VendorLearnOn ? "vendors off" : "vendors on");
+            SafeImGui.SetItemTooltip("A shop you open that the map doesn't have is added to the Atlas for this server.\n"
+                + "Off: nothing new is added; the ones already learned stay (/rnav vendors on|off).");
+            NextLine(vp, 26);
+        }
+        // Recent: forget them (/rnav recent clear).
+        if (_mode == AtlasMode.Recent && view.Rows.Length > 0)
+        {
+            Vector2 cp = ImGuiNET.ImGui.GetCursorScreenPos();
+            const string ClearLabel = PhosphorIcons.Eraser + " Forget recent places";
+            if (Button("##atl_recent_clear", ClearLabel, cp, new Vector2(ButtonWidth(ClearLabel) + 8, 22), Text, BtnFill))
+            {
+                RynthNavCommands.Command("recent clear");
+                PushQuery();
+            }
+            ImGuiNET.ImGui.SetItemTooltip("Empty the Recent list (favorites stay). Also: /rnav recent clear");
+            NextLine(cp, 26);
+        }
 
         // List
         float listH = Math.Max(60, origin.Y + size.Y - 6 - ImGuiNET.ImGui.GetCursorScreenPos().Y - DetailH - 4);
@@ -907,12 +1098,14 @@ internal sealed class RynthNavFace : IImGuiPanel
                 _sel = r;
             }
             SafeImGui.SetItemTooltip(r.OnMap ? "Point the arrow here" : "In a dungeon: no arrow");
-            if (IconButton("##go", PhosphorIcons.Play, goPos, new Vector2(btn, btn), Green, BtnFill, enabled: r.OnMap, font: UiFont.Ui11))
+            bool inside = InsideGo(r);
+            if (IconButton("##go", PhosphorIcons.Play, goPos, new Vector2(btn, btn), Green, BtnFill, enabled: r.OnMap || inside, font: UiFont.Ui11))
             {
-                RynthNavCommands.Go(r.Name, r.Ns, r.Ew);
+                if (r.OnMap) RynthNavCommands.Go(r.Name, r.Ns, r.Ew);
+                else RynthNavCommands.Command("go " + r.Name);
                 _sel = r;
             }
-            SafeImGui.SetItemTooltip(r.OnMap ? "Go: RynthNav walks here" : "In a dungeon: RynthNav can't walk there");
+            SafeImGui.SetItemTooltip(r.OnMap ? "Go: RynthNav walks here" : inside ? "In a dungeon: RynthNav takes you in (a portal or a recall), then on to them" : "In a dungeon: RynthNav can't walk there");
 
             // Row body: click selects
             float bodyX = rp.X + btn + 4, bodyW = arPos.X - 4 - bodyX;
@@ -985,8 +1178,13 @@ internal sealed class RynthNavFace : IImGuiPanel
         bool on = r.OnMap;
         if (Button("##det_arrow", PhosphorIcons.NavigationArrow + " Arrow", new Vector2(x, by), new Vector2(bw, 22), Teal, BtnFill, enabled: on))
             RynthNavCommands.Arrow(r.Name, r.Ns, r.Ew);
-        if (Button("##det_go", PhosphorIcons.Play + " Go", new Vector2(x + (bw + 4), by), new Vector2(bw, 22), Green, BtnFill, enabled: on))
-            RynthNavCommands.Go(r.Name, r.Ns, r.Ew);
+        bool insideGo = InsideGo(r);
+        if (Button("##det_go", PhosphorIcons.Play + " Go", new Vector2(x + (bw + 4), by), new Vector2(bw, 22), Green, BtnFill, enabled: on || insideGo))
+        {
+            if (on) RynthNavCommands.Go(r.Name, r.Ns, r.Ew);
+            else RynthNavCommands.Command("go " + r.Name);
+        }
+        if (insideGo) SafeImGui.SetItemTooltip("In a dungeon: RynthNav takes you in (a portal or a recall), then on to them");
         if (Button("##det_route", PhosphorIcons.Path + " Route", new Vector2(x + 2 * (bw + 4), by), new Vector2(bw, 22), Text, BtnFill, enabled: on))
         {
             // The plan shows on the Go tab, with this place as its destination.
@@ -1013,6 +1211,7 @@ internal sealed class RynthNavFace : IImGuiPanel
         "Vendor" => PhosphorIcons.Storefront,
         "NPC" => PhosphorIcons.User,
         "Recall" => PhosphorIcons.MagicWand,
+        MobLocationData.AtlasType => PhosphorIcons.Sword,
         _ => PhosphorIcons.MapPin,
     };
 
@@ -1025,6 +1224,7 @@ internal sealed class RynthNavFace : IImGuiPanel
         "Bindstone" => Gold,
         "Vendor" => Amber,
         "NPC" => Amber,
+        MobLocationData.AtlasType => Red,
         _ => Mute,
     };
 

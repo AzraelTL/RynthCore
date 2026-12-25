@@ -1,4 +1,5 @@
 using RynthCore.Engine.Compatibility;
+using RynthCore.Engine.ImGuiBackend;
 using RynthCore.Engine.UI.Sections;
 
 namespace SectionsTests;
@@ -30,6 +31,12 @@ internal static class Program
         StateJson();
         ManifestWindows();
         WindowPlanChoices();
+        WindowTakeOver();
+        WindowFrameless();
+        ManifestBarMenu();
+        BarMenuHoverTiming();
+        BarMenuReload();
+        StackCheckAfterPluginDraw();
 
         Console.WriteLine();
         Console.WriteLine($"{_checks - _failed}/{_checks} checks passed.");
@@ -488,15 +495,314 @@ internal static class Program
         var offIlt = new[] { new ServerState("ilt", "Infinite Leaftide", false, false, ServerForce.Auto, true, "") };
         var onIlt = new[] { new ServerState("ilt", "Infinite Leaftide", true, true, ServerForce.Auto, true, "") };
         var refused = new List<string>();
-        var plan = WindowPlan.Build(new[] { net, other }, offIlt, t => t == "Inventory", refused);
+        var takeOvers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var plan = WindowPlan.Build(new[] { net, other }, offIlt, t => t == "Inventory" ? TitleUse.EnginePanel : TitleUse.Free, refused, takeOvers);
         Check(plan.ContainsKey("Characters") && plan["Characters"].Plugin == "RynthNet", "the first plugin keeps a title");
         Check(!plan.ContainsKey("Bank"), "a server's window waits for its server");
-        Check(!plan.ContainsKey("Inventory"), "an engine panel's title is refused");
+        Check(!plan.ContainsKey("Inventory"), "an engine panel's title is refused without takeOver");
         Check(refused.Count == 2 && refused.Exists(r => r.Contains("Other") && r.Contains("RynthNet")) && refused.Exists(r => r.Contains("engine panel")),
             "both refusals say why: " + string.Join(" | ", refused));
-        var on = WindowPlan.Build(new[] { net }, onIlt, _ => false, new List<string>());
+        Check(takeOvers.Count == 0, "nothing taken over");
+        var on = WindowPlan.Build(new[] { net }, onIlt, _ => TitleUse.Free, new List<string>(), new HashSet<string>());
         Check(on.ContainsKey("Bank"), "and shows while its server is active");
         Check(WindowPlan.Signature(net.Windows[0]) != WindowPlan.Signature(net.Windows[1]), "signatures differ per window");
+    }
+
+    // A plugin window that declares "takeOver" draws in an engine panel's place (same title, same key).
+    private const string TakeOverManifest = """
+    { "windows": [
+        { "id": "inv", "title": "Inventory", "surface": "window:inv", "bar": true, "takeOver": true },
+        { "id": "chat", "title": "Chat", "surface": "window:chat", "takeOver": true },
+        { "id": "lua", "title": "Lua", "surface": "window:lua", "takeOver": "yes" },
+        { "id": "notes", "title": "Notes", "surface": "window:notes", "takeOver": true },
+        { "id": "sort", "title": "RynthSort", "surface": "window:sort", "takeOver": true }
+      ] }
+    """;
+
+    private static void WindowTakeOver()
+    {
+        Case("plugin windows: taking over an engine panel");
+        SectionManifest m = SectionManifestParser.Parse("RynthAi", TakeOverManifest, out string err);
+        Check(err.Length == 0 && m.Windows.Length == 5, "parses: " + err);
+        Check(m.Windows[0].TakeOver && m.Windows[1].TakeOver && m.Windows[3].TakeOver, "\"takeOver\": true read");
+        Check(!m.Windows[2].TakeOver, "not a boolean: off");
+        Check(!SectionManifestParser.Parse("RynthNet", WindowsManifest, out _).Windows[0].TakeOver, "absent: off (as before)");
+        Check(WindowPlan.Signature(m.Windows[0]) != WindowPlan.Signature(m.Windows[0] with { TakeOver = false }),
+            "takeOver is in the signature (a change re-registers)");
+
+        // Inventory, Chat and Lua are engine panels; RynthSort is a script window's key; Notes is free.
+        TitleUse Use(string t) => t switch
+        {
+            "Inventory" or "Chat" or "Lua" => TitleUse.EnginePanel,
+            "RynthSort" => TitleUse.Other,
+            _ => TitleUse.Free,
+        };
+        var refused = new List<string>();
+        var takeOvers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var none = Array.Empty<ServerState>();
+        var plan = WindowPlan.Build(new[] { m }, none, Use, refused, takeOvers);
+        Check(plan.ContainsKey("Inventory") && plan.ContainsKey("Chat") && takeOvers.SetEquals(new[] { "Inventory", "Chat" }),
+            "declared takeovers of engine panels are hosted and marked: " + string.Join(", ", takeOvers));
+        Check(!plan.ContainsKey("Lua") && refused.Exists(r => r.Contains("'Lua'") && r.Contains("takeOver")),
+            "an engine panel's title without takeOver is still refused, and the line says how");
+        Check(plan.ContainsKey("Notes") && !takeOvers.Contains("Notes"), "takeOver on a free title: an ordinary window (the engine face is gone)");
+        Check(!plan.ContainsKey("RynthSort") && refused.Exists(r => r.Contains("RynthSort") && r.Contains("another panel")),
+            "never another panel's (a script window's) title, takeOver or not");
+
+        // Two plugins taking over the same panel: the first keeps it.
+        SectionManifest second = SectionManifestParser.Parse("RynthInventory",
+            "{\"windows\":[{\"id\":\"inv\",\"title\":\"inventory\",\"surface\":\"window:i\",\"takeOver\":true}]}", out _);
+        var refused2 = new List<string>();
+        var taken2 = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var plan2 = WindowPlan.Build(new[] { m, second }, none, Use, refused2, taken2);
+        Check(plan2["Inventory"].Plugin == "RynthAi" && refused2.Exists(r => r.Contains("RynthInventory") && r.Contains("RynthAi")),
+            "the first plugin to take a panel over keeps it (titles match without case)");
+
+        // The plugin goes: its manifest is gone, so the panel isn't in the plan (the engine's face comes back).
+        var after = WindowPlan.Build(Array.Empty<SectionManifest>(), none, Use, new List<string>(), taken2 = new HashSet<string>());
+        Check(after.Count == 0 && taken2.Count == 0, "no manifest: nothing hosted, nothing taken over");
+    }
+
+    // v90: a window that draws its own frame ("chrome": "none") and fits its height to its content.
+    private const string FramelessManifest = """
+        { "version": 1, "windows": [
+        { "id": "dashboard", "title": "RynthAi", "surface": "window:dashboard", "takeOver": true,
+          "chrome": "none", "fitHeight": true, "width": 296, "height": 240, "minWidth": 280, "minHeight": 54 },
+        { "id": "plain", "title": "Notes", "surface": "window:notes" },
+        { "id": "odd", "title": "Odd", "surface": "window:odd", "chrome": " NONE ", "fitHeight": "yes" },
+        { "id": "framed", "title": "Framed", "surface": "window:framed", "chrome": "standard" } ] }
+        """;
+
+    private static void WindowFrameless()
+    {
+        Case("plugin windows: frameless and fitted (v90)");
+        SectionManifest m = SectionManifestParser.Parse("RynthAi", FramelessManifest, out string err);
+        Check(err.Length == 0 && m.Windows.Length == 4, "parses: " + err);
+        Check(m.Windows[0].Frameless && m.Windows[0].FitHeight && m.Windows[0].TakeOver, "\"chrome\": \"none\" and \"fitHeight\": true read");
+        Check(!m.Windows[1].Frameless && !m.Windows[1].FitHeight, "absent: framed and sized by the player (as before)");
+        Check(m.Windows[2].Frameless && !m.Windows[2].FitHeight, "\"none\" in any case, padded; fitHeight not a boolean: off");
+        Check(!m.Windows[3].Frameless, "any other chrome: the engine's frame");
+        Check(m.Windows[0].Width == 296 && m.Windows[0].MinWidth == 280, "sizes kept (the minimum height has the parser's floor)");
+        Check(WindowPlan.Signature(m.Windows[0]) != WindowPlan.Signature(m.Windows[0] with { Frameless = false })
+              && WindowPlan.Signature(m.Windows[0]) != WindowPlan.Signature(m.Windows[0] with { FitHeight = false }),
+            "chrome and fitHeight are in the signature (a change re-registers)");
+    }
+
+    // -- Bar icon dropdown (v95) --
+
+    private static string BarMenuManifest(string windowExtra) =>
+        "{ \"version\": 1, \"windows\": [ { \"id\": \"server\", \"title\": \"DreamWeave\", \"surface\": \"window:server\", \"bar\": true"
+        + windowExtra + " } ] }";
+
+    private static void ManifestBarMenu()
+    {
+        Case("plugin windows: barMenu (v95)");
+        string storefront = ((char)0xE470).ToString(), shield = ((char)0xE40A).ToString(), sparkle = ((char)0xE6A2).ToString();
+        string longTip = new string('T', 60);
+        string longCommand = "/" + new string('c', 250);
+        string items = """
+            [
+              { "id": "market", "tooltip": "Market", "icon": "@STORE@", "command": "/rserver market" },
+              { "id": "nocmdslash", "tooltip": "No slash", "icon": "@STORE@", "command": "rserver x" },
+              { "id": "multiline", "tooltip": "Two lines", "icon": "@STORE@", "command": "/rserver a\n/rserver b" },
+              { "id": "toolong", "tooltip": "Too long", "icon": "@STORE@", "command": "@LONGCMD@" },
+              { "id": "", "tooltip": "No id", "icon": "@STORE@", "command": "/rserver x" },
+              { "id": "market", "tooltip": "Duplicate", "icon": "@STORE@", "command": "/rserver market" },
+              { "id": "notip", "tooltip": "", "icon": "@STORE@", "command": "/rserver x" },
+              { "id": "suit", "tooltip": "Suit Builder", "icon": "@SHIELD@", "command": "/rserver suit" },
+              { "id": "noicon", "tooltip": "No icon", "icon": "", "command": "/rserver x" },
+              { "id": "abilities", "tooltip": "Ability Planner", "icon": "@SPARKLE@", "command": "/rserver abilities" },
+              { "id": "longtip", "tooltip": "@LONGTIP@", "icon": "@STORE@", "command": "/rserver x" }
+            ]
+            """
+            .Replace("@STORE@", storefront).Replace("@SHIELD@", shield).Replace("@SPARKLE@", sparkle)
+            .Replace("@LONGCMD@", longCommand).Replace("@LONGTIP@", longTip);
+
+        SectionManifest m = SectionManifestParser.Parse("DW", BarMenuManifest(", \"barMenu\": " + items), out string err);
+        Check(err.Length == 0 && m.Windows.Length == 1, "parses and the window is kept: " + err);
+        SectionBarMenuItem[] menu = m.Windows[0].Menu;
+        string[] ids = menu.Select(i => i.Id).ToArray();
+        Check(ids.SequenceEqual(new[] { "market", "suit", "noicon", "abilities", "longtip" }),
+            "bad items dropped, order kept: " + string.Join(",", ids));
+        Check(menu[0] == new SectionBarMenuItem("market", "Market", storefront, "/rserver market"), "market: fields exactly equal");
+        Check(menu[1] == new SectionBarMenuItem("suit", "Suit Builder", shield, "/rserver suit"), "suit: fields exactly equal");
+        Check(menu[3] == new SectionBarMenuItem("abilities", "Ability Planner", sparkle, "/rserver abilities"), "abilities: fields exactly equal");
+        Check(menu[2].Icon == "" && menu[2].Tooltip == "No icon", "an empty icon is kept as \"\"");
+        Check(menu[4].Tooltip.Length == SectionManifestParser.MaxLabelLength && menu[4].Tooltip == longTip[..48],
+            "an over-long tooltip is cut to 48: " + menu[4].Tooltip.Length);
+        Check(SectionManifestParser.Command("/rserver a\n/rserver b").Length == 0 && SectionManifestParser.Command("rserver x").Length == 0
+              && SectionManifestParser.Command(longCommand).Length == 0, "(the rejected commands are ones Command() rejects)");
+
+        var many = new System.Text.StringBuilder("[");
+        for (int i = 0; i < 20; i++)
+            many.Append(i > 0 ? "," : "").Append($"{{ \"id\": \"item{i}\", \"tooltip\": \"Item {i}\", \"icon\": \"\", \"command\": \"/rserver x{i}\" }}");
+        many.Append(']');
+        m = SectionManifestParser.Parse("DW", BarMenuManifest(", \"barMenu\": " + many), out err);
+        Check(SectionManifestParser.MaxBarMenuItems == 6 && m.Windows[0].Menu.Length == SectionManifestParser.MaxBarMenuItems,
+            "twenty valid items give exactly MaxBarMenuItems: " + m.Windows[0].Menu.Length);
+        Check(m.Windows[0].Menu[0].Id == "item0" && m.Windows[0].Menu[5].Id == "item5", "the first six are the ones kept");
+
+        m = SectionManifestParser.Parse("DW", BarMenuManifest(", \"barMenu\": \"nope\""), out err);
+        Check(err.Length == 0 && m.Windows.Length == 1 && m.Windows[0].Menu.Length == 0, "barMenu not an array: window kept, no menu");
+        m = SectionManifestParser.Parse("DW", BarMenuManifest(""), out err);
+        Check(err.Length == 0 && m.Windows.Length == 1 && m.Windows[0].Menu.Length == 0, "no barMenu key: no menu");
+        m = SectionManifestParser.Parse("DW", BarMenuManifest(", \"barMenu\": [ { \"id\": \"x\", \"tooltip\": \"X\", \"icon\": \"x\", \"command\": \"/rserver x\" } ]"), out err);
+        Check(err.Length == 0 && m.Windows[0].Menu.Length == 1 && m.Windows[0].Menu[0].Icon == "" && m.Windows[0].Menu[0].Command == "/rserver x",
+            "a non-glyph icon keeps the item with Icon \"\"");
+    }
+
+    private static void BarMenuHoverTiming()
+    {
+        Case("bar dropdown: hover timer");
+        var h = new BarMenuHover();
+        h.Update("a", false, 0.0);
+        h.Update("a", false, 0.10);
+        Check(h.OpenFor == null, "hovering for 0.10 s: not open yet");
+        h.Update("a", false, 0.16);
+        Check(h.OpenFor == "a", "hovering for 0.16 s: open");
+
+        h = new BarMenuHover();
+        h.Update("a", false, 0.0);
+        h.Update("a", false, 0.10);
+        h.Update(null, false, 0.11);
+        h.Update(null, false, 0.20);
+        h.Update(null, false, 0.30);
+        Check(h.OpenFor == null, "a sweep across the icon (0.10 s) never opens it");
+
+        h = new BarMenuHover();
+        h.Update("a", false, 0.0);
+        h.Update("a", false, 0.20);
+        Check(h.OpenFor == "a", "(setup) open on a");
+        Feed(h, "a", 0.30, 0.90);
+        h.Update(null, false, 1.0);
+        h.Update(null, false, 1.10);
+        h.Update(null, true, 1.20);
+        h.Update(null, true, 1.25);
+        Check(h.OpenFor == "a", "leaving the icon and reaching the dropdown 0.20 s later: still open (the gap is covered)");
+
+        h = new BarMenuHover();
+        h.Update("a", false, 0.0);
+        h.Update("a", false, 0.20);
+        Feed(h, "a", 0.30, 0.90);
+        h.Update(null, false, 1.0);
+        h.Update(null, false, 1.29);
+        Check(h.OpenFor == "a", "gone for 0.29 s: still open");
+        h.Update(null, false, 1.31);
+        Check(h.OpenFor == null, "gone for 0.31 s: closed");
+
+        h = new BarMenuHover();
+        h.Update("a", false, 0.0);
+        h.Update("a", false, 0.20);
+        Feed(h, "a", 0.30, 1.90);
+        h.Update("b", false, 2.0);
+        Check(h.OpenFor == "b", "an open dropdown switches to another icon at once");
+
+        h = new BarMenuHover();
+        h.Update("a", false, 0.0);
+        h.Update("a", false, 0.20);
+        h.Close();
+        Check(h.OpenFor == null, "Close() closes");
+        Feed(h, "a", 0.30, 4.90);
+        h.Update("a", false, 5.0);
+        Check(h.OpenFor == null, "still hovering the same icon: not reopened");
+        h.Update(null, false, 5.10);
+        Feed(h, null, 5.20, 5.90);
+        h.Update("a", false, 6.0);
+        Check(h.OpenFor == null, "hovered again but not for OpenDelay yet");
+        h.Update("a", false, 6.16);
+        Check(h.OpenFor == "a", "left and hovered again for OpenDelay: reopens");
+        Check(BarMenuHover.OpenDelay == 0.15 && BarMenuHover.CloseDelay == 0.30, "delays are 0.15 s and 0.30 s");
+
+        // The popped-out bar draws in another ImGui context whose clock starts near 0.
+        h = new BarMenuHover();
+        h.Update("a", false, 0.0);
+        h.Update("a", false, 0.20);
+        h.Update(null, false, 1000.0);
+        h.Update(null, false, 0.05);
+        Check(h.OpenFor == null, "the clock jumping back (a pop-out's own context): reset, closed");
+
+        // A bar that wasn't drawn for a while sends no frames.
+        h = new BarMenuHover();
+        h.Update("a", false, 0.0);
+        h.Update("a", false, 0.20);
+        h.Update("a", false, 0.20 + BarMenuHover.ResetGap + 0.01);
+        Check(h.OpenFor == null, "a forward gap of more than 0.5 s: reset, closed");
+    }
+
+    // Frames from..to every 0.1 s (a real run draws every frame; the timer resets on a gap over 0.5 s).
+    private static void Feed(BarMenuHover h, string? hovered, double from, double to)
+    {
+        for (double t = from; t <= to + 1e-9; t += 0.1) h.Update(hovered, false, t);
+    }
+
+    private static void BarMenuReload()
+    {
+        Case("bar dropdown: a barMenu-only change is seen by the host");
+        string one = BarMenuManifest(", \"barMenu\": [ { \"id\": \"a\", \"tooltip\": \"A\", \"icon\": \"\", \"command\": \"/rserver a\" } ]");
+        SectionWindowDecl w1 = SectionManifestParser.Parse("DW", one, out _).Windows[0];
+        SectionWindowDecl w1Again = SectionManifestParser.Parse("DW", one, out _).Windows[0];
+        SectionWindowDecl w2 = SectionManifestParser.Parse("DW", one.Replace("/rserver a", "/rserver b"), out _).Windows[0];
+        SectionWindowDecl w3 = SectionManifestParser.Parse("DW", BarMenuManifest(""), out _).Windows[0];
+        Check(WindowPlan.Signature(w1) == WindowPlan.Signature(w2), "(the panel signature ignores the menu: no re-registration)");
+        Check(WindowPlan.MenuSignature(w1) == WindowPlan.MenuSignature(w1Again), "the same menu parsed twice: same menu signature");
+        Check(WindowPlan.MenuSignature(w1) != WindowPlan.MenuSignature(w2), "a changed command: new menu signature");
+        Check(WindowPlan.MenuSignature(w1) != WindowPlan.MenuSignature(w3), "menu removed: new menu signature");
+        Check(WindowPlan.MenuSignature(w3) == WindowPlan.MenuSignature(w3 with { BarMenu = null }), "no menu is always the same signature");
+    }
+    // ImGui 1.91.6's ImGuiErrorRecoveryState, in field order: windows, IDs, tree nodes, colours,
+    // style vars, fonts, focus scopes, groups, item flags, popups, disabled. The base values are
+    // the ones a 32-bit probe of our cimgui.dll read inside a panel's body child (2026-10-21).
+    private static short[] Rec(params short[] f) => f;
+
+    private static void StackCheckAfterPluginDraw()
+    {
+        Case("plugin windows: ImGui stacks after a plugin's draw");
+        short[] given = Rec(3, 2, 0, 0, 0, 1, 3, 0, 1, 0, 0);
+        Check(ImGuiStackState.Fields == 11 && ImGuiStackState.RecordBytes == 22 && ImGuiStackState.Names.Length == 11,
+            "11 shorts, 22 bytes, a name each");
+        Check(ImGuiStackState.Compare(given, (short[])given.Clone()) == StackCheck.Balanced, "as found: balanced");
+        Check(ImGuiStackState.IdsAtBase(Rec(3, 1, 0, 0, 0, 0, 3, 0, 1, 0, 0)), "the body's start (one ID) is a base to recover to");
+        Check(!ImGuiStackState.IdsAtBase(given), "inside the face's PushID it isn't (the recovery would pop the caller's IDs)");
+
+        // Probe frame 1: two colours, a style var, two IDs, a font, a group, a disabled block, a tree node.
+        short[] leaked = Rec(3, 4, 1, 2, 1, 2, 3, 1, 1, 0, 1);
+        Check(ImGuiStackState.Compare(given, leaked) == StackCheck.LeftOpen, "pushes left open: ImGui unwinds them");
+        string what = ImGuiStackState.Describe(given, leaked);
+        Check(what == "IDs +2, tree nodes +1, colours +2, style vars +1, fonts +1, groups +1, disabled +1",
+            "the log says what was left: " + what);
+        Check(ImGuiStackState.CanRecover(given, leaked), "same window depth: recoverable");
+
+        // A child window left open (with a table inside): deeper, still recoverable.
+        short[] child = Rec(4, 1, 0, 1, 0, 1, 5, 0, 1, 0, 0);
+        Check(ImGuiStackState.Compare(given, child) == StackCheck.LeftOpen,
+            "a child window left open (its own IDs aren't compared with the body's)");
+        Check(ImGuiStackState.Describe(given, child) == "windows +1, colours +1, focus scopes +2",
+            "the log leaves out the other window's IDs: " + ImGuiStackState.Describe(given, child));
+        Check(ImGuiStackState.CanRecover(given, child), "a deeper window stack is recoverable");
+        short[] childPopped = Rec(4, 1, 0, -1, 0, 1, 5, 0, 1, 0, 0);
+        Check(ImGuiStackState.Compare(given, childPopped) == StackCheck.ClosedTooMuch, "a context stack below, even in a deeper window");
+
+        // The plugin ended the host's body child (one End too many) and left a colour and a font.
+        short[] ended = Rec(2, 1, 0, 1, 0, 2, 2, 0, 1, 0, 0);
+        Check(ImGuiStackState.Compare(given, ended) == StackCheck.ClosedTooMuch, "ended a window it didn't begin");
+        Check(!ImGuiStackState.CanRecover(given, ended), "ImGui's recovery can't go back up to the host's window");
+        Check(ImGuiStackState.GlobalPops(given, ended) == (1, 0, 1), "only the context's colours and fonts are popped by hand");
+        Check(ImGuiStackState.Describe(given, ended) == "windows -1, colours +1, fonts +1, focus scopes -1",
+            "negative changes are shown with their sign: " + ImGuiStackState.Describe(given, ended));
+
+        // Popped the host's colours: below the record, nothing to pop.
+        short[] overPopped = Rec(3, 2, 0, -2, 0, 1, 3, 0, 1, 0, 0);
+        Check(ImGuiStackState.Compare(given, overPopped) == StackCheck.ClosedTooMuch, "popped what it didn't push");
+        Check(ImGuiStackState.GlobalPops(given, overPopped) == (0, 0, 0), "never pops below the record");
+        Check(ImGuiStackState.Describe(given, given) == "nothing", "no change: nothing");
+
+        // The first-use size check (the record filled with 0xCC, then written by ImGui).
+        byte[] rec = Enumerable.Repeat((byte)0xCC, 64).ToArray();
+        for (int i = 0; i < 22; i++) rec[i] = (byte)(i % 2 == 0 ? 1 : 0);
+        Check(ImGuiStackState.WroteExpectedSize(rec, 0xCC), "22 bytes written: the layout expected");
+        rec[30] = 0;
+        Check(!ImGuiStackState.WroteExpectedSize(rec, 0xCC), "more written: a different layout, the guard stays off");
+        Check(!ImGuiStackState.WroteExpectedSize(Enumerable.Repeat((byte)0xCC, 64).ToArray(), 0xCC), "nothing written: off");
     }
 
     // ── Harness ────────────────────────────────────────────────────────

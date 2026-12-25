@@ -108,7 +108,14 @@ internal static unsafe class ChatCommandDispatcher
         }
     }
 
-    public static bool Dispatch(string? text)
+    /// <summary>A line from a plugin, a command file or the login commands (<see cref="ChatCommandOrigin.Script"/>).</summary>
+    public static bool Dispatch(string? text) => Dispatch(text, ChatCommandOrigin.Script);
+
+    /// <summary>
+    /// Runs a chat line as if typed. <paramref name="origin"/> says who sent it, for the answer of an
+    /// engine /rc command (RynthCoreChatCommands): Player for a RynthCore hotkey, Script for the rest.
+    /// </summary>
+    public static bool Dispatch(string? text, ChatCommandOrigin origin)
     {
         if (string.IsNullOrWhiteSpace(text))
             return false;
@@ -128,7 +135,7 @@ internal static unsafe class ChatCommandDispatcher
         // from the drain, where IsOnMainThread is satisfied and the body
         // below runs directly — so there's only one code path to keep in sync.
         if (!MainThreadGuard.IsOnMainThread())
-            return AcMainThreadQueue.EnqueueChatCommand(text);
+            return AcMainThreadQueue.EnqueueChatCommand(text, origin);
 
         try
         {
@@ -139,7 +146,7 @@ internal static unsafe class ChatCommandDispatcher
             // RynthCore engine commands (/rc ...) are handled before plugin
             // pre-dispatch and before any AC chat routing so they work even
             // when the overlay is hidden and no plugin can eat the line.
-            if (RynthCoreChatCommands.TryHandle(trimmed))
+            if (RynthCoreChatCommands.TryHandle(trimmed, origin))
                 return true;
 
             // Expand shorthand: /s → /say, /t → /tell, /e → /emote
@@ -161,7 +168,15 @@ internal static unsafe class ChatCommandDispatcher
                 _inPluginPreDispatch = true;
                 try
                 {
-                    if (PluginManager.DispatchChatBarEnter(trimmed))
+                    // The player's line (a hotkey's /ra command): a /rc line a plugin runs while it
+                    // handles it is the player's too (RynthCoreChatCommands.PlayerLine).
+                    if (origin == ChatCommandOrigin.Player)
+                    {
+                        using (RynthCoreChatCommands.PlayerLine())
+                            if (PluginManager.DispatchChatBarEnter(trimmed))
+                                return true;
+                    }
+                    else if (PluginManager.DispatchChatBarEnter(trimmed))
                         return true;
                 }
                 catch (Exception ex)
@@ -195,9 +210,11 @@ internal static unsafe class ChatCommandDispatcher
             if (StartsWithCmd(trimmed, "/emote "))
                 return DispatchEmote(trimmed.Substring(7));
 
-            // /e message (soul emote — client-side)
-            if (StartsWithCmd(trimmed, "/me "))
-                return DispatchSoulEmote(trimmed.Substring(4));
+            // /me message: AC's @emote ("Name looks menacingly at the mob"). It sent a soul emote
+            // (the text half of an action emote) until 2026-11-26. "/me" alone: AC's own @emote
+            // answers with how to use it. (/e and /em are AC's own: they take the parser path below.)
+            if (ChatLineRoute.IsMeEmote(trimmed, out string meText))
+                return meText.Length > 0 ? DispatchEmote(meText) : DispatchRaw("@emote");
 
             // /tell Name, message
             if (StartsWithCmd(trimmed, "/tell "))
@@ -213,9 +230,27 @@ internal static unsafe class ChatCommandDispatcher
             if (StartsWithCmd(trimmed, "/f "))
                 return DispatchRaw(trimmed);
 
+            // AC's emote forms without a '/' (@e, @emote, "; text", "*wave*"): AC's own parser,
+            // as typed in its chat bar (ChatLineRoute.cs). As speech they were said word for word.
+            if (ChatLineRoute.IsAcEmoteLine(trimmed))
+                return DispatchRaw(trimmed);
+
+            // Any other @command (@loc, @friends, @age, @myquests): AC's parser too, as its chat
+            // bar does, so the client's own commands work and the rest still reach the server.
+            if (ChatLineRoute.IsAtCommand(trimmed))
+                return DispatchAtCommand(trimmed);
+
             // Bare text → say
             if (!trimmed.StartsWith("/", StringComparison.Ordinal))
                 return DispatchSay(trimmed);
+
+            // Last of all: "/wave" alone (and AC's other standard emotes, ChatSlashEmote.cs) is AC's
+            // "*Wave*". Only here, after the engine's /rc, every plugin's commands (Lua's too), the
+            // routes above and AC's own command words (none is an emote name) had their turn, so a
+            // real command always wins. Through the Decal bridge too: DispatchRaw hands "*Wave*" to
+            // Decal's InvokeChatParser, the same route a typed "*wave*" already takes there.
+            if (ChatSlashEmote.TryMatch(trimmed, out string emoteLine))
+                return DispatchRaw(emoteLine);
 
             // Everything else (arbitrary slash commands like /smite) → raw chat path
             return DispatchRaw(trimmed);
@@ -364,7 +399,37 @@ internal static unsafe class ChatCommandDispatcher
             return DecalBridgeHost.TryInvokeChatParser(command);
         if (ChatCallbackHooks.TryDispatchDirect(command))
             return true;
+        // No chat target captured yet this login (nothing has gone through AC's chat bar): the
+        // keystrokes below are lost on a client in the background, or with RynthChat popped out,
+        // while the dispatch says ok. A server command goes to the server as "@command" instead
+        // (ServerCommandFallback); only AC's own commands still need the keystrokes.
+        if (ServerCommandFallback.TryAsServerCommand(command, out string? atCommand))
+        {
+            LogoffOriginProbe.RecordChat("ServerCommand fallback", atCommand!);
+            if (DispatchSay(atCommand!))
+            {
+                if (Interlocked.Increment(ref _fallbackSentLogged) <= 5)
+                    RynthLog.Compat($"ChatDispatch: no chat target captured yet; '{command.Trim()}' sent to the server as '{atCommand}'.");
+                return true;
+            }
+        }
         return SimulateChatInput(command);
+    }
+
+    private static int _fallbackSentLogged;
+
+    /// <summary>
+    /// An @command for AC's parser. Only the direct routes: where AC's parser can't be reached
+    /// that way the line goes out as speech text, as every @command did before 2026-11-26 (the
+    /// server still runs its own commands), never as simulated keystrokes.
+    /// </summary>
+    private static bool DispatchAtCommand(string command)
+    {
+        if (DecalBridgeHost.Active)
+            return DecalBridgeHost.TryInvokeChatParser(command);
+        if (ChatCallbackHooks.TryDispatchDirect(command))
+            return true;
+        return DispatchSay(command);
     }
 
     /// <summary>

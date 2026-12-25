@@ -47,6 +47,31 @@ internal sealed class SettingsRows
     private long _seenVersion = -1;
     private bool _editing;
 
+    // The open dropdown's search text (one dropdown is open at a time), and "focus the box" for
+    // the frame the dropdown opens.
+    private string _comboSearch = string.Empty;
+    private bool _comboFocusSearch;
+    // Keyboard picking in the search box (Up / Down / Enter / Escape, SearchPick): the highlighted entry, the
+    // search it was last kept for, and "scroll it into view" after a key.
+    private int _comboHighlight = -1;
+    private string _comboHighlightFor = string.Empty;
+    private bool _comboScroll;
+    private readonly List<int> _comboMatches = new();
+
+    /// <summary>A dropdown with at least this many entries gets a search box at the top.</summary>
+    internal const int ComboSearchMinItems = 8;
+
+    /// <summary>The dropdown search: <paramref name="item"/> contains <paramref name="query"/>, ignoring case (an empty query matches all).</summary>
+    internal static bool ComboMatch(string item, string query) => SearchPick.Matches(item, query);
+
+    /// <summary>The first entry the search matches (what Enter picks), else -1.</summary>
+    internal static int FirstComboMatch(string[] items, string query)
+    {
+        for (int i = 0; i < items.Length; i++)
+            if (ComboMatch(items[i], query)) return i;
+        return -1;
+    }
+
     // Typed-value buffers, one per numeric row (UTF-8, NUL-terminated).
     private sealed class NumberEdit
     {
@@ -67,7 +92,8 @@ internal sealed class SettingsRows
     public void Sync()
     {
         var snap = UiSources.Settings.Current;
-        if (snap != null && snap.Version != _seenVersion && !_editing)
+        // A copy with no snapshot behind it takes the first one even while a box is being typed in.
+        if (snap != null && (snap.Version != _seenVersion || _data.Base == null) && (!_editing || _data.Base == null))
         {
             _seenVersion = snap.Version;
             _data = snap.Value.Clone();
@@ -125,7 +151,7 @@ internal sealed class SettingsRows
             case SettingKind.Float:
             case SettingKind.Double: NumberRow(row, w); break;
             case SettingKind.Combo: ComboRow(row, w); break;
-            case SettingKind.Section: Section(row.Label, w); break;
+            case SettingKind.Section: Section(row.Label, w, row.Scope, row.ScopeTip); break;
             case SettingKind.Spacer: ImGuiNET.ImGui.Dummy(new Vector2(0, 6)); break;
             case SettingKind.Note: Note(row.Label, w); break;
             case SettingKind.CraftingStatus: CraftingStatus(row); break;
@@ -183,10 +209,15 @@ internal sealed class SettingsRows
         ImGuiNET.ImGui.Dummy(new Vector2(0, 4));
     }
 
-    private void SaveCategories(string levels)
+    private void SaveCategories(string levels) => Edit(d => d.DiagCategories = levels);
+
+    /// <summary>One row's edit: applied to the copy and saved (SettingsCommands.ApplyEdit).</summary>
+    private void Edit(Action<RynthAiSettings> edit)
     {
-        _data.DiagCategories = levels;
-        SettingsCommands.Save(_data.Clone());
+        var snap = UiSources.Settings.Current;
+        if (snap != null && _data.Base == null) _seenVersion = snap.Version;
+        if (SettingsCommands.ApplyEdit(ref _data, snap?.Value, edit))
+            SettingsCommands.Save(_data.Clone());
     }
 
     // Label, then a full-width box; the value commits on Enter or focus loss (like the number boxes).
@@ -220,8 +251,7 @@ internal sealed class SettingsRows
             _textEdits.Remove(row);
             if (!string.Equals(text, saved, StringComparison.Ordinal))
             {
-                row.SetText?.Invoke(_data, text);
-                SettingsCommands.Save(_data.Clone());
+                Edit(d => row.SetText?.Invoke(d, text));
             }
         }
         else if (active) _textEdits[row] = text;
@@ -251,40 +281,78 @@ internal sealed class SettingsRows
         ImGuiNET.ImGui.TextUnformatted(row.Label);
         ImGuiNET.ImGui.PopStyleColor();
         ImGuiNET.ImGui.SameLine(Math.Max(ImGuiNET.ImGui.GetCursorPosX() + 8, w * 0.45f));
-        if (ImGuiNET.ImGui.Button(row.ButtonText ?? row.Label))
+        bool clicked = ImGuiNET.ImGui.Button(row.ButtonText ?? row.Label);
+        Tooltip(row);
+        if (row.Confirm != null)
+        {
+            // Asks first: the question, then the button's own caption to go ahead, or Cancel.
+            if (clicked)
+            {
+                _confirmText = row.Confirm();
+                ImGuiNET.ImGui.OpenPopup("##confirm");
+            }
+            clicked = ConfirmPopup(row.ButtonText ?? row.Label);
+        }
+        if (clicked)
         {
             // A settings edit is applied to this copy and saved like a typed value (the number
             // boxes re-sync from the copy next frame); Click, when also set, runs after.
             if (row.Edit != null)
-            {
-                row.Edit(_data);
-                SettingsCommands.Save(_data.Clone());
-            }
+                Edit(row.Edit);
             row.Click?.Invoke();
         }
-        Tooltip(row);
     }
 
-    private void Changed(SettingRow row, double value)
+    private string _confirmText = string.Empty;
+
+    /// <summary>The open confirmation (the row's ID scope): true when the player went ahead.</summary>
+    private bool ConfirmPopup(string caption)
     {
-        row.Set!(_data, value);
-        SettingsCommands.Save(_data.Clone());
+        ImGuiNET.ImGui.PushStyleColor(ImGuiCol.PopupBg, ShellBg);
+        ImGuiNET.ImGui.PushStyleColor(ImGuiCol.Border, Teal);
+        ImGuiNET.ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(12, 10));
+        bool open = ImGuiNET.ImGui.BeginPopup("##confirm");
+        ImGuiNET.ImGui.PopStyleVar();
+        ImGuiNET.ImGui.PopStyleColor(2);
+        if (!open) return false;
+        bool go = false;
+        try
+        {
+            ImGuiNET.ImGui.PushStyleColor(ImGuiCol.Text, TextDim);
+            ImGuiNET.ImGui.TextUnformatted(_confirmText);
+            ImGuiNET.ImGui.PopStyleColor();
+            ImGuiNET.ImGui.Dummy(new Vector2(0, 4));
+            if (ImGuiNET.ImGui.Button(caption.TrimEnd('.') + "##confirm_go")) { go = true; ImGuiNET.ImGui.CloseCurrentPopup(); }
+            ImGuiNET.ImGui.SameLine(0, 8);
+            if (ImGuiNET.ImGui.Button("Cancel##confirm_no")) ImGuiNET.ImGui.CloseCurrentPopup();
+        }
+        finally { ImGuiNET.ImGui.EndPopup(); }
+        return go;
     }
+
+    private void Changed(SettingRow row, double value) => Edit(d => row.Set!(d, value));
 
     // Square dot + label; the whole row toggles.
+    /// <summary><paramref name="abgr"/> at <paramref name="a"/> of its alpha (a greyed-out row).</summary>
+    private static uint Faded(uint abgr, float a) => a >= 1f ? abgr : (abgr & 0x00FFFFFFu) | ((uint)((abgr >> 24) * a) << 24);
+
     private void BoolRow(SettingRow row, float w)
     {
         var dl = ImGuiNET.ImGui.GetWindowDrawList();
         ImGuiNET.ImGui.Dummy(new Vector2(0, 2));
         Vector2 p = ImGuiNET.ImGui.GetCursorScreenPos();
-        bool on = row.Get!(_data) != 0;
+        // Greyed out (DisabledWhen): shown off, not clickable, and the tooltip says why.
+        bool disabled = row.IsDisabled(_data);
+        bool on = !disabled && row.Get!(_data) != 0;
         float labelW = ImGuiNET.ImGui.CalcTextSize(row.Label).X;
-        if (ImGuiNET.ImGui.InvisibleButton("##b", new Vector2(Math.Min(w, 18 + labelW), 16)))
+        if (ImGuiNET.ImGui.InvisibleButton("##b", new Vector2(Math.Min(w, 18 + labelW), 16)) && !disabled)
             Changed(row, on ? 0 : 1);
-        if (ImGuiNET.ImGui.IsItemHovered()) ImGuiNET.ImGui.SetMouseCursor(ImGuiMouseCursor.Hand);
-        Tooltip(row);
-        dl.AddRectFilled(p + new Vector2(0, 2), p + new Vector2(12, 14), on ? ToggleOn : ToggleOff, 2);
-        dl.AddText(p + new Vector2(18, (16 - ImGuiNET.ImGui.GetFontSize()) * 0.5f), TextDim, row.Label);
+        if (ImGuiNET.ImGui.IsItemHovered() && !disabled) ImGuiNET.ImGui.SetMouseCursor(ImGuiMouseCursor.Hand);
+        if (disabled && row.DisabledTip != null) { if (ImGuiNET.ImGui.IsItemHovered()) SafeImGui.SetTooltip(row.DisabledTip); }
+        else Tooltip(row);
+        float alpha = disabled ? 0.4f : 1f;
+        dl.AddRectFilled(p + new Vector2(0, 2), p + new Vector2(12, 14), Faded(on ? ToggleOn : ToggleOff, alpha), 2);
+        dl.AddText(p + new Vector2(18, (16 - ImGuiNET.ImGui.GetFontSize()) * 0.5f), Faded(TextDim, alpha), row.Label);
         ImGuiNET.ImGui.Dummy(new Vector2(0, 2));
     }
 
@@ -412,11 +480,13 @@ internal sealed class SettingsRows
         return double.TryParse(Encoding.UTF8.GetString(buffer, 0, len), NumberStyles.Float, CultureInfo.InvariantCulture, out value);
     }
 
-    // Label | [current item]; click opens a 220 px list with the current item highlighted.
+    // Label | [current item]; click opens a 280 px list with the current item highlighted. A long
+    // list (ComboSearchMinItems or more) has a search box at the top that stays while the list scrolls.
     private void ComboRow(SettingRow row, float w)
     {
         var dl = ImGuiNET.ImGui.GetWindowDrawList();
-        string[] items = row.Items!;
+        string[] items = row.CurrentItems;
+        if (items.Length == 0) return;
         int current = Math.Clamp((int)row.Get!(_data), 0, items.Length - 1);
         ImGuiNET.ImGui.Dummy(new Vector2(0, 2));
         Vector2 p = ImGuiNET.ImGui.GetCursorScreenPos();
@@ -428,8 +498,13 @@ internal sealed class SettingsRows
         ImGuiNET.ImGui.SetCursorScreenPos(bp);
         if (ImGuiNET.ImGui.InvisibleButton("##combo", new Vector2(btnW, 20)))
         {
-            ImGuiNET.ImGui.SetNextWindowPos(new Vector2(Math.Max(bp.X + btnW - 220, 0), bp.Y + 20));
+            ImGuiNET.ImGui.SetNextWindowPos(new Vector2(Math.Max(bp.X + btnW - 280, 0), bp.Y + 20));
             ImGuiNET.ImGui.OpenPopup("##combo_list");
+            _comboSearch = string.Empty;
+            _comboFocusSearch = true;
+            _comboHighlight = current;
+            _comboHighlightFor = string.Empty;
+            _comboScroll = true;
         }
         bool hot = ImGuiNET.ImGui.IsItemHovered();
         Tooltip(row);
@@ -444,25 +519,67 @@ internal sealed class SettingsRows
         ImGuiNET.ImGui.PushStyleColor(ImGuiCol.Border, Teal);
         ImGuiNET.ImGui.PushStyleVar(ImGuiStyleVar.PopupRounding, 4f);
         ImGuiNET.ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(2, 2));
-        ImGuiNET.ImGui.SetNextWindowSize(new Vector2(220, items.Length * 21 + 4));
-        bool open = ImGuiNET.ImGui.BeginPopup("##combo_list");
+        // Cap height and scroll: Recall Item can list 30+ pack gems (2026-11-30). The search box sits
+        // above the scrolling list, so it never scrolls away.
+        bool search = items.Length >= ComboSearchMinItems;
+        int shown = 0;
+        for (int i = 0; i < items.Length; i++)
+            if (!search || ComboMatch(items[i], _comboSearch)) shown++;
+        const float searchH = 26f;
+        float listH = Math.Min(Math.Max(shown, 1) * 21f + 4f, 320f);
+        ImGuiNET.ImGui.SetNextWindowSize(new Vector2(280, listH + (search ? searchH : 0f) + 4f));
+        bool open = ImGuiNET.ImGui.BeginPopup("##combo_list", ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse);
         ImGuiNET.ImGui.PopStyleVar(2);
         ImGuiNET.ImGui.PopStyleColor(2);
         if (open)
         {
+            if (search)
+            {
+                if (_comboFocusSearch) { ImGuiNET.ImGui.SetKeyboardFocusHere(); _comboFocusSearch = false; }
+                ImGuiNET.ImGui.SetNextItemWidth(-1);
+                ImGuiNET.ImGui.InputTextWithHint("##combo_search", "Search...", ref _comboSearch, 64u);
+                if (ImGuiNET.ImGui.IsItemHovered()) ImGuiNET.ImGui.SetTooltip("Type to filter the list. Up / Down move, Enter picks (the first match if none is lit), Esc closes.");
+                SearchKey key = FaceKit.ReadSearchKey();
+                SearchPick.Filter(items, _comboSearch, _comboMatches);
+                if (_comboSearch != _comboHighlightFor)
+                {
+                    _comboHighlightFor = _comboSearch;
+                    _comboHighlight = SearchPick.Keep(_comboMatches, _comboHighlight);
+                }
+                var (hl, pick, close) = SearchPick.Apply(key, _comboMatches, _comboHighlight);
+                if (hl != _comboHighlight) { _comboHighlight = hl; _comboScroll = true; }
+                if (pick >= 0) Changed(row, pick);
+                if (pick >= 0 || close)
+                {
+                    ImGuiNET.ImGui.CloseCurrentPopup();
+                    ImGuiNET.ImGui.EndPopup();
+                    ImGuiNET.ImGui.SetCursorScreenPos(new Vector2(p.X, p.Y + 22));
+                    ImGuiNET.ImGui.Dummy(new Vector2(0, 2));
+                    return;
+                }
+            }
+            ImGuiNET.ImGui.BeginChild("##combo_items", new Vector2(0, listH), ImGuiChildFlags.None,
+                shown * 21f + 4f > listH ? ImGuiWindowFlags.AlwaysVerticalScrollbar : ImGuiWindowFlags.None);
             var pdl = ImGuiNET.ImGui.GetWindowDrawList();
             float iw = ImGuiNET.ImGui.GetContentRegionAvail().X;
+            if (shown == 0) ImGuiNET.ImGui.TextDisabled("  No match");
             for (int i = 0; i < items.Length; i++)
             {
+                if (search && !ComboMatch(items[i], _comboSearch)) continue;
                 ImGuiNET.ImGui.PushID(i);
                 Vector2 ip = ImGuiNET.ImGui.GetCursorScreenPos();
                 bool picked = ImGuiNET.ImGui.InvisibleButton("##item", new Vector2(iw, 20));
                 bool ih = ImGuiNET.ImGui.IsItemHovered();
+                bool lit = search && i == _comboHighlight;
+                if (lit && _comboScroll) { _comboScroll = false; FaceKit.ScrollHighlightIntoView(); }
+                if (ih && search && ImGuiNET.ImGui.GetIO().MouseDelta != Vector2.Zero) _comboHighlight = i;   // the mouse moves the highlight too
                 ImGuiNET.ImGui.PopID();
                 bool sel = i == current;
-                pdl.AddRectFilled(ip, ip + new Vector2(iw, 20), sel ? TabActive : ih ? Lighten(BtnFill) : BtnFill);
-                pdl.AddRect(ip, ip + new Vector2(iw, 20), BtnBord);
+                pdl.AddRectFilled(ip, ip + new Vector2(iw, 20), sel ? TabActive : ih || lit ? Lighten(BtnFill) : BtnFill);
+                pdl.AddRect(ip, ip + new Vector2(iw, 20), lit ? Teal : BtnBord);
+                pdl.PushClipRect(ip, ip + new Vector2(iw - 2, 20), true);
                 pdl.AddText(f10, f10.FontSize, ip + new Vector2(6, (20 - f10.FontSize) * 0.5f), sel ? Teal : TextDim, items[i]);
+                pdl.PopClipRect();
                 ImGuiNET.ImGui.Dummy(new Vector2(0, 1));
                 if (picked)
                 {
@@ -470,6 +587,7 @@ internal sealed class SettingsRows
                     ImGuiNET.ImGui.CloseCurrentPopup();
                 }
             }
+            ImGuiNET.ImGui.EndChild();
             ImGuiNET.ImGui.EndPopup();
         }
 
@@ -477,17 +595,55 @@ internal sealed class SettingsRows
         ImGuiNET.ImGui.Dummy(new Vector2(0, 2));
     }
 
-    private static void Section(string text, float w)
+    private static void Section(string text, float w, string? scope = null, string? scopeTip = null) =>
+        SectionHeading(text, w, scope, scopeTip, null);
+
+    /// <summary>
+    /// A section heading that is also a link (Settings' search: "Tab > Section", ImGui/Panels/SettingsFace.cs):
+    /// the same bar, its title lit on hover with <paramref name="linkTip"/>; true on the frame it is clicked.
+    /// </summary>
+    internal static bool SectionLink(string text, float w, string? scope, string? scopeTip, string linkTip) =>
+        SectionHeading(text, w, scope, scopeTip, linkTip);
+
+    private static bool SectionHeading(string text, float w, string? scope, string? scopeTip, string? linkTip)
     {
         var dl = ImGuiNET.ImGui.GetWindowDrawList();
         ImGuiNET.ImGui.Dummy(new Vector2(0, 4));
         Vector2 p = ImGuiNET.ImGui.GetCursorScreenPos();
         ImFontPtr bold = ImGuiFonts.Get(UiFont.UiBold11);
         float h = bold.FontSize + 4;
+        bool clicked = false, hot = false, tagHot = false;
+        if (linkTip != null)
+        {
+            // The button is the heading's place in the layout (as the Dummy below is for a plain heading).
+            clicked = ImGuiNET.ImGui.InvisibleButton("##section_link", new Vector2(w, h));
+            hot = ImGuiNET.ImGui.IsItemHovered();
+        }
         dl.AddRectFilled(p, p + new Vector2(w, h), TabActive);
-        dl.AddText(bold, bold.FontSize, p + new Vector2(4, 2), Amber, text);
-        ImGuiNET.ImGui.Dummy(new Vector2(w, h));
+        dl.AddText(bold, bold.FontSize, p + new Vector2(4, 2), hot ? Teal : Amber, text);
+        // Where the section is saved (SettingsSchema.WithScopes): small and muted on the right, its
+        // tooltip on hover; left out when it would run into the title.
+        if (!string.IsNullOrEmpty(scope))
+        {
+            ImFontPtr small = ImGuiFonts.Get(UiFont.Ui9);
+            float tw = small.CalcTextSizeA(small.FontSize, float.MaxValue, 0f, scope).X;
+            float titleW = bold.CalcTextSizeA(bold.FontSize, float.MaxValue, 0f, text).X;
+            Vector2 tp = new(MathF.Round(p.X + w - 6 - tw), MathF.Round(p.Y + (h - small.FontSize) * 0.5f));
+            if (tp.X > p.X + 4 + titleW + 12)
+            {
+                dl.AddText(small, small.FontSize, tp, Mute, scope);
+                if (!string.IsNullOrEmpty(scopeTip) && ImGuiNET.ImGui.IsMouseHoveringRect(tp - new Vector2(3, 2), tp + new Vector2(tw + 3, small.FontSize + 2))
+                    && ImGuiNET.ImGui.IsWindowHovered(ImGuiHoveredFlags.ChildWindows))
+                {
+                    tagHot = true;
+                    SafeImGui.SetTooltip(scopeTip);
+                }
+            }
+        }
+        if (linkTip == null) ImGuiNET.ImGui.Dummy(new Vector2(w, h));
+        else if (hot && !tagHot) SafeImGui.SetTooltip(linkTip);
         ImGuiNET.ImGui.Dummy(new Vector2(0, 2));
+        return clicked;
     }
 
     private static void Note(string text, float w)

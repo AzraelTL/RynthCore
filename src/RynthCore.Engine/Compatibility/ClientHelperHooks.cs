@@ -242,6 +242,7 @@ internal static class ClientHelperHooks
     /// keep the game action (header + tool + count + ids, 420 bytes) inside one network fragment.</summary>
     public const int MaxSalvageDirectItems = 100;
     private static int _currentGroundContainerId;
+    private static int _groundGoneLogged;
 
     // ── Pattern-resolved binding (1a hardening, 2026-06-05) ─────────────
     // The *Va consts above are FALLBACKs; these signatures (verified unique + landing exactly
@@ -414,6 +415,8 @@ internal static class ClientHelperHooks
         if (_setSelectedObject == null)
             return false;
 
+        // A plugin's (or the engine's) select, not the player's: PlayerPicks leaves it out.
+        PlayerPicks.BeginApiSelect();
         try
         {
             _setSelectedObject(objectId, 1);
@@ -423,6 +426,7 @@ internal static class ClientHelperHooks
         {
             return false;
         }
+        finally { PlayerPicks.EndApiSelect(); }
     }
 
     /// <summary>
@@ -447,11 +451,17 @@ internal static class ClientHelperHooks
             return false;
         if (!ClientObjectHooks.TryGetWeenieObjectPtr(objectId, out _))
             return false;   // despawned / died / left range since the click
+        // The player's own click on a radar dot or nameplate (PlayerPicks, API v100).
         if (GetSelectedItemId() == objectId)
+        {
+            PlayerPicks.Record(objectId, PlayerPicks.Kind.Selected, "overlay click");
             return true;    // already the selection: nothing to redo
+        }
 
         AcActionTrace.Record("OverlaySelect", objectId);
-        return SetSelectedObjectId(objectId);
+        bool selected = SetSelectedObjectId(objectId);
+        if (selected) PlayerPicks.Record(objectId, PlayerPicks.Kind.Selected, "overlay click");
+        return selected;
     }
 
     public static uint GetSelectedItemId()
@@ -599,6 +609,7 @@ internal static class ClientHelperHooks
         if (IsFullOwnedContainer(targetContainerId))
             return false;
 
+        SplitGlobals keep = SplitGlobals.Read();
         try
         {
             // P0 (2026-06-24): defensively restore the whole-move split globals to
@@ -621,6 +632,63 @@ internal static class ClientHelperHooks
             // where the slot must be honored, callers should use
             // SplitStackInternal instead.
             _moveItemInternal(IntPtr.Zero, objectId, targetContainerId, slot, amount);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            // 2026-11-26: the two globals are also the retail toolbar's quantity (the number a
+            // player types to buy or split several, which AC's vendor and pack drags read). They are
+            // read inside the call only, so AC's own values go back afterwards: Autocram, RynthSort
+            // or the Inventory panel moving an item no longer turns the player's number into 1.
+            keep.Restore();
+        }
+    }
+
+    /// <summary>
+    /// AC's split_amount / total_stack as they were before one of our moves, put back after it.
+    /// Main thread (the callers run there). An unreadable pair is left alone.
+    /// </summary>
+    private readonly struct SplitGlobals
+    {
+        private readonly int _split, _total;
+        private readonly bool _ok;
+
+        private SplitGlobals(int split, int total) { _split = split; _total = total; _ok = true; }
+
+        public static SplitGlobals Read()
+        {
+            try
+            {
+                return new SplitGlobals(Marshal.ReadInt32(new IntPtr(_splitAmountAddr)), Marshal.ReadInt32(new IntPtr(_totalStackAddr)));
+            }
+            catch
+            {
+                return default;
+            }
+        }
+
+        public void Restore()
+        {
+            if (!_ok) return;
+            try { Marshal.WriteInt32(new IntPtr(_splitAmountAddr), _split); } catch { }
+            try { Marshal.WriteInt32(new IntPtr(_totalStackAddr), _total); } catch { }
+        }
+    }
+
+    /// <summary>
+    /// AC's split_amount: the retail toolbar's quantity (how many of the selected stack or vendor item
+    /// a drag takes). False when it can't be read. Main thread.
+    /// </summary>
+    public static bool TryReadSplitAmount(out int amount)
+    {
+        amount = 0;
+        try
+        {
+            amount = Marshal.ReadInt32(new IntPtr(_splitAmountAddr));
             return true;
         }
         catch
@@ -650,6 +718,7 @@ internal static class ClientHelperHooks
         if (slot < 0) return false;
         if (amount <= 0) return false;
 
+        SplitGlobals keep = SplitGlobals.Read();
         try
         {
             // Force split_amount < total_stack so FUN_00588f70 takes the split
@@ -673,8 +742,9 @@ internal static class ClientHelperHooks
             // onto the 0x55 specific-slot path. DORMANT today (AutoStack uses
             // MergeStackInternal) but fixed defensively. Writes are individually
             // try/caught so a failed restore can't escape the finally.
-            try { Marshal.WriteInt32(new IntPtr(_splitAmountAddr), 1); } catch { }
-            try { Marshal.WriteInt32(new IntPtr(_totalStackAddr), 1); } catch { }
+            // 2026-11-26: AC's own values go back (the retail toolbar's quantity, see
+            // MoveItemInternal), and MoveItemInternal forces 1/1 for its own call anyway.
+            keep.Restore();
         }
     }
 
@@ -1031,6 +1101,21 @@ internal static class ClientHelperHooks
             Interlocked.Exchange(ref _currentGroundContainerId, 0);
     }
 
+    /// <summary>
+    /// The client let go of <paramref name="objectId"/> (it decayed, the server deleted it, or it
+    /// left the client's view). If it was the open ground container, nothing is open any more:
+    /// AC sends no StopViewing for a corpse that goes away, so its id stayed "open" for hours and
+    /// RynthAi kept taking it up again (report R-20261204-051349-d8d0).
+    /// </summary>
+    public static void NotifyObjectGone(uint objectId)
+    {
+        if (objectId == 0) return;
+        int id = unchecked((int)objectId);
+        if (Interlocked.CompareExchange(ref _currentGroundContainerId, 0, id) == id
+            && Interlocked.Increment(ref _groundGoneLogged) <= 5)
+            RynthLog.Compat($"Compat: the open container 0x{objectId:X8} left the client; nothing is open now.");
+    }
+
     private static bool IsValidObjectId(uint objectId)
     {
         return objectId != 0;
@@ -1112,10 +1197,11 @@ internal static class ClientHelperHooks
     // also hook the same function in ChatCallbackHooks.IncomingChatAddTextDetour,
     // which fires when AC processes our own WriteToChat output — guard
     // against unbounded recursion into ourselves.
-    private const int WriteToChatMinIntervalMs = 100;
+    // A burst of up to 12 lines, then one per 100 ms (ChatRateLimiter, 2026-10-28; it was one line
+    // per 100 ms, which cut every multi-line command reply to its first line).
+    private static readonly ChatRateLimiter _chatLimiter = new();
     [System.Runtime.CompilerServices.ModuleInitializer]
     internal static void EnsureChatRateLimiterReady() { /* triggers static init */ }
-    private static long _lastWriteToChatTick;
     [ThreadStatic] private static int _writeToChatDepth;
 
     public static bool WriteToChat(string? text, int chatType)
@@ -1130,11 +1216,8 @@ internal static class ClientHelperHooks
         // dropped before they queue, and drained messages are never re-dropped.
         if (!MainThreadGuard.IsOnMainThread())
         {
-            long now = Environment.TickCount64;
-            long last = System.Threading.Interlocked.Read(ref _lastWriteToChatTick);
-            if (last != 0 && now - last < WriteToChatMinIntervalMs)
+            if (!_chatLimiter.TryTake(Environment.TickCount64))
                 return false;
-            System.Threading.Interlocked.Exchange(ref _lastWriteToChatTick, now);
             return AcMainThreadQueue.EnqueueWriteToChat(text!, chatType);
         }
 

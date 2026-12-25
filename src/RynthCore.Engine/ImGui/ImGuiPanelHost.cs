@@ -9,12 +9,16 @@
 //  and close; 16 px resize grip, all Phosphor icons), placement restore/persistence shared
 //  with the Avalonia face through PanelStateStore, and per-panel error isolation.
 //
+//  A plugin window can take an engine panel's place (TakeOver, the manifest's
+//  "takeOver"): same key, so the saved place, open state and commands carry
+//  over; the engine's face is kept and comes back on ReleaseTakeOver.
+//
 //  Threads:
 //    Register        engine init.
-//    RegisterDynamic / Unregister / RequestSize / RequestPos
+//    RegisterDynamic / Unregister / RequestSize / RequestPos / TakeOver / ReleaseTakeOver
 //                    any thread (script windows, from the plugin pump thread);
 //                    DrawOrder is copy-on-write, removal finishes in DrawAll;
-//                    requests are applied in DrawPanel.
+//                    requests are applied in DrawPanel, face swaps in DrawAll.
 //    Open / Close    any thread (router: game thread / Avalonia UI thread).
 //                    Applied on AC's render thread at the next DrawAll.
 //    DrawAll         AC's render thread, inside the ImGui frame.
@@ -31,6 +35,9 @@ using ImGuiNET;
 using RynthCore.Engine.UI;
 
 namespace RynthCore.Engine.ImGuiBackend;
+
+/// <summary>Where a panel first opens when nothing is saved for it (v90 plugin windows' "corner").</summary>
+internal enum PanelCorner { None, TopLeft, TopRight, BottomLeft, BottomRight, Top, Bottom }
 
 internal enum PanelChrome
 {
@@ -73,7 +80,19 @@ internal sealed record PanelSpec(
     bool OpenCentered = false,
     // No resize grip, docked or popped out: the face sizes itself (the RynthNav arrow
     // fits its height to what it shows). Chromeless and GripInBody panels only.
-    bool NoResize = false);
+    bool NoResize = false,
+    // The grip over the body's corner shows only while the mouse is near it (or resizing):
+    // a frameless plugin window's corner is its own content (RynthAi's footer clock).
+    bool GripOnHover = false,
+    // With nothing saved: open in this corner of the game view (a plugin window's "corner", v90).
+    PanelCorner OpenCorner = PanelCorner.None,
+    // The panel draws its own content at any size (a plugin window's "scale": "draw", v90): Ctrl+wheel
+    // steps its draw size (PanelDrawScale, 30-250%) instead of its text size.
+    bool DrawScale = false,
+    // Drawn under AC's own UI, like a native AC window (a plugin window's "layer": "underUi",
+    // 2026-11-07): built in the normal frame, presented at AC's UI pass (UnderUiLayer), and
+    // click-through wherever an AC window covers the cursor (AcMouseOver). Docked only.
+    bool UnderUi = false);
 
 /// <summary>An ImGui panel face. One instance per open; dropped on close.</summary>
 internal interface IImGuiPanel
@@ -97,11 +116,58 @@ internal interface IImGuiPanel
     bool ClickThrough => false;
 
     /// <summary>
+    /// While <see cref="ClickThrough"/>: the mouse wheel over the panel is the panel's (the face reads
+    /// io.MouseWheel itself) and doesn't reach the game; clicks and moves still do. Answered by the
+    /// face's last Draw (the radar's "Mouse wheel still zooms", 2026-10-29).
+    /// </summary>
+    bool ClickThroughWantsWheel => false;
+
+    /// <summary>
+    /// True while the face shows a bare look (the Sense panel's compact view, 2026-10-31): docked,
+    /// the host draws no header, frame, border, background or resize grip, so only what the face
+    /// paints shows; with <see cref="ClickThrough"/> the rest passes clicks to the game. The window
+    /// keeps its place and size for when the face is framed again. Popped out (an OS window of its
+    /// own) and embedded copies are framed as usual. Answered by the face's last Draw; keep it cheap.
+    /// </summary>
+    bool Bare => false;
+
+    /// <summary>
+    /// The window's background this frame, in place of the spec's (null: the spec's). The RynthAi
+    /// dashboard's Classic look gives 0 (none) and paints its own at its own opacity (2026-12-12).
+    /// Answered by the face's last Draw; keep it cheap.
+    /// </summary>
+    uint? WindowBackground => null;
+
+    /// <summary>
+    /// A face that can hide its top (the chat windows' Minimal mode, 2026-11-28, UI/Data/ChatMinimal):
+    /// called once per frame, before the host draws the panel (docked or popped out; never for an
+    /// embedded copy), and true hides the top this frame: the host draws no header, frame, border,
+    /// background or resize grip, but keeps the header's room, so the body (and what the face draws
+    /// in it) stays exactly where it is; the face leaves its own top row out the same way. Docked,
+    /// the face lets the mouse over that empty room through to the game (<see cref="ClickThrough"/>);
+    /// popped out, nothing is painted there, so the desktop's hit test lets it through. The window
+    /// keeps its place and size. AC thread; keep it cheap.
+    /// </summary>
+    bool HideTop() => false;
+
+    /// <summary>
+    /// The face's top follows Ctrl (<see cref="HideTop"/>): popped out, a Ctrl press or release
+    /// redraws it at once, not at the idle rate (the mouse over a hidden top isn't over the window).
+    /// </summary>
+    bool TopFollowsCtrl => false;
+
+    /// <summary>
     /// Popped out and not hovered or in use: how often the face is redrawn (Hz).
     /// Its pictures are only pushed when they change; this bounds the cost of
     /// building the frame. Hovered or just used, a pop-out runs at 30 Hz.
     /// </summary>
     int PopOutIdleHz => 10;
+
+    /// <summary>
+    /// The face shows the chat line being typed (Win32Backend's chat capture, not an ImGui
+    /// text box): popped out, each chat key redraws it at once (ImGuiPopOuts.NoteChatKey).
+    /// </summary>
+    bool ShowsChatTyping => false;
 
     /// <summary>
     /// True while the face has nothing to show docked (the Dungeon Map outdoors): it
@@ -128,25 +194,37 @@ internal static class ImGuiPanelHost
         public required string WindowId;       // built once: no per-frame string work
         public required string BothTitle;
         public IImGuiPanel? Instance;
+        public volatile bool RenewFace;
         public bool Shown;
         public bool Popped;        // drawn in its own window (ImGuiPopOuts), not in the client
+        public bool FrontNext;     // BringToFront: focused (above the other panels) on its next draw
         public bool BodyScrolls;   // last frame the body had a vertical scrollbar
         public float LastGripRoom; // body height kept free for the grip (held during a resize)
         public bool NeedsPlacement;
         public Vector2 Pos, Size;              // client pixels, as last drawn
         public Vector2 PersistedPos, PersistedSize;
-        // The saved spot when the client was too small for it at placement (AC's 800x600
-        // character select): re-applied as the display grows, dropped once it fits or the
-        // player moves the panel. Without this a panel saved near the right or bottom edge
-        // came back pulled inwards on every restart.
-        public Vector2? DesiredPos;
-        public Vector2 DesiredForDisplay;
+        // Docked: the panel's home (the saved spot, or where the player / a request put it) and
+        // where that draws, pulled onto the screen for its size and the display (UI/PanelPlacement).
+        // Worked out again whenever either changes, from the home, and the home is what is saved:
+        // a pull from a moment's smaller client (AC's 800x600 character select) or a taller first
+        // frame (a fit-height window at its saved height) is undone once it fits and never saved.
+        public readonly HomePlace Place = new();
+        public bool PullLogged;                // the first pull after this load's placement is logged
         public Vector2? RequestedSize;        // logical units, applied next frame (under Sync)
         public Vector2? RequestedPos;         // logical units, applied next frame (under Sync)
         public volatile bool HasRequest;      // RequestedSize or RequestedPos is set
         public int Failures;
         public string? Error;
+        /// <summary>True while a plugin window has this engine panel's place (TakeOver).</summary>
+        public bool TakenOver;
+        /// <summary>The engine's own face, kept from the first TakeOver for ReleaseTakeOver.</summary>
+        public FaceSet? EngineOwn;
+        /// <summary>A face change waiting for the render thread (ApplyFaceChanges).</summary>
+        public FaceSet? NextFace;
     }
+
+    /// <summary>What draws a panel: its spec, its face's factory and its header text.</summary>
+    private sealed record FaceSet(PanelSpec Spec, Func<IImGuiPanel> Factory, string DisplayTitle);
 
     private static readonly object Sync = new();
     private static readonly Dictionary<string, Entry> Entries = new(StringComparer.OrdinalIgnoreCase);
@@ -154,7 +232,7 @@ internal static class ImGuiPanelHost
     // and dynamic entries are added and removed from the plugin pump thread.
     private static List<Entry> DrawOrder = new();
     private static volatile bool _removalPending;
-    private enum RequestKind { Open, Close, PopOut, Redock, ToAvaloniaDocked }
+    private enum RequestKind { Open, Close, PopOut, Redock, ToAvaloniaDocked, Front }
 
     private static readonly ConcurrentQueue<(string Title, RequestKind Kind)> Requests = new();
     private static HashSet<string> _open = new(StringComparer.OrdinalIgnoreCase);
@@ -189,7 +267,7 @@ internal static class ImGuiPanelHost
     /// shows and may change on every call. An entry being removed is revived.
     /// Opening and closing stay separate (Open / Close). Any thread.
     /// </summary>
-    public static void RegisterDynamic(string key, string displayTitle, PanelSpec spec, Func<IImGuiPanel> factory)
+    public static void RegisterDynamic(string key, string displayTitle, PanelSpec spec, Func<IImGuiPanel> factory, bool renewFace = false)
     {
         lock (Sync)
         {
@@ -199,6 +277,7 @@ internal static class ImGuiPanelHost
                 existing.DisplayTitle = displayTitle;
                 existing.Spec = spec;
                 existing.Factory = factory;
+                existing.RenewFace |= renewFace;   // an open window's face is made again from the new factory (next draw)
                 existing.PendingRemoval = false;
                 return;
             }
@@ -212,11 +291,14 @@ internal static class ImGuiPanelHost
         }
     }
 
-    /// <summary>Changes a dynamic face's header text. Any thread.</summary>
+    /// <summary>
+    /// Changes a face's header text: a dynamic face's, or an engine panel's that names what it
+    /// shows (an extra chat window's tab). Not while a plugin window has the panel's place. Any thread.
+    /// </summary>
     public static void SetDisplayTitle(string key, string displayTitle)
     {
         lock (Sync)
-            if (Entries.TryGetValue(key, out Entry? e) && e.Dynamic) e.DisplayTitle = displayTitle;
+            if (Entries.TryGetValue(key, out Entry? e) && !e.TakenOver) e.DisplayTitle = displayTitle;
     }
 
     /// <summary>
@@ -264,6 +346,109 @@ internal static class ImGuiPanelHost
         lock (Sync) return Entries.ContainsKey(title);
     }
 
+    // ── Plugin windows taking over an engine panel (docs/PLUGIN_WINDOWS.md, "takeOver") ──
+
+    /// <summary>True when <paramref name="key"/> is an engine panel (Register), taken over or not. Any thread.</summary>
+    public static bool IsEnginePanel(string key)
+    {
+        lock (Sync) return Entries.TryGetValue(key, out Entry? e) && !e.Dynamic;
+    }
+
+    /// <summary>True while a plugin window draws in the engine panel <paramref name="key"/>'s place. Any thread.</summary>
+    public static bool IsTakenOver(string key)
+    {
+        lock (Sync) return Entries.TryGetValue(key, out Entry? e) && e.TakenOver;
+    }
+
+    /// <summary>
+    /// A plugin window takes the engine panel <paramref name="key"/>'s place: the panel keeps its
+    /// key (its saved place and size, open state, hotkeys, /rc command and router entry) and is
+    /// drawn with <paramref name="spec"/> and <paramref name="factory"/>'s face from the next
+    /// frame; one open now closes and opens again as the new face, where it was (popped out
+    /// stays popped out). The engine's own face is kept for <see cref="ReleaseTakeOver"/>. Also
+    /// updates a window already in place. False when <paramref name="key"/> isn't an engine
+    /// panel. Any thread; applied on AC's render thread.
+    /// </summary>
+    public static bool TakeOver(string key, string displayTitle, PanelSpec spec, Func<IImGuiPanel> factory)
+    {
+        lock (Sync)
+        {
+            if (!Entries.TryGetValue(key, out Entry? e) || e.Dynamic) return false;
+            // The first takeover finds the engine's face in place; later ones may find a plugin's.
+            e.EngineOwn ??= new FaceSet(e.Spec, e.Factory, e.DisplayTitle);
+            e.TakenOver = true;
+            e.NextFace = new FaceSet(spec, factory, displayTitle);
+        }
+        _faceChangePending = true;
+        return true;
+    }
+
+    /// <summary>
+    /// The plugin window that took over <paramref name="key"/> went (plugin unloaded, window
+    /// dropped): the engine's own face comes back in its place, open if the window was open.
+    /// Any thread; applied on AC's render thread.
+    /// </summary>
+    public static void ReleaseTakeOver(string key)
+    {
+        lock (Sync)
+        {
+            if (!Entries.TryGetValue(key, out Entry? e) || !e.TakenOver || e.EngineOwn == null) return;
+            e.TakenOver = false;
+            e.NextFace = e.EngineOwn;
+        }
+        _faceChangePending = true;
+    }
+
+    private static volatile bool _faceChangePending;
+
+    /// <summary>
+    /// Swaps in the faces TakeOver / ReleaseTakeOver asked for. A panel shown now closes as its
+    /// old face and opens as the new one (placement saved and read back as usual), and embedded
+    /// copies of it are dropped so their hosts draw the new face. AC thread, before the requests.
+    /// </summary>
+    private static void ApplyFaceChanges(float placeScale)
+    {
+        if (!_faceChangePending) return;
+        _faceChangePending = false;
+        List<Entry>? changed = null;
+        lock (Sync)
+            foreach (Entry e in DrawOrder)
+            {
+                if (e.NextFace is not FaceSet next) continue;
+                e.NextFace = null;
+                bool sameFace = e.Factory == next.Factory;
+                e.Spec = next.Spec;
+                e.Factory = next.Factory;
+                e.DisplayTitle = next.DisplayTitle;
+                if (!sameFace) (changed ??= new List<Entry>()).Add(e);
+            }
+        if (changed == null) return;
+        foreach (Entry e in changed)
+        {
+            RynthLog.UI($"ImGuiPanelHost: {e.Title} is drawn by {(e.TakenOver ? "a plugin's window" : "the engine's face again")}.");
+            DropEmbeddedCopies(e.Title);
+            if (!e.Shown) continue;   // the next open uses the new face
+            Apply(e.Title, RequestKind.Close, placeScale);
+            Apply(e.Title, RequestKind.Open, placeScale);
+        }
+    }
+
+    /// <summary>Hides and drops the embedded copies of <paramref name="title"/> (another face takes its place). AC thread.</summary>
+    private static void DropEmbeddedCopies(string title)
+    {
+        List<string>? gone = null;
+        foreach (var kv in EmbeddedFaces)
+            if (kv.Value.Title.Equals(title, StringComparison.OrdinalIgnoreCase)) (gone ??= new List<string>()).Add(kv.Key);
+        if (gone == null) return;
+        foreach (string key in gone)
+        {
+            EmbeddedFace face = EmbeddedFaces[key];
+            EmbeddedFaces.Remove(key);
+            try { face.Instance.OnHidden(); }
+            catch (Exception ex) { RynthLog.UI($"ImGuiPanelHost: embedded {face.Title}.OnHidden threw {ex.GetType().Name}: {ex.Message}"); }
+        }
+    }
+
     public static PanelFace CodeDefault(string title)
     {
         lock (Sync) return Entries.TryGetValue(title, out Entry? e) ? e.Spec.CodeDefault : PanelFace.Avalonia;
@@ -291,6 +476,13 @@ internal static class ImGuiPanelHost
 
     public static void Close(string title) => Request(title, RequestKind.Close);
 
+    /// <summary>
+    /// Puts an open panel above the others on its next draw (ImGui focus). A click on another panel
+    /// brings that one up: a window it opens or fills (the Classic Meta tab's Edit Meta Rule window)
+    /// asks for this, or it stays behind where they overlap and the clicks there go to the other.
+    /// </summary>
+    public static void BringToFront(string title) => Request(title, RequestKind.Front);
+
     /// <summary>Moves an open panel out of the client into its own window (ImGuiPopOuts).</summary>
     public static void PopOut(string title) => Request(title, RequestKind.PopOut);
 
@@ -303,6 +495,22 @@ internal static class ImGuiPanelHost
         Entry? entry;
         lock (Sync) Entries.TryGetValue(title, out entry);
         try { return Math.Clamp(entry?.Instance?.PopOutIdleHz ?? 10, 1, 30); } catch { return 10; }
+    }
+
+    /// <summary>IImGuiPanel.ShowsChatTyping for a face. AC thread.</summary>
+    public static bool ShowsChatTyping(string title)
+    {
+        Entry? entry;
+        lock (Sync) Entries.TryGetValue(title, out entry);
+        try { return entry?.Instance?.ShowsChatTyping ?? false; } catch { return false; }
+    }
+
+    /// <summary>IImGuiPanel.TopFollowsCtrl for a face. AC thread.</summary>
+    public static bool TopFollowsCtrl(string title)
+    {
+        Entry? entry;
+        lock (Sync) Entries.TryGetValue(title, out entry);
+        try { return entry?.Instance?.TopFollowsCtrl ?? false; } catch { return false; }
     }
 
     /// <summary>For a face's own pop-out button: dock back (arrow in) while it is drawn in its own window, else pop out.</summary>
@@ -339,9 +547,9 @@ internal static class ImGuiPanelHost
         lock (Sync)
         {
             if (!Entries.ContainsKey(title)) return;
-            if (kind is RequestKind.PopOut or RequestKind.Redock)
+            if (kind is RequestKind.PopOut or RequestKind.Redock or RequestKind.Front)
             {
-                // Moves an open panel between the client and its own window.
+                // Moves an open panel between the client and its own window, or raises it.
                 if (!_open.Contains(title)) return;
             }
             else
@@ -364,7 +572,7 @@ internal static class ImGuiPanelHost
         foreach (Entry e in order)
         {
             if (!e.Shown && !IsOpen(e.Title)) continue;
-            lines.Add($"face {e.Title}: requested={IsOpen(e.Title)} shown={e.Shown} pos=({e.Pos.X:0},{e.Pos.Y:0}) size=({e.Size.X:0}x{e.Size.Y:0}) failures={e.Failures}{(e.Error != null ? " error=" + e.Error : "")}");
+            lines.Add($"face {e.Title}: requested={IsOpen(e.Title)} shown={e.Shown} pos=({e.Pos.X:0},{e.Pos.Y:0}){(e.Place.Pulled ? $" home=({e.Place.Home.X:0},{e.Place.Home.Y:0})" : "")} size=({e.Size.X:0}x{e.Size.Y:0}) failures={e.Failures}{(e.Error != null ? " error=" + e.Error : "")}");
         }
         if (lines.Count == 0) lines.Add("faces: none open");
         return lines;
@@ -437,12 +645,41 @@ internal static class ImGuiPanelHost
     private static string? _resizeTitle;
     private static Vector2 _resizeStartSize, _resizeStartMouse;
 
+    /// <summary>The player is dragging this panel's corner grip right now. AC thread.</summary>
+    public static bool IsResizing(string title) => _resizeTitle == title;
+
     /// <summary>
     /// While a GripInBody face draws: the width (px) at the body's right edge,
     /// across the bottom <see cref="BodyGripReserve"/> px, that the grip covers
     /// and the face must leave free. 0 for every other face. AC thread.
     /// </summary>
     public static float BodyGripReserve { get; private set; }
+
+    /// <summary>
+    /// The last DrawAll: a docked click-through panel has the mouse wheel over it
+    /// (IImGuiPanel.ClickThroughWantsWheel), so the wheel is kept from the game while the clicks
+    /// still reach it (EngineFrameController, Win32Backend.UpdateCaptureFlags). AC thread.
+    /// </summary>
+    public static bool WheelWanted { get; private set; }
+
+    /// <summary>
+    /// The last DrawAll: an under-UI panel (PanelSpec.UnderUi) is only hovered (no button held), so the
+    /// mouse moves still go to AC and its own mouse-over stays current (EngineFrameController). AC thread.
+    /// </summary>
+    public static bool UnderUiHovered { get; private set; }
+
+    /// <summary>
+    /// The last DrawAll: the title of the first panel found under the cursor (topmost not guaranteed
+    /// when panels overlap), or null. For logs only (ItemDragBridge). AC thread.
+    /// </summary>
+    public static string? HoveredTitle { get; private set; }
+
+    /// <summary>
+    /// The last DrawAll: the panel under the cursor (HoveredTitle's) shows RynthChat's input line
+    /// (IImGuiPanel.ShowsChatTyping); its popups count as part of it. A click anywhere else ends
+    /// chat typing (EngineFrameController). AC thread.
+    /// </summary>
+    public static bool HoveredShowsChat { get; private set; }
 
     // ── Frame (AC thread) ──────────────────────────────────────────────
 
@@ -453,8 +690,17 @@ internal static class ImGuiPanelHost
     /// </summary>
     public static void DrawAll(float uiScale)
     {
+        // UiCost: each panel by its title; the rest of DrawAll as the host's upkeep.
+        long cHost = UiCost.Start(), costMark = UiCost.Mark;
+        int drawn = 0;
         _frameScale = uiScale;
+        WheelWanted = false;
+        UnderUiHovered = false;
+        HoveredTitle = null;
+        HoveredShowsChat = false;
         float placeScale = PlacementScale();
+        ApplyFaceChanges(placeScale);   // plugin windows taking over (or giving back) engine panels
+        ApplyLayoutSwitch(placeScale);  // another character's panel layout (UI/PanelLayout)
         while (Requests.TryDequeue(out var req))
             Apply(req.Title, req.Kind, placeScale);
         RemoveUnregistered();
@@ -463,6 +709,7 @@ internal static class ImGuiPanelHost
 
         List<Entry> order;
         lock (Sync) order = DrawOrder;
+        if (PanelSnap.HasLinks) order = SnapOrder(order);
         foreach (Entry entry in order)
         {
             if (!entry.Shown || entry.Popped) continue;
@@ -471,8 +718,83 @@ internal static class ImGuiPanelHost
                 if (_resizeTitle == entry.Title) _resizeTitle = null;   // hid mid-resize: free the grip
                 continue;
             }
+            long cPanel = UiCost.Start();
             DrawPanel(entry, uiScale, placeScale, null);
+            UiCost.StopPanel(entry.Title, cPanel);
+            drawn++;
         }
+        DrawSizeNote();
+        UiCost.StopExclusive(UiCost.PanelHost, cHost, costMark, cHost != 0 ? drawn : -1);
+    }
+
+    // Snapped windows (ImGui/PanelSnap): a window's parent is drawn before it, so it follows where its parent is
+    // drawn this frame (a dragged group moves as one, with no frame's lag). Only the calls' order changes: ImGui
+    // keeps its own front-to-back order, and snapped windows don't overlap.
+    private static readonly List<Entry> SnapOrdered = new();
+    private static readonly Dictionary<string, Entry> SnapShown = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly HashSet<string> SnapPlaced = new(StringComparer.OrdinalIgnoreCase);
+
+    private static List<Entry> SnapOrder(List<Entry> order)
+    {
+        SnapOrdered.Clear();
+        SnapShown.Clear();
+        SnapPlaced.Clear();
+        foreach (Entry e in order)
+            if (e.Shown && !e.Popped) SnapShown[e.Title] = e;
+        foreach (Entry e in order) SnapVisit(e, 0);
+        return SnapOrdered;
+    }
+
+    private static void SnapVisit(Entry e, int depth)
+    {
+        if (SnapPlaced.Contains(e.Title)) return;
+        if (depth < 16 && PanelSnap.ParentOf(e.Title) is string parent && SnapShown.TryGetValue(parent, out Entry? p))
+            SnapVisit(p, depth + 1);
+        if (SnapPlaced.Add(e.Title)) SnapOrdered.Add(e);
+    }
+
+    // ── One way to resize every panel (Tom 2026-10-23) ───────────────────
+    //
+    // Ctrl+wheel anywhere over a panel - engine panel, plugin window, framed or frameless, docked
+    // or popped out - makes that panel one step bigger or smaller; each panel keeps its own size.
+    // A panel that draws its own content at any size (a plugin window with "scale": "draw") steps
+    // its draw size 10% (30-250%, PanelDrawScale); the others their text size (100-250%,
+    // PanelTextScale). The wheel is used up, so the panel doesn't also scroll. A face that has its
+    // own Ctrl+wheel inside it (the Mini Remote's boxes) clears the wheel first and keeps it.
+    // A note by the cursor says the new size for a moment.
+
+    private static string _sizeNote = string.Empty;
+    private static long _sizeNoteUntilMs;
+
+    private static void StepSizeWithWheel(Entry entry)
+    {
+        ImGuiIOPtr io = ImGuiNET.ImGui.GetIO();
+        if (!io.KeyCtrl || io.MouseWheel == 0f) return;
+        if (!ImGuiNET.ImGui.IsWindowHovered(ImGuiHoveredFlags.RootAndChildWindows | ImGuiHoveredFlags.AllowWhenBlockedByActiveItem)) return;
+        int dir = io.MouseWheel > 0f ? 1 : -1;
+        io.MouseWheel = 0f;
+        int pct;
+        if (entry.Spec.DrawScale)
+        {
+            int now = PanelDrawScale.Get(entry.Title);
+            if (now == 0) now = (int)MathF.Round(PanelTextScale.Factor(PanelTextScale.Get(entry.Title)) * 10f) * 10;
+            pct = Math.Clamp(now + dir * PanelDrawScale.Step, PanelDrawScale.Min, PanelDrawScale.Max);
+            PanelDrawScale.Set(entry.Title, pct);
+        }
+        else
+        {
+            int step = Math.Clamp(PanelTextScale.Get(entry.Title) + dir, 0, PanelTextScale.SizeNames.Length - 1);
+            PanelTextScale.SetForWindow(entry.Title, step);
+            pct = (int)MathF.Round(PanelTextScale.Factor(step) * 100f);
+        }
+        _sizeNote = $"{entry.DisplayTitle}: {pct.ToString(System.Globalization.CultureInfo.InvariantCulture)}%";
+        _sizeNoteUntilMs = Environment.TickCount64 + 1200;
+    }
+
+    private static void DrawSizeNote()
+    {
+        if (_sizeNote.Length == 0 || Environment.TickCount64 > _sizeNoteUntilMs) return;
+        ImGuiNET.ImGui.SetTooltip(_sizeNote + "  (Ctrl+wheel)");
     }
 
     private static bool HiddenWhileDocked(Entry entry)
@@ -492,7 +814,9 @@ internal static class ImGuiPanelHost
         lock (Sync) Entries.TryGetValue(title, out entry);
         if (entry == null || !entry.Shown || !entry.Popped) return;
         _frameScale = uiScale;
+        long cPanel = UiCost.Start();
         DrawPanel(entry, uiScale, PlacementScale(), display);
+        UiCost.StopPopped(entry.Title, cPanel);
     }
 
     /// <summary>A pop-out window was moved or resized by the user: save it. Game thread.</summary>
@@ -513,22 +837,124 @@ internal static class ImGuiPanelHost
     {
         if (_restored) return;
         _restored = true;
-        // Settings > Display "Remember Open Windows and Positions" (default on).
+        // Settings > Interface "Remember Open Windows and Positions" (default on).
         if (!Plugins.EngineSettings.RememberWindowLayout) return;
+        OpenSavedOpen();
+    }
+
+    /// <summary>
+    /// Opens the engine panels and plugin windows the panel store has saved open (ImGui or Both docked
+    /// face). AC thread.
+    /// </summary>
+    private static void OpenSavedOpen()
+    {
         List<string> titles = new();
-        // Script windows (dynamic) open when their owner says so, not from the saved state.
+        // Script windows (dynamic) open when their owner says so, not from the saved state. Plugin
+        // windows (dynamic too) follow it like engine panels (2026-11-05): one registered before the
+        // character's layout was in use (a hot reload, a name that came late, a relogin) decided its
+        // open state from the layout before, and opened here it comes back as this layout left it.
         lock (Sync)
             foreach (Entry e in Entries.Values)
-                if (!e.Dynamic) titles.Add(e.Title);
+                if (PanelLayoutPolicy.FollowsSavedOpenState(KindOf(e))) titles.Add(e.Title);
         foreach (string title in titles)
         {
             if (!PanelStateStore.TryGetPanel(title, out PanelStateStore.PanelEntry saved)) continue;
             if (!saved.Open) continue;
-            PanelFace face = PanelRouter.ResolveDockedFace(title);
-            if (face is not (PanelFace.ImGui or PanelFace.Both)) continue;
-            // Saved popped out: it reopens popped out (Apply reads the saved entry).
-            Open(title);
+            OpenSaved(title);
         }
+    }
+
+    /// <summary>Opens a panel saved open, when its docked face is ImGui (or Both). AC thread.</summary>
+    private static void OpenSaved(string title)
+    {
+        PanelFace face = PanelRouter.ResolveDockedFace(title);
+        if (face is not (PanelFace.ImGui or PanelFace.Both)) return;
+        // Saved popped out: it reopens popped out (Apply reads the saved entry).
+        Open(title);
+    }
+
+    /// <summary>An engine panel, a plugin's window (UI/Sections/PluginWindows) or a script window. AC thread.</summary>
+    private static WindowKind KindOf(Entry e) =>
+        !e.Dynamic ? WindowKind.EnginePanel
+        : !e.PendingRemoval && UI.Sections.PluginWindows.IsHosted(e.Title) ? WindowKind.PluginWindow
+        : WindowKind.ScriptWindow;
+
+    // ── Panel layout per character (UI/PanelLayout) ───────────────────────
+
+    private static volatile bool _layoutSwitched;
+
+    /// <summary>
+    /// The panel store now holds another layout (another character's, the default, or a reset): the
+    /// open panels take their places from it at the next DrawAll. Any thread.
+    /// </summary>
+    public static void OnLayoutSwitched() => _layoutSwitched = true;
+
+    /// <summary>
+    /// After a layout switch: each shown panel is placed from the new layout (docked spot and size, popped
+    /// out or not, and where); an engine panel or plugin window the layout has saved closed closes,
+    /// without saving over it; the ones it has saved open open. Script windows stay open (their owners
+    /// decide that) and move. Nothing shown (a hot reload, the first login): only the opening. AC thread.
+    /// (Plugin windows follow the layout's open state since 2026-11-05: they register from the plugins'
+    /// manifests seconds after a login, and one registered while the store held another layout kept
+    /// that layout's open state for the whole session.)
+    /// </summary>
+    private static void ApplyLayoutSwitch(float placeScale)
+    {
+        if (!_layoutSwitched) return;
+        _layoutSwitched = false;
+        bool remember = Plugins.EngineSettings.RememberWindowLayout;
+        List<Entry> order;
+        lock (Sync) order = DrawOrder;
+        foreach (Entry e in order)
+        {
+            bool has = PanelStateStore.TryGetPanel(e.Title, out PanelStateStore.PanelEntry saved);
+            switch (PanelLayoutPolicy.StepAtSwitch(KindOf(e), e.Shown, remember, has, saved.Open))
+            {
+                case SwitchStep.Leave:
+                    continue;
+                case SwitchStep.Open:
+                    OpenSaved(e.Title);   // queued; applied by this DrawAll, placed from the new layout
+                    continue;
+                case SwitchStep.Close:
+                    CloseQuietly(e);
+                    continue;
+            }
+            if (e.Popped)
+            {
+                ImGuiPopOuts.Close(e.Title);
+                e.Popped = false;
+            }
+            PlaceFromSavedState(e, placeScale);
+            if (PanelRouter.CanPopOut && !e.Spec.NoPopOut && has && saved.Floating)
+                StartPopOut(e, placeScale, fromSaved: true);
+            else if (!has)
+                Persist(e, open: true, placeScale);   // new to this layout: saved here, so it reopens here
+        }
+        RynthLog.UI("ImGuiPanelHost: the open panels took their places from the panel layout now in use.");
+    }
+
+    /// <summary>Closes a shown face without saving its placement (the layout it came from isn't in use any more). AC thread.</summary>
+    private static void CloseQuietly(Entry entry)
+    {
+        lock (Sync)
+        {
+            if (_open.Contains(entry.Title))
+            {
+                var next = new HashSet<string>(_open, StringComparer.OrdinalIgnoreCase);
+                next.Remove(entry.Title);
+                System.Threading.Volatile.Write(ref _open, next);
+            }
+        }
+        if (entry.Popped)
+        {
+            ImGuiPopOuts.Close(entry.Title);
+            entry.Popped = false;
+        }
+        try { entry.Instance?.OnHidden(); }
+        catch (Exception ex) { RynthLog.UI($"ImGuiPanelHost: {entry.Title}.OnHidden threw {ex.GetType().Name}: {ex.Message}"); }
+        entry.Instance = null;
+        entry.Shown = false;
+        System.Threading.Interlocked.Decrement(ref _shownCount);
     }
 
     /// <summary>Client pixels per logical unit (the unit PanelSpec sizes, MinSize and RequestSize use).</summary>
@@ -536,7 +962,8 @@ internal static class ImGuiPanelHost
     {
         // Saved positions are in Avalonia logical units. Without the Avalonia overlay
         // (off, or the CoreCLR engine) the ImGui DPI scale is the same conversion.
-        float s = AvaloniaOverlay.IsRunning ? AvaloniaOverlay.InputScale : EngineFrameController.FontScale;
+        // The DPI scale, not the font scale: the interface text size grows what a window draws, not where it sits.
+        float s = AvaloniaOverlay.IsRunning ? AvaloniaOverlay.InputScale : EngineFrameController.DpiScale;
         return s > 0f ? s : 1f;
     }
 
@@ -549,6 +976,11 @@ internal static class ImGuiPanelHost
         if (kind == RequestKind.PopOut)
         {
             if (entry.Shown && !entry.Popped) StartPopOut(entry, placeScale, fromSaved: false);
+            return;
+        }
+        if (kind == RequestKind.Front)
+        {
+            if (entry.Shown && !entry.Popped) entry.FrontNext = true;
             return;
         }
         if (kind == RequestKind.Redock)
@@ -627,7 +1059,8 @@ internal static class ImGuiPanelHost
 
     /// <summary>
     /// Opens <paramref name="entry"/>'s own window: at its saved popped-out
-    /// position, or where it sits in the client. AC thread, main context current.
+    /// position, or where it sits in the client (PopOutPlacement.OpensAtSavedSpot
+    /// decides). AC thread, main context current.
     /// </summary>
     private static void StartPopOut(Entry entry, float placeScale, bool fromSaved)
     {
@@ -635,16 +1068,20 @@ internal static class ImGuiPanelHost
         Vector2 size = entry.Size;
         Vector2 origin = ImGuiPopOuts.ClientOriginOnScreen();
         int left = (int)(origin.X + entry.Pos.X), top = (int)(origin.Y + entry.Pos.Y);
+        bool atSavedSpot = false;
         if (PanelStateStore.TryGetPanel(entry.Title, out PanelStateStore.PanelEntry saved)
-            && (saved.FloatingLeft != 0 || saved.FloatingTop != 0) && (fromSaved || saved.Floating))
+            && PopOutPlacement.OpensAtSavedSpot(saved.FloatingLeft, saved.FloatingTop, saved.Floating, fromSaved,
+                Plugins.EngineSettings.PopOutReturnsToLastSpot))
         {
             left = (int)Math.Round(saved.FloatingLeft);
             top = (int)Math.Round(saved.FloatingTop);
+            atSavedSpot = true;   // follows the game window if it moved since (ImGuiPopOuts, UI/PopOutPlacement)
         }
         bool standard = entry.Spec.Chrome == PanelChrome.Standard;
         int caption = standard ? (int)(RynthTheme.HeaderHeight * s) : 0;
         int buttons = standard ? (int)HeaderButtonsWidth(entry, s, popped: true) : 0;
-        ImGuiPopOuts.Open(entry.Title, left, top, (int)size.X, (int)size.Y, caption, buttons, s, resizable: !entry.Spec.NoResize);
+        ImGuiPopOuts.Open(entry.Title, left, top, (int)size.X, (int)size.Y, caption, buttons, s, resizable: !entry.Spec.NoResize,
+            fromSaved: atSavedSpot);
         entry.Popped = true;
         PersistPopped(entry, open: true, left, top, (int)size.X, (int)size.Y, placeScale);
     }
@@ -655,24 +1092,34 @@ internal static class ImGuiPanelHost
     {
         Vector2 size = entry.Spec.DefaultSize;
         Vector2 pos;
+        string source;
         if (PanelStateStore.TryGetPanel(entry.Title, out PanelStateStore.PanelEntry saved) && (saved.Width > 0 || saved.Left != 0 || saved.Top != 0))
         {
             pos = new Vector2((float)saved.Left, (float)saved.Top);
             if (saved.Width > 0 && saved.Height > 0) size = new Vector2((float)saved.Width, (float)saved.Height);
+            source = "its saved place";
         }
         else if (entry.Spec.DefaultPos is Vector2 defaultPos)
         {
             pos = defaultPos; // the face's own first spot (a script window's FirstUseEver position)
+            source = "its first-open spot";
+        }
+        else if (entry.Spec.OpenCorner != PanelCorner.None && CornerLogicalPos(entry.Spec.OpenCorner, size, placeScale) is Vector2 corner)
+        {
+            pos = corner;
+            source = "its first-open corner";
         }
         else if (entry.Spec.OpenCentered && CenteredLogicalPos(size, placeScale) is Vector2 centered)
         {
             pos = centered;
+            source = "the centre";
         }
         else
         {
             int shown = 0;
             lock (Sync) foreach (Entry e in DrawOrder) if (e.Shown) shown++;
             pos = new Vector2(100 + shown * 20, 100 + shown * 20); // Avalonia's cascade
+            source = "the cascade";
         }
 
         size = Vector2.Max(size, entry.Spec.MinSize);
@@ -680,25 +1127,43 @@ internal static class ImGuiPanelHost
         if (PanelRouter.ResolveDockedFace(entry.Title) == PanelFace.Both)
             pos += new Vector2(24, 24);
 
-        entry.Pos = ClampToDisplay(pos * placeScale, size * placeScale);
+        // Its home is the saved spot; where it draws is that pulled onto the screen (HomePlace), and
+        // DrawPanel lets go of the pull once the panel fits (a bigger display, its real height).
+        Vector2 display = ImGuiNET.ImGui.GetIO().DisplaySize;
         entry.Size = size * placeScale;
+        entry.Place.Set(pos * placeScale, entry.Size, display);
+        entry.Pos = entry.Place.Drawn;
         entry.PersistedPos = entry.Pos;
         entry.PersistedSize = entry.Size;
         entry.NeedsPlacement = true;
-        entry.DesiredPos = entry.Pos != pos * placeScale ? pos * placeScale : null;
-        entry.DesiredForDisplay = ImGuiNET.ImGui.GetIO().DisplaySize;
+        entry.PullLogged = false;
 
         // Popped-out windows sit above the game frame, so a docked panel opening under
-        // one would be invisible. The new spot is saved by the open's Persist, so the
-        // panel comes back where it could be seen.
+        // one would be invisible. The new spot is its home now and is saved by the open's
+        // Persist, so the panel comes back where it could be seen.
         if (ClearOfPopOuts(entry.Pos, entry.Size) is Vector2 clear)
         {
             RynthLog.UI($"ImGuiPanelHost: {entry.Title} would open under a popped-out window; " +
                         $"moved from ({entry.Pos.X:0},{entry.Pos.Y:0}) to ({clear.X:0},{clear.Y:0}).");
+            entry.Place.MoveTo(clear, entry.Size, display);
             entry.Pos = clear;
             entry.PersistedPos = clear;
-            entry.DesiredPos = null;   // don't pull it back under the pop-out as the display grows
+            source = "a spot clear of popped-out windows";
         }
+        LogPlacement(entry, source);
+    }
+
+    // Titles whose placement this engine load has logged (AC's render thread).
+    private static readonly HashSet<string> PlacementLogged = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// One line per panel per engine load (its first placement: the login's or the hot reload's), and every
+    /// placement that pulls it off its saved spot: where it draws, from what, and why. AC thread.
+    /// </summary>
+    private static void LogPlacement(Entry entry, string source)
+    {
+        if (!PlacementLogged.Add(entry.Title) && !entry.Place.Pulled) return;
+        RynthLog.UI("ImGuiPanelHost: " + entry.Place.Describe(entry.Title, source) + $" Layout {PanelStateStore.CurrentPath}.");
     }
 
     /// <summary>Above this share of a docked panel hidden by popped-out windows, it opens elsewhere.</summary>
@@ -787,6 +1252,19 @@ internal static class ImGuiPanelHost
         return Vector2.Max(Vector2.Zero, (display / placeScale - size) * 0.5f);
     }
 
+    /// <summary>A corner of the game view, 8 units in from its edges (logical units).</summary>
+    private static Vector2? CornerLogicalPos(PanelCorner corner, Vector2 size, float placeScale)
+    {
+        Vector2 display = ImGuiNET.ImGui.GetIO().DisplaySize;
+        if (display.X <= 1 || display.Y <= 1 || placeScale <= 0) return null;
+        Vector2 view = display / placeScale;
+        const float m = 8f;
+        float x = corner is PanelCorner.TopRight or PanelCorner.BottomRight ? view.X - size.X - m
+                : corner is PanelCorner.Top or PanelCorner.Bottom ? (view.X - size.X) * 0.5f : m;
+        float y = corner is PanelCorner.BottomLeft or PanelCorner.BottomRight or PanelCorner.Bottom ? view.Y - size.Y - m : m;
+        return Vector2.Max(Vector2.Zero, new Vector2(x, y));
+    }
+
     private static Vector2 ClampToDisplay(Vector2 pos, Vector2 size)
     {
         Vector2 display = ImGuiNET.ImGui.GetIO().DisplaySize;
@@ -796,13 +1274,39 @@ internal static class ImGuiPanelHost
             Math.Clamp(pos.Y, 0, Math.Max(0, display.Y - size.Y)));
     }
 
+    /// <summary>An open panel whose declaration changed (RegisterDynamic, renewFace): its face is made again.</summary>
+    private static void RenewFace(Entry entry)
+    {
+        entry.RenewFace = false;
+        if (entry.Instance == null) return;   // closed: Open makes a fresh one
+        try { entry.Instance.OnHidden(); } catch { }
+        try
+        {
+            entry.Instance = entry.Factory();
+            entry.Instance.OnShown();
+        }
+        catch (Exception ex)
+        {
+            entry.Error = $"{entry.Title} failed to open: {ex.Message}";
+            RynthLog.UI($"ImGuiPanelHost: {entry.Title} factory/OnShown threw {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
     /// <param name="popDisplay">The pop-out window's size when drawing popped out; null in the client.</param>
     private static void DrawPanel(Entry entry, float uiScale, float placeScale, Vector2? popDisplay)
     {
         PanelSpec spec = entry.Spec;
         bool popped = popDisplay.HasValue;
-        bool standard = spec.Chrome == PanelChrome.Standard;
+        // A bare face (IImGuiPanel.Bare): docked, no frame of any kind, only what it paints.
+        bool bare = false;
+        if (entry.RenewFace) RenewFace(entry);
+        if (!popped) try { bare = entry.Instance?.Bare ?? false; } catch { }
+        bool standard = spec.Chrome == PanelChrome.Standard && !bare;
         bool both = PanelRouter.ResolveDockedFace(entry.Title) == PanelFace.Both;
+        // A face hiding its top this frame (IImGuiPanel.HideTop, the chat's Minimal mode): the header's
+        // room is kept, nothing of the frame is drawn. Asked once per frame, docked and popped out.
+        bool topHidden = false;
+        if (!bare && entry.Error == null) try { topHidden = entry.Instance?.HideTop() ?? false; } catch { }
 
         Vector2 minSize = (entry.Instance?.MinSize ?? spec.MinSize) * placeScale;
         if (popped)
@@ -833,29 +1337,39 @@ internal static class ImGuiPanelHost
                     // A script's size request is its own, not the player's: not saved.
                     if (entry.Dynamic) entry.PersistedSize = entry.Size;
                 }
-                if (reqPos is Vector2 requestedPos)
+                // A face asking for the spot it is drawn at (PluginWindowFace / RynthAiFace after a text
+                // size change: "clamped to the screen at the new size") changes nothing here: the fit
+                // below pulls it onto the screen from its home. Any other spot is its new home.
+                if (reqPos is Vector2 requestedPos && !HomePlace.Near(requestedPos * placeScale, entry.Pos))
                 {
-                    entry.Pos = ClampToDisplay(requestedPos * placeScale, entry.Size);
-                    entry.PersistedPos = entry.Pos;   // not a move by the player: nothing to save
-                    entry.DesiredPos = null;
+                    entry.Place.MoveTo(requestedPos * placeScale, entry.Size, ImGuiNET.ImGui.GetIO().DisplaySize);
+                    entry.Pos = entry.Place.Drawn;
+                    entry.PersistedPos = entry.Pos;   // not a move by the player: nothing to save now
                     entry.NeedsPlacement = true;
                 }
             }
-            if (entry.DesiredPos is Vector2 want)
+            // Its size or the display changed: drawn from its home again, pulled onto the screen only
+            // as far as needed (UI/PanelPlacement), with the windows snapped to it (ImGui/PanelSnap).
+            // Not a move by the player: nothing is saved.
+            PanelSnap.GroupReach(entry.Title, entry.Size, out Vector2 groupLead, out Vector2 groupTrail);
+            if (entry.Place.Fit(entry.Size, ImGuiNET.ImGui.GetIO().DisplaySize, groupLead, groupTrail))
             {
-                Vector2 display = ImGuiNET.ImGui.GetIO().DisplaySize;
-                if (display != entry.DesiredForDisplay)
+                entry.Pos = entry.Place.Drawn;
+                entry.PersistedPos = entry.Pos;
+                entry.NeedsPlacement = true;
+                if (entry.Place.Pulled && !entry.PullLogged)
                 {
-                    entry.DesiredForDisplay = display;
-                    Vector2 p = ClampToDisplay(want, entry.Size);
-                    if (p != entry.Pos)
-                    {
-                        entry.Pos = p;
-                        entry.PersistedPos = p;   // not a move by the player: nothing to save
-                        entry.NeedsPlacement = true;
-                    }
-                    if (p == want) entry.DesiredPos = null;   // back where it was saved
+                    entry.PullLogged = true;
+                    RynthLog.UI("ImGuiPanelHost: " + entry.Place.DescribePull(entry.Title));
                 }
+            }
+            // Snapped to another window (ImGui/PanelSnap): drawn against it, wherever it is drawn. That spot is
+            // its home too, so it stays there if the other window closes; it is saved once the mouse is up.
+            if (PanelSnap.TryFollow(entry.Title, entry.Size, out Vector2 follow) && !HomePlace.Near(follow, entry.Pos))
+            {
+                entry.Pos = follow;
+                entry.Place.MoveTo(follow, entry.Size, ImGuiNET.ImGui.GetIO().DisplaySize);
+                entry.NeedsPlacement = true;
             }
             if (entry.NeedsPlacement)
             {
@@ -866,10 +1380,12 @@ internal static class ImGuiPanelHost
             ImGuiNET.ImGui.SetNextWindowSizeConstraints(minSize, new Vector2(float.MaxValue, float.MaxValue));
         }
 
-        uint background = spec.Background ?? RynthTheme.PanelGlass;
+        uint? faceBackground = null;
+        try { faceBackground = entry.Instance?.WindowBackground; } catch { }
+        uint background = bare || topHidden ? 0u : faceBackground ?? spec.Background ?? RynthTheme.PanelGlass;
         ImGuiNET.ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
         ImGuiNET.ImGui.PushStyleVar(ImGuiStyleVar.WindowRounding, spec.Rounding);
-        ImGuiNET.ImGui.PushStyleVar(ImGuiStyleVar.WindowBorderSize, spec.Chrome == PanelChrome.None ? 0f : 1f);
+        ImGuiNET.ImGui.PushStyleVar(ImGuiStyleVar.WindowBorderSize, spec.Chrome == PanelChrome.None || bare || topHidden ? 0f : 1f);
         ImGuiNET.ImGui.PushStyleColor(ImGuiCol.WindowBg, background);
         ImGuiNET.ImGui.PushStyleColor(ImGuiCol.Border, spec.BorderColor ?? RynthTheme.PanelBorder);
 
@@ -879,21 +1395,53 @@ internal static class ImGuiPanelHost
         bool clickThrough = false;
         // Popped out, a panel is always interactive (like the Avalonia pop-out was).
         if (!popped) try { clickThrough = entry.Instance?.ClickThrough ?? false; } catch { }
+        // Under AC's UI: where an AC window covers the cursor the click is AC's (unless a press that
+        // began on this panel is still held, so a drag over an AC window isn't dropped). A press that
+        // began on the game (an item dragged in AC's inventory) stays AC's: the panel behind must not
+        // catch its drop (AcMouseOverRules.UnderUiPanelClickThrough). In portal space AC's
+        // portal-space view covers the 3D view; AcMouseOver counts it as the world, not a window.
+        bool underUi = spec.UnderUi && !popped;
+        if (underUi && !clickThrough
+            && Compatibility.AcMouseOverRules.UnderUiPanelClickThrough(Compatibility.AcMouseOver.Current(),
+                ImGuiNET.ImGui.IsMouseDown(ImGuiMouseButton.Left), Win32Backend.HeldButtonsBelongToGame))
+            clickThrough = true;
         if (clickThrough) flags |= ImGuiWindowFlags.NoInputs;
 
         bool childOpen = false;
+        if (entry.FrontNext)
+        {
+            entry.FrontNext = false;
+            ImGuiNET.ImGui.SetNextWindowFocus();
+        }
         ImGuiNET.ImGui.Begin(entry.WindowId, flags);
+        // Which panel is under the cursor (ItemDragBridge names it when it keeps a drop from AC).
+        if (!clickThrough && HoveredTitle == null
+            && ImGuiNET.ImGui.IsWindowHovered(ImGuiHoveredFlags.ChildWindows | ImGuiHoveredFlags.AllowWhenBlockedByActiveItem))
+        {
+            HoveredTitle = underUi ? entry.Title + " (under AC's UI)" : entry.Title;
+            try { HoveredShowsChat = entry.Instance?.ShowsChatTyping ?? false; } catch { HoveredShowsChat = false; }
+        }
+        if (underUi)
+        {
+            UnderUiLayer.AddWindowList(ImGuiNET.ImGui.GetWindowDrawList());
+            // Only hovered: the mouse moves still reach AC, so its own mouse-over follows the cursor
+            // onto an AC window covering this one (as the nameplates do, MonsterHud.MouseMovesToGame).
+            if (!clickThrough && !ImGuiNET.ImGui.IsAnyMouseDown()
+                && ImGuiNET.ImGui.IsWindowHovered(ImGuiHoveredFlags.ChildWindows))
+                UnderUiHovered = true;
+        }
         try
         {
             ImGuiNET.ImGui.PopStyleVar(3);  // the frame's own vars; the body gets normal padding
             float header = standard ? RynthTheme.HeaderHeight * uiScale : 0f;
             float grip = standard ? 18f * uiScale : 0f;
 
-            if (standard && DrawHeader(entry, uiScale, both, popped))
+            // Its top hidden: the header's room stays (header above), so the body doesn't move.
+            if (standard && !topHidden && DrawHeader(entry, uiScale, both, popped))
                 return; // closed, popped out or docked back this frame
 
             ImGuiNET.ImGui.SetCursorPos(new Vector2(0, header));
-            // Per-panel text size (Settings > Display): the face's fonts come from the
+            // Per-panel text size (Settings > Interface): the face's fonts come from the
             // set baked at that size (ImGuiFonts.Get); the header above keeps its size.
             // (Until a size change has been re-baked, the nearest size that is.)
             ImGuiFonts.CurrentStep = ImGuiFonts.BakedStepNear(PanelTextScale.Get(entry.Title));
@@ -908,12 +1456,14 @@ internal static class ImGuiPanelHost
             // the same way, over the corner the face leaves free.
             bool inlineGrip = standard && spec.GripInBody;
             bool manualGrip = (!standard || inlineGrip) && !clickThrough && !popped   // popped: the window resizes itself
-                && !spec.NoResize;
+                && !spec.NoResize && !bare;                                          // bare: sized while framed
             Vector2 outerPos = ImGuiNET.ImGui.GetWindowPos(), outerSize = ImGuiNET.ImGui.GetWindowSize();
             float gSize = GripSize(entry, uiScale);
             Vector2 gMin = GripMin(entry, uiScale, outerPos + outerSize);
             bool resizing = false, gHot = false;
-            if (manualGrip)
+            // Its top hidden: no grip either (it comes back with the top); the room it takes stays.
+            if (topHidden && _resizeTitle == entry.Title) _resizeTitle = null;
+            if (manualGrip && !topHidden)
             {
                 Vector2 mouse = ImGuiNET.ImGui.GetMousePos();
                 bool over = ImGuiNET.ImGui.IsMouseHoveringRect(gMin, gMin + new Vector2(gSize, gSize), false)
@@ -936,6 +1486,8 @@ internal static class ImGuiPanelHost
                     Vector2 maxSize = display.X > 1 ? display - outerPos : new Vector2(float.MaxValue, float.MaxValue);
                     Vector2 next = Vector2.Clamp(_resizeStartSize + (mouse - _resizeStartMouse), minSize, Vector2.Max(minSize, maxSize));
                     if (next != outerSize) ImGuiNET.ImGui.SetWindowSize(next);
+                    // Resized where it draws: that spot is the player's now (a pulled window doesn't jump back mid-drag).
+                    entry.Place.MoveTo(outerPos, next, display);
                 }
                 gHot = over || resizing;
                 if (gHot) ImGuiNET.ImGui.SetMouseCursor(ImGuiMouseCursor.ResizeNWSE);
@@ -959,6 +1511,7 @@ internal static class ImGuiPanelHost
             if (clickThrough) bodyFlags |= ImGuiWindowFlags.NoInputs;
             childOpen = ImGuiNET.ImGui.BeginChild("##body", bodySize, ImGuiChildFlags.AlwaysUseWindowPadding, bodyFlags);
             ImGuiNET.ImGui.PopStyleVar();
+            if (underUi && childOpen) UnderUiLayer.AddWindowList(ImGuiNET.ImGui.GetWindowDrawList());
 
             if (childOpen)
             {
@@ -978,31 +1531,41 @@ internal static class ImGuiPanelHost
                     BodyGripReserve = inlineGrip && gripRoom == 0f ? gSize + 1f * uiScale : 0f;
                     try { DrawBody(entry); }
                     finally { BodyGripReserve = 0f; }
+                    // A click-through face that takes the wheel over itself (IImGuiPanel.ClickThroughWantsWheel).
+                    if (clickThrough) try { if (entry.Instance.ClickThroughWantsWheel) WheelWanted = true; } catch { }
                 }
                 // Grip painted on top of the face when the body covers the corner
                 // (a GripInBody face's even while it lets clicks through: its slot stays).
-                if ((manualGrip || inlineGrip || (popped && !standard)) && gripRoom == 0f)
+                if ((manualGrip || inlineGrip || (popped && !standard)) && gripRoom == 0f && !topHidden
+                    && (!spec.GripOnHover || gHot || NearGrip(gMin, gSize)))
                     GripPaint(entry, uiScale, gMin, gHot, ImGuiNET.ImGui.GetWindowDrawList());
                 entry.BodyScrolls = ImGuiNET.ImGui.GetScrollMaxY() > 0f;
             }
             ImGuiNET.ImGui.EndChild();
             childOpen = false;
 
-            if (gripOverBody && gripRoom > 0f)
+            if (gripOverBody && gripRoom > 0f && !topHidden)
                 GripPaint(entry, uiScale, gMin, gHot, ImGuiNET.ImGui.GetWindowDrawList());
             // Framed panels: the grip is an ordinary item in the frame's corner.
             // Popped out it's only painted: the window's own corner resizes it.
-            if (standard && !inlineGrip && popped)
+            if (topHidden) { }   // no grip with the top hidden (IImGuiPanel.HideTop)
+            else if (standard && !inlineGrip && popped)
                 GripPaint(entry, uiScale, GripMin(entry, uiScale, outerPos + outerSize), false, ImGuiNET.ImGui.GetWindowDrawList());
             else if (standard && !inlineGrip && !clickThrough)
                 DrawGrip(entry, uiScale, minSize);
             if (resizing) _pendingDragDelta = Vector2.Zero;   // the face's window-drag doesn't also move it
 
+            StepSizeWithWheel(entry);
+
             // A drag started from the panel's own surface (DragWindowWithLastItem).
             if (popped) _pendingDragDelta = Vector2.Zero;
             if (_pendingDragDelta != Vector2.Zero)
             {
-                ImGuiNET.ImGui.SetWindowPos(ClampToDisplay(ImGuiNET.ImGui.GetWindowPos() + _pendingDragDelta, ImGuiNET.ImGui.GetWindowSize()));
+                // Kept on the screen with the windows snapped to it, and jumped to an edge near it (ImGui/PanelSnap).
+                Vector2 next = PanelSnap.Drag(entry.Title, ImGuiNET.ImGui.GetWindowPos(), ImGuiNET.ImGui.GetWindowSize(),
+                    _pendingDragDelta, ImGuiNET.ImGui.GetIO().DisplaySize);
+                ImGuiNET.ImGui.SetWindowPos(next);
+                entry.Place.MoveTo(next, ImGuiNET.ImGui.GetWindowSize(), ImGuiNET.ImGui.GetIO().DisplaySize);   // the player's spot
                 _pendingDragDelta = Vector2.Zero;
             }
         }
@@ -1015,6 +1578,8 @@ internal static class ImGuiPanelHost
                 // Popped out, Pos/Size keep the docked placement to return to.
                 entry.Pos = ImGuiNET.ImGui.GetWindowPos();
                 entry.Size = ImGuiNET.ImGui.GetWindowSize();
+                // Where it is for the windows snapped to it, and to snap to (not a bare or click-through face).
+                PanelSnap.Report(entry.Title, entry.Pos, entry.Size, target: !bare && !clickThrough);
             }
             ImGuiNET.ImGui.End();
             ImGuiNET.ImGui.PopStyleColor(2);
@@ -1026,8 +1591,7 @@ internal static class ImGuiPanelHost
         {
             entry.PersistedPos = entry.Pos;
             entry.PersistedSize = entry.Size;
-            entry.DesiredPos = null;   // the player placed it: that is the spot now
-            Persist(entry, open: true, placeScale);
+            Persist(entry, open: true, placeScale);   // its home (a drag made that the new spot)
         }
     }
 
@@ -1053,13 +1617,17 @@ internal static class ImGuiPanelHost
     private const long EmbedIdleMs = 750;
 
     /// <summary>Faces that can't be embedded: the hosts themselves.</summary>
-    private static readonly HashSet<string> NotEmbeddable = new(StringComparer.OrdinalIgnoreCase) { "Mini Remote" };
+    // The loot window follows the open container (it opens and closes itself): never a section of another panel.
+    private static readonly HashSet<string> NotEmbeddable = new(StringComparer.OrdinalIgnoreCase) { "Mini Remote", "Loot Window" };
 
     /// <summary>The UI scale of the frame being drawn (docked or popped). AC thread.</summary>
     private static float _frameScale = 1f;
 
     /// <summary>True while an embedded copy draws: its window moves and size requests are ignored.</summary>
     [ThreadStatic] private static bool _inEmbed;
+
+    /// <summary>True while an embedded copy of a face draws (inside another panel's section). AC thread.</summary>
+    internal static bool DrawingEmbedded => _inEmbed;
 
     /// <summary>True when <paramref name="title"/> is registered and may be drawn inside another panel. Any thread.</summary>
     public static bool CanEmbed(string title) => !NotEmbeddable.Contains(title) && HasFace(title);
@@ -1225,8 +1793,11 @@ internal static class ImGuiPanelHost
         ImGuiNET.ImGui.InvisibleButton("##drag", new Vector2(Math.Max(1, width - buttonsWidth), h));
         if (!popped && ImGuiNET.ImGui.IsItemActive() && ImGuiNET.ImGui.IsMouseDragging(ImGuiMouseButton.Left, 0f))
         {
-            Vector2 next = ClampToDisplay(winPos + ImGuiNET.ImGui.GetIO().MouseDelta, ImGuiNET.ImGui.GetWindowSize());
+            // Kept on the screen with the windows snapped to it, and jumped to an edge near it (ImGui/PanelSnap).
+            Vector2 next = PanelSnap.Drag(entry.Title, winPos, ImGuiNET.ImGui.GetWindowSize(),
+                ImGuiNET.ImGui.GetIO().MouseDelta, ImGuiNET.ImGui.GetIO().DisplaySize);
             ImGuiNET.ImGui.SetWindowPos(next);
+            entry.Place.MoveTo(next, ImGuiNET.ImGui.GetWindowSize(), ImGuiNET.ImGui.GetIO().DisplaySize);   // the player's spot
         }
 
         // Grip dots + DRAG (teal, 9) + title (10), vertically centred.
@@ -1274,7 +1845,7 @@ internal static class ImGuiPanelHost
             }
         }
 
-        // Text size (the same per-panel setting as Settings > Display).
+        // Text size (the same per-panel setting as Settings > Interface).
         float tsX = x - (canPopOut ? btn + 2 * s : 0) - 2 * s - btn;
         ImGuiNET.ImGui.SetCursorPos(new Vector2(tsX, y));
         int step = PanelTextScale.Get(entry.Title);
@@ -1288,17 +1859,7 @@ internal static class ImGuiPanelHost
         }
         ImGuiNET.ImGui.PopStyleVar();
 
-        // Ctrl+wheel anywhere on the title bar steps this window's size. Only the
-        // header: the body's wheel belongs to the face (lists, chat, radar zoom).
-        // Popped out, the drag band is the window's own caption and never reaches
-        // ImGui, so there it works over the buttons.
-        ImGuiIOPtr io = ImGuiNET.ImGui.GetIO();
-        if (!gone && io.KeyCtrl && io.MouseWheel != 0f
-            && ImGuiNET.ImGui.IsWindowHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem)
-            && ImGuiNET.ImGui.IsMouseHoveringRect(winPos, winPos + new Vector2(width, h), false))
-        {
-            PanelTextScale.SetForWindow(entry.Title, step + (io.MouseWheel > 0f ? 1 : -1));
-        }
+        // Ctrl+wheel anywhere over the panel steps its size (StepSizeWithWheel, for every panel).
 
         // Under the header, right-aligned to the button: never over a pop-out's drag band.
         ImGuiNET.ImGui.SetNextWindowPos(winPos + new Vector2(tsX + btn, h), ImGuiCond.Appearing, new Vector2(1, 0));
@@ -1398,11 +1959,11 @@ internal static class ImGuiPanelHost
         if (ImGuiNET.ImGui.Button(PhosphorIcons.ArrowCounterClockwise + " Reset"))
             PanelTextScale.ResetWindow(title);
         ImGuiNET.ImGui.EndDisabled();
-        SafeImGui.SetItemTooltip(all == 0 ? "Back to normal size" : "Back to the All Panels size (Settings > Display)");
+        SafeImGui.SetItemTooltip(all == 0 ? "Back to normal size" : "Back to the All Panels size (Settings > Interface)");
         ImGuiNET.ImGui.SameLine();
         if (ImGuiNET.ImGui.Button("Use for all windows"))
             PanelTextScale.UseForAll(step);
-        ImGuiNET.ImGui.SetItemTooltip("Every in-game window at this size (Settings > Display > All Panels)");
+        ImGuiNET.ImGui.SetItemTooltip("Every in-game window at this size (Settings > Interface > All Panels)");
     }
 
     private const string DragLabel = PhosphorIcons.DotsSixVertical + "DRAG";
@@ -1419,6 +1980,10 @@ internal static class ImGuiPanelHost
 
     /// <summary>The resize grip at the bottom-right (16 px, teal, rounded outer corner).</summary>
     private static float GripSize(Entry entry, float s) => (entry.Spec.GoldGrip ? 14f : 16f) * s;
+
+    /// <summary>The mouse within a grip's width of the grip (PanelSpec.GripOnHover shows it then).</summary>
+    private static bool NearGrip(Vector2 gMin, float gSize) =>
+        ImGuiNET.ImGui.IsMouseHoveringRect(gMin - new Vector2(gSize, gSize), gMin + new Vector2(2 * gSize, 2 * gSize), false);
 
     /// <summary>Top-left of the grip for a corner (bottom-right point).</summary>
     private static Vector2 GripMin(Entry entry, float s, Vector2 corner)
@@ -1458,6 +2023,8 @@ internal static class ImGuiPanelHost
             Vector2 next = Vector2.Clamp(winSize + ImGuiNET.ImGui.GetIO().MouseDelta, minSize, Vector2.Max(minSize, maxSize));
             if (windowName != null) ImGuiNET.ImGui.SetWindowSize(windowName, next);
             else ImGuiNET.ImGui.SetWindowSize(next);
+            // Resized where it draws: that spot is the player's now (a pulled window doesn't jump back mid-drag).
+            entry.Place.MoveTo(winPos, next, display);
         }
         return hot;
     }
@@ -1487,7 +2054,7 @@ internal static class ImGuiPanelHost
     private static void PersistPopped(Entry entry, bool open, int left, int top, int width, int height, float placeScale, bool keepSize = false)
     {
         string title = entry.Title;
-        Vector2 docked = entry.Pos / placeScale;
+        Vector2 docked = DockedHome(entry) / placeScale;
         Vector2 size = new Vector2(width, height) / placeScale;
         UiBackgroundWriter.Enqueue($"persist {title}", () =>
         {
@@ -1499,10 +2066,16 @@ internal static class ImGuiPanelHost
         });
     }
 
+    /// <summary>
+    /// The docked spot to save (client px): the panel's home (HomePlace), not where it draws: a pull onto
+    /// a smaller screen or for a taller moment is never written over the saved spot.
+    /// </summary>
+    private static Vector2 DockedHome(Entry entry) => entry.Place.IsSet ? entry.Place.Home : entry.Pos;
+
     private static void Persist(Entry entry, bool open, float placeScale, bool floating = false)
     {
         string title = entry.Title;
-        Vector2 pos = entry.Pos / placeScale;
+        Vector2 pos = DockedHome(entry) / placeScale;
         Vector2 size = entry.Size / placeScale;
         if (PanelRouter.ResolveDockedFace(title) == PanelFace.Both)
             pos -= new Vector2(24, 24); // don't let the side-by-side offset drift the Avalonia face

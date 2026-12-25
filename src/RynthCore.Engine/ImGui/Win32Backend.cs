@@ -134,6 +134,9 @@ internal static unsafe class Win32Backend
     private static bool IsExtendedKey(IntPtr lParam) => ((int)(long)lParam & 0x01000000) != 0;
 
     // ─── Win32 P/Invoke ───────────────────────────────────────────────
+    [DllImport("user32.dll", EntryPoint = "SetCursor")]
+    private static extern IntPtr SetCursorNative(IntPtr hCursor);
+
     // On x86, SetWindowLongPtr doesn't exist — use SetWindowLong
     [DllImport("user32.dll", EntryPoint = "SetWindowLongA", SetLastError = true)]
     private static extern IntPtr SetWindowLong32(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
@@ -283,6 +286,16 @@ internal static unsafe class Win32Backend
             PostMessage(_gameHwnd, WM_RYNTHCORE_TELL, IntPtr.Zero, IntPtr.Zero);
     }
 
+    /// <summary>Fired on the game thread when the chat's target menu asks to squelch the selected player.</summary>
+    public static Action? OnChatSquelchSelected;
+
+    /// <summary>Callable from any thread: runs <see cref="OnChatSquelchSelected"/> on AC's main thread.</summary>
+    public static void RequestSquelchSelected()
+    {
+        if (_gameHwnd != IntPtr.Zero)
+            PostMessage(_gameHwnd, WM_RYNTHCORE_TELL, new IntPtr(1), IntPtr.Zero);
+    }
+
     /// <summary>The game's main window handle.</summary>
     public static IntPtr GameHwnd => _gameHwnd;
 
@@ -403,6 +416,21 @@ internal static unsafe class Win32Backend
     /// <summary>Deactivates chat capture.  The game HWND retains focus throughout so no
     /// Win32 focus transfer is needed.</summary>
     public static void ReturnFocusToGame() => ChatCaptureActive = false;
+
+    /// <summary>
+    /// A click off the chat while typing in it: typing ends, so the next keys are the game's
+    /// again (a heal key in a fight). The half-typed line stays in the box, as after Escape, and
+    /// Enter or a click on the box carries on typing it. <paramref name="where"/> is for the log.
+    /// AC thread.
+    /// </summary>
+    public static void EndChatCaptureByClick(string where)
+    {
+        if (!ChatCaptureActive) return;
+        ChatCaptureActive = false;
+        try { OnChatCancel?.Invoke(); } catch (Exception ex) { RynthLog.UI($"Win32Backend: chat cancel threw {ex.GetType().Name}: {ex.Message}"); }
+        ImGuiPopOuts.NoteChatKey();   // a popped-out chat redraws its box at once
+        RynthLog.UI($"Win32Backend: a click on {where} ended chat typing (the line stays).");
+    }
     /// <summary>Called by AvaloniaSubclassWndProc when WM_LBUTTONUP arrives via the
     /// SetCapture route so _avPanelMouseDown doesn't get stuck true.</summary>
     internal static void ClearPanelMouseDown() => _avPanelMouseDown = false;
@@ -415,6 +443,9 @@ internal static unsafe class Win32Backend
     /// WM_MOUSEMOVE still reaches AC, so AC's own mouse-over follows the cursor (Compatibility/AcMouseOver).
     /// Means nothing while _wantCaptureMouse is false.</summary>
     private static volatile bool _mouseMovesToGame;
+    /// <summary>The mouse wheel only is the UI's: a docked click-through panel under the cursor reads it
+    /// (ImGuiPanelHost.WheelWanted, the radar's "Mouse wheel still zooms"). Clicks and moves still reach AC.</summary>
+    private static volatile bool _wheelToUi;
 
     /// <summary>
     /// True while the game window eats mouse input for the ImGui layer: the capture
@@ -436,6 +467,9 @@ internal static unsafe class Win32Backend
     /// released, ImGui eats none of the mouse traffic: an RMB camera drag that
     /// crosses an ImGui window keeps its moves and its RBUTTONUP.</summary>
     private static bool _heldButtonsBelongToGame;
+
+    /// <summary>The mouse buttons held now were pressed on the game, not on an ImGui window (AC thread).</summary>
+    internal static bool HeldButtonsBelongToGame => _heldButtonsBelongToGame;
 
     /// <summary>io.WantTextInput from the last ImGui frame: an ImGui text box is
     /// being typed in. Vetoes chat Enter-capture the way AvaloniaTextInputActive
@@ -465,28 +499,30 @@ internal static unsafe class Win32Backend
     /// trailing WM_CHAR ('\r') + WM_KEYUP of that same keystroke are eaten too and never
     /// leak to the game (a lone '\r' can spuriously re-open AC's native chat bar).</summary>
     private static bool _swallowEnterTail;
+    // A Ctrl+C that copied a chat selection: its WM_CHAR (0x03) is eaten too.
+    private static bool _swallowCopyChar;
 
     // ── Chat input callbacks (set by RynthChatPanel) ─────────────────────
     /// <summary>Fired when Enter in-game activates chat (UI thread dispatch optional).</summary>
     public static Action? OnChatCaptureActivated;
     /// <summary>Fired for each printable character (≥ 0x20) while capture is active.</summary>
     public static Action<char>? OnChatChar;
-    /// <summary>Fired on VK_BACK while capture is active.</summary>
-    public static Action? OnChatBackspace;
-    /// <summary>Fired on VK_DELETE while capture is active.</summary>
-    public static Action? OnChatDelete;
+    /// <summary>Fired on VK_BACK while capture is active; the argument is Ctrl (delete a word).</summary>
+    public static Action<bool>? OnChatBackspace;
+    /// <summary>Fired on VK_DELETE while capture is active; the argument is Ctrl (delete a word).</summary>
+    public static Action<bool>? OnChatDelete;
     /// <summary>Fired on VK_RETURN while capture is active (ChatCaptureActive already false).</summary>
     public static Action? OnChatSend;
     /// <summary>Fired on VK_ESCAPE while capture is active (ChatCaptureActive already false).</summary>
     public static Action? OnChatCancel;
-    /// <summary>Fired on VK_LEFT while capture is active.</summary>
-    public static Action? OnChatLeft;
-    /// <summary>Fired on VK_RIGHT while capture is active.</summary>
-    public static Action? OnChatRight;
-    /// <summary>Fired on VK_HOME while capture is active.</summary>
-    public static Action? OnChatHome;
-    /// <summary>Fired on VK_END while capture is active.</summary>
-    public static Action? OnChatEnd;
+    /// <summary>Fired on VK_LEFT while capture is active; the arguments are Shift (select) and Ctrl (by word).</summary>
+    public static Action<bool, bool>? OnChatLeft;
+    /// <summary>Fired on VK_RIGHT while capture is active; the arguments are Shift (select) and Ctrl (by word).</summary>
+    public static Action<bool, bool>? OnChatRight;
+    /// <summary>Fired on VK_HOME while capture is active; the argument is Shift (select to the start).</summary>
+    public static Action<bool>? OnChatHome;
+    /// <summary>Fired on VK_END while capture is active; the argument is Shift (select to the end).</summary>
+    public static Action<bool>? OnChatEnd;
     /// <summary>Fired on VK_UP while capture is active (history previous).</summary>
     public static Action? OnChatUp;
     /// <summary>Fired on VK_DOWN while capture is active (history next).</summary>
@@ -497,6 +533,15 @@ internal static unsafe class Win32Backend
     public static Action? OnChatCopy;
     /// <summary>Fired on Ctrl+X while capture is active.</summary>
     public static Action? OnChatCut;
+    /// <summary>Fired on Ctrl+A while capture is active: selects the whole input line.</summary>
+    public static Action? OnChatSelectAll;
+    /// <summary>
+    /// Ctrl+C / Ctrl+Insert, typing in RynthChat or not: copies the text selected in a chat
+    /// window and returns true, or returns false when none is selected (then the key does what
+    /// it did before: copies the input line while typing, reaches the game otherwise). Not while
+    /// another text box has the keyboard. AC's main thread.
+    /// </summary>
+    public static Func<bool>? OnChatSelectionCopy;
     private static int  _lastPanelClientX;     // last game-client pos over the panel (for wheel)
     private static int  _lastPanelClientY;
 
@@ -534,6 +579,7 @@ internal static unsafe class Win32Backend
         _hasFocus = false;
         _focusInitialized = false;
         _wantCaptureMouse = false;
+        _wheelToUi = false;
         _wantCaptureKeyboard = false;
         _insertWasDown = false;
         _swallowEnterTail = false;
@@ -629,6 +675,7 @@ internal static unsafe class Win32Backend
             _pendingInput.Clear();
         Array.Clear(_mouseButtons, 0, _mouseButtons.Length);
         _wantCaptureMouse = false;
+        _wheelToUi = false;
         _wantCaptureKeyboard = false;
         if (_hasMouseCapture)
         {
@@ -704,7 +751,7 @@ internal static unsafe class Win32Backend
         // GetAsyncKeyState reads the physical key whatever window has focus: without
         // the focus test, Insert (or Shift/Ctrl+Insert paste/copy) pressed in another
         // client or app flipped this client's capture off unseen. Not while typing in
-        // RynthChat: there Shift/Ctrl+Insert are paste/copy. Opt-in (Settings > Display,
+        // RynthChat: there Shift/Ctrl+Insert are paste/copy. Opt-in (Settings > Hotkeys,
         // EngineSettings.InsertReleasesUi): off, Insert does nothing.
         if (insertDown && !_insertWasDown && _hasFocus && !ChatCaptureActive
             && Plugins.EngineSettings.InsertReleasesUi)
@@ -791,9 +838,18 @@ internal static unsafe class Win32Backend
                 return IntPtr.Zero;
             }
 
+            // A monitor added or removed (WM_DISPLAYCHANGE and friends), and the player's own resize of
+            // the game window: noted only; the look runs once the burst is over (UI/DisplayLayoutWatch).
+            UI.DisplayLayoutWatch.OnGameMessage(msg, wParam);
+
             // Diag (diag/logoff-origin): ring of recent key/click/focus/close messages,
             // dumped when the client requests a logoff. Filters first; never throws.
             Compatibility.LogoffOriginProbe.RecordWndMsg(msg, wParam, lParam, synthetic: false);
+            // The player's own buttons and keys: a selection right after one is theirs (PlayerPicks, API v100).
+            // Keys typed into a text box (RynthChat's line, a RynthCore box, AC's chat entry) don't count.
+            if (msg is not (WM_KEYDOWN or WM_SYSKEYDOWN)
+                || (!ChatCaptureActive && ImGuiTextFocus.ActiveOwner == null && Compatibility.AcKeyboardFocus.HasTextFocus() != true))
+                Compatibility.PlayerPicks.NoteWndMsg(msg);
 
             // ── User clicked X / Alt+F4 on AC window — tear our overlay down NOW ──
             // AC's own shutdown takes 20-30 s (network logout, save, etc.) before
@@ -876,11 +932,22 @@ internal static unsafe class Win32Backend
             if (IsRemoteClientMouse(hWnd, msg, lParam))
                 return CallWindowProcA(_originalWndProc, hWnd, msg, wParam, lParam);
 
+            // A RynthCore window's move or resize spot under the mouse: retail's window-control cursor
+            // (RetailCursors), in the client area only; AC's own cursor everywhere else.
+            if (msg == WM_SETCURSOR && ((long)lParam & 0xFFFF) == 1 /* HTCLIENT */ && RetailCursors.Current != IntPtr.Zero)
+            {
+                SetCursorNative(RetailCursors.Current);
+                return (IntPtr)1;
+            }
+
             // ── Chat capture: consume all key input for the chat TextBox ────
             // Game HWND keeps Win32 focus throughout; callbacks dispatch Text
             // updates to the panel on Avalonia's UI thread — no Avalonia focus needed.
             if (ChatCaptureActive && (IsKeyMessage(msg) || IsExtraCharMessage(msg)))
             {
+                // A popped-out chat draws the line: redraw it next frame (ImGuiPopOuts.NoteChatKey).
+                if (msg == WM_CHAR || msg == WM_KEYDOWN)
+                    ImGuiPopOuts.NoteChatKey();
                 if (msg == WM_CHAR)
                 {
                     int ch = (int)wParam;
@@ -894,16 +961,18 @@ internal static unsafe class Win32Backend
                     // control characters the branch above drops, so paste did nothing.
                     bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0, shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
                     if      ((ctrl && vk == 'V') || (shift && !ctrl && vk == VK_INSERT)) { OnChatPaste?.Invoke(); }
-                    else if (ctrl && (vk == 'C' || vk == VK_INSERT))                     { OnChatCopy?.Invoke(); }
+                    else if (ctrl && (vk == 'C' || vk == VK_INSERT))                     { if (OnChatSelectionCopy?.Invoke() != true) OnChatCopy?.Invoke(); }
                     else if (ctrl && vk == 'X')                                          { OnChatCut?.Invoke(); }
+                    else if (ctrl && vk == 'A')                                          { OnChatSelectAll?.Invoke(); }
                     else if (vk == VK_RETURN && !IsExtendedKey(lParam))  { ChatCaptureActive = false; _swallowEnterTail = true; PostMessage(_gameHwnd, WM_RYNTHCORE_CHAT, IntPtr.Zero, IntPtr.Zero); }
                     else if (vk == VK_ESCAPE)  { ChatCaptureActive = false; _swallowEnterTail = true; OnChatCancel?.Invoke(); }
-                    else if (vk == VK_BACK)    { OnChatBackspace?.Invoke(); }
-                    else if (vk == VK_DELETE)  { OnChatDelete?.Invoke(); }
-                    else if (vk == VK_LEFT)    { OnChatLeft?.Invoke(); }
-                    else if (vk == VK_RIGHT)   { OnChatRight?.Invoke(); }
-                    else if (vk == VK_HOME)    { OnChatHome?.Invoke(); }
-                    else if (vk == VK_END)     { OnChatEnd?.Invoke(); }
+                    // Shift selects and Ctrl goes by word, as in a text box (report R-20261208-173730-db55).
+                    else if (vk == VK_BACK)    { OnChatBackspace?.Invoke(ctrl); }
+                    else if (vk == VK_DELETE)  { OnChatDelete?.Invoke(ctrl); }
+                    else if (vk == VK_LEFT)    { OnChatLeft?.Invoke(shift, ctrl); }
+                    else if (vk == VK_RIGHT)   { OnChatRight?.Invoke(shift, ctrl); }
+                    else if (vk == VK_HOME)    { OnChatHome?.Invoke(shift); }
+                    else if (vk == VK_END)     { OnChatEnd?.Invoke(shift); }
                     else if (vk == VK_UP)      { OnChatUp?.Invoke(); }
                     else if (vk == VK_DOWN)    { OnChatDown?.Invoke(); }
                 }
@@ -950,7 +1019,8 @@ internal static unsafe class Win32Backend
             }
             if (msg == WM_RYNTHCORE_TELL)
             {
-                OnChatTellSelected?.Invoke();
+                if (wParam == new IntPtr(1)) OnChatSquelchSelected?.Invoke();
+                else OnChatTellSelected?.Invoke();
                 return IntPtr.Zero;
             }
 
@@ -986,6 +1056,25 @@ internal static unsafe class Win32Backend
                     OnChatCaptureActivated.Invoke();
                     return IntPtr.Zero;
                 }
+            }
+
+            // ── Ctrl+C copies the text selected in a chat window ─────────
+            // The game keeps the keyboard, so the chat can't see the key itself. Only with text
+            // selected there; otherwise Ctrl+C goes on to AC (and ImGui) as before. Not while a
+            // text box of ours (or a pop-out's) has the keyboard: it copies its own text.
+            if (msg == WM_KEYDOWN && OnChatSelectionCopy != null && (int)wParam == 'C'
+                && (GetKeyState(VK_CONTROL) & 0x8000) != 0 && (GetKeyState(VK_MENU) & 0x8000) == 0 && (GetKeyState(VK_SHIFT) & 0x8000) == 0
+                && !AvaloniaTextInputActive && !ImGuiTextInputActive && !_wantCaptureKeyboard && !ImGuiPopOuts.HasTextFocus
+                && OnChatSelectionCopy.Invoke())
+            {
+                _swallowCopyChar = true;
+                return IntPtr.Zero;
+            }
+            // The Ctrl+C's WM_CHAR (0x03) after a copy: AC never sees the key, so not its char either.
+            if (_swallowCopyChar)
+            {
+                if (msg == WM_CHAR && (int)wParam == 0x03) { _swallowCopyChar = false; return IntPtr.Zero; }
+                if (msg == WM_KEYDOWN || msg == WM_CHAR) _swallowCopyChar = false;
             }
 
             // ── Restore focus to game when Avalonia acquires it ───────────
@@ -1085,6 +1174,20 @@ internal static unsafe class Win32Backend
             if (_wantCaptureMouse && IsMouseMessage(msg) && !_heldButtonsBelongToGame
                 && !(msg == WM_MOUSEMOVE && _mouseMovesToGame))
                 return IntPtr.Zero;
+            // Typing in RynthChat: a click that reaches the game (the 3D view, AC's own windows) ends
+            // it, as clicking off a text box does, so a heal key pressed next works. Clicks on our
+            // own windows are judged in the frame (EngineFrameController: only a chat window keeps it).
+            if (ChatCaptureActive && (msg is WM_LBUTTONDOWN or WM_RBUTTONDOWN or WM_MBUTTONDOWN or WM_XBUTTONDOWN
+                    or WM_LBUTTONDBLCLK or WM_RBUTTONDBLCLK or WM_MBUTTONDBLCLK))
+                EndChatCaptureByClick("the game");
+            // The wheel over a click-through panel that zooms with it (it was queued for ImGui above).
+            if (_wheelToUi && (msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL))
+                return IntPtr.Zero;
+
+            // A middle-click on the 3D view (on its way to AC; RynthCore's windows didn't take it): the
+            // object under the cursor for plugins, AC's selection untouched (SmartBoxMouseHooks, API v100).
+            if (msg == WM_MBUTTONDOWN || msg == WM_MBUTTONUP || msg == WM_MBUTTONDBLCLK || msg == WM_MOUSEMOVE)
+                Compatibility.SmartBoxMouseHooks.OnGameMouse(msg, lParam);
 
             // An ImGui text box is being typed in (io.WantTextInput): keep keys from
             // the game, except key-ups. A key held before the click must still get
@@ -1591,11 +1694,12 @@ internal static unsafe class Win32Backend
     /// <paramref name="mouseMovesToGame"/>: the mouse is wanted only by a nameplate under
     /// the cursor (no ImGui window, no press held); its clicks are eaten, its moves are not.
     /// </summary>
-    public static void UpdateCaptureFlags(bool wantMouse, bool wantTextInput, bool mouseMovesToGame = false)
+    public static void UpdateCaptureFlags(bool wantMouse, bool wantTextInput, bool mouseMovesToGame = false, bool wheelToUi = false)
     {
         bool live = _uiCaptureEnabled && _hasFocus;
         _mouseMovesToGame = mouseMovesToGame;
         _wantCaptureMouse = live && wantMouse;
+        _wheelToUi = live && wheelToUi;
         _wantCaptureKeyboard = wantTextInput;
         ImGuiTextInputActive = wantTextInput;
         if (wantTextInput) _keyboardExpiryLogged = false;
@@ -1606,12 +1710,13 @@ internal static unsafe class Win32Backend
     public static bool UiCaptureEnabled => _uiCaptureEnabled;
 
     public static string DescribeCapture() =>
-        $"wantMouse={_wantCaptureMouse} wantText={_wantCaptureKeyboard} popOutText={ImGuiPopOuts.TextFocusTitle ?? "-"} insertToggle={_uiCaptureEnabled} focus={_hasFocus} heldButtons=0x{_heldMouseButtons:X} heldForGame={_heldButtonsBelongToGame}";
+        $"wantMouse={_wantCaptureMouse} wheelToUi={_wheelToUi} wantText={_wantCaptureKeyboard} popOutText={ImGuiPopOuts.TextFocusTitle ?? "-"} insertToggle={_uiCaptureEnabled} focus={_hasFocus} heldButtons=0x{_heldMouseButtons:X} heldForGame={_heldButtonsBelongToGame}";
 
     /// <summary>No ImGui frame this tick: ImGui wants nothing.</summary>
     public static void ClearCaptureFlags()
     {
         _wantCaptureMouse = false;
+        _wheelToUi = false;
         _wantCaptureKeyboard = false;
         ImGuiTextInputActive = false;
     }
@@ -1636,12 +1741,15 @@ internal static unsafe class Win32Backend
     /// </summary>
     private static void ExpireStaleCaptureFlags()
     {
-        if (!_wantCaptureMouse && !_wantCaptureKeyboard && !ImGuiTextInputActive)
+        if (!_wantCaptureMouse && !_wantCaptureKeyboard && !ImGuiTextInputActive && !_wheelToUi)
             return;
         long now = Stopwatch.GetTimestamp();
         long frame = Volatile.Read(ref _captureFlagsTicks);
-        if (_wantCaptureMouse && now - frame > Stopwatch.Frequency * CaptureStaleMs / 1000)
+        if ((_wantCaptureMouse || _wheelToUi) && now - frame > Stopwatch.Frequency * CaptureStaleMs / 1000)
+        {
             _wantCaptureMouse = false;
+            _wheelToUi = false;
+        }
         if (!_wantCaptureKeyboard && !ImGuiTextInputActive)
             return;
         if (_firstMessageSinceFrameTicks < frame)

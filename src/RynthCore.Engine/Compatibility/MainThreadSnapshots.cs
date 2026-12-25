@@ -48,6 +48,9 @@ internal static class MainThreadSnapshots
             catch { }
         }
 
+        // RynthChat's target menu: which chat targets the client allows, while the chat is open (4 Hz).
+        try { UI.Data.ChatModel.PollTalkState(); } catch { }
+
         // Player id cache (off-thread GetPlayerId callers). Two loads, unthrottled.
         try { ClientHelperHooks.GetPlayerId(); } catch { }
 
@@ -116,6 +119,11 @@ internal static class MainThreadSnapshots
             // After the enchantment snapshot so its buffs are this tick's.
             try { PlayerProgressHooks.Prefetch(); } catch { }
         }
+
+        // The Rynth loot window: follows the open corpse or chest, captures its items and sends the
+        // takes the window asks for (one volatile read while the option is off and nothing is open).
+        // Its sends wait out a world transition like the Inventory panel's.
+        try { LootWindowModel.MainThreadTick(playerLive, !PlayerLifecycleLog.InWorldTransition); } catch { }
 
         // Both send server commands (a mastery raise, a vault withdraw), so like the
         // Inventory panel they wait out a world transition; their requests stay pending.

@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using RynthCore.Engine.Compatibility;
 
 namespace IltTests;
@@ -21,6 +22,8 @@ internal static class Program
         FromCommandLines();
         Wildcards();
         PluginVerdict();
+        WorldNameAcrossReload();
+        ClientsOwnWorldName();
 
         Console.WriteLine();
         Console.WriteLine($"{_checks - _failed}/{_checks} checks passed.");
@@ -52,6 +55,65 @@ internal static class Program
         Check(ReferenceEquals(IltDetect.Combine(yes, false, ""), yes), "RynthILT can't take ILT away from the engine's verdict");
         Check(ReferenceEquals(IltDetect.Combine(yes, true, "x"), yes), "the engine's own reason is kept when both agree");
         Check(IltDetect.Combine(no, true, null).Reason.Contains("RynthILT"), "a missing reason still names RynthILT");
+    }
+
+    // The announced world name is kept in the process environment so an engine hot reload (a new
+    // engine generation, statics empty, no new announcement) still has it instead of falling back
+    // to the launcher's profile name, which can be spelled differently.
+    private static void WorldNameAcrossReload()
+    {
+        Case("world name across a reload");
+        int me = Environment.ProcessId;
+        Check(WorldNameCarry.Parse(WorldNameCarry.Format(me, "InfiniteLeaftide"), me) == "InfiniteLeaftide", "a stored name reads back");
+        Check(WorldNameCarry.Parse(WorldNameCarry.Format(me, "Some | Shard"), me) == "Some | Shard", "a name with a bar in it reads back whole");
+        Check(WorldNameCarry.Parse(WorldNameCarry.Format(me + 1, "InfiniteLeaftide"), me) == null, "another process's value (inherited by a child) is ignored");
+        Check(WorldNameCarry.Parse(null, me) == null && WorldNameCarry.Parse("", me) == null, "nothing stored reads null");
+        Check(WorldNameCarry.Parse("InfiniteLeaftide", me) == null && WorldNameCarry.Parse(me + "|", me) == null, "a malformed or empty value reads null");
+
+        string? before = Environment.GetEnvironmentVariable(WorldNameCarry.VariableName);
+        try
+        {
+            Environment.SetEnvironmentVariable(WorldNameCarry.VariableName, null);
+            Check(WorldNameCarry.Read() == null, "a fresh process has no carried name");
+            WorldNameCarry.Store("InfiniteLeaftide");
+            Check(WorldNameCarry.Read() == "InfiniteLeaftide", "the stored name is read by a later reader in the same process");
+            WorldNameCarry.Store("Aelrynth");
+            Check(WorldNameCarry.Read() == "Aelrynth", "a later login overwrites it");
+        }
+        finally { Environment.SetEnvironmentVariable(WorldNameCarry.VariableName, before); }
+    }
+
+    // Client::m_worldName laid out as the client does it (PStringBase<unsigned short>::allocate_ref_buffer): a 0x14-byte
+    // header, its last field the length with the terminator, then the text, which is what the pointer points at.
+    private static void ClientsOwnWorldName()
+    {
+        Case("world name from the client");
+        IntPtr client = Marshal.AllocHGlobal(0x138), buffer = Marshal.AllocHGlobal(0x14 + 600);
+        try
+        {
+            string? Read(string text, int? length = null, bool terminated = true, Func<IntPtr, int, bool>? readable = null)
+            {
+                for (int i = 0; i < 0x14 + 600; i++) Marshal.WriteByte(buffer, i, 0xCD);
+                Marshal.WriteInt32(buffer, 0x10, length ?? text.Length + 1);
+                for (int i = 0; i < text.Length; i++) Marshal.WriteInt16(buffer, 0x14 + i * 2, (short)text[i]);
+                if (terminated) Marshal.WriteInt16(buffer, 0x14 + text.Length * 2, 0);
+                Marshal.WriteIntPtr(client, 0xA8, buffer + 0x14);
+                return ClientWorldName.Read(client, readable ?? ((_, _) => true));
+            }
+            Check(Read("Test World") == "Test World", "the name the server said");
+            Check(Read("Infinite Leaftide") == "Infinite Leaftide", "a name with a space");
+            Check(Read("") == null, "no name yet (the client's empty string)");
+            Check(Read("Test World", length: 5) == null, "a length that isn't the text's reads null");
+            Check(Read("Test World", length: 100000) == null && Read("Test World", length: -1) == null, "a length out of range reads null");
+            Check(Read("Test World", terminated: false) == null, "text that doesn't end reads null");
+            Check(Read("This\u0001dawn") == null, "text with control characters reads null");
+            Check(Read("Test World", readable: (p, _) => p != buffer + 0x14) == null, "text that can't be read reads null");
+            Check(Read("Test World", readable: (p, _) => p != client + 0xA8) == null, "a client that can't be read reads null");
+            Marshal.WriteIntPtr(client, 0xA8, IntPtr.Zero);
+            Check(ClientWorldName.Read(client, (_, _) => true) == null, "no text at all");
+            Check(ClientWorldName.Read(IntPtr.Zero, (_, _) => true) == null, "no client yet");
+        }
+        finally { Marshal.FreeHGlobal(buffer); Marshal.FreeHGlobal(client); }
     }
 
     private static void Hosts()

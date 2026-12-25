@@ -20,7 +20,9 @@ namespace RynthCore.Engine.UI.Data;
 /// <summary>One scrollback line. Immutable except its Route, which the pump replaces.</summary>
 internal sealed class ChatLine
 {
-    public ChatLine(long id, string ts, string chan, int chatType, string? sender, string text)
+    /// <param name="npcTell">A tell from an NPC (ChatPlayerText.IsNpcTell on the text as AC
+    /// printed it, which <paramref name="text"/> no longer is once its name links are out).</param>
+    public ChatLine(long id, string ts, string chan, int chatType, string? sender, string text, bool npcTell = false)
     {
         Id = id;
         Timestamp = ts;
@@ -28,8 +30,10 @@ internal sealed class ChatLine
         ChatType = chatType;
         Sender = sender;
         Text = text;
-        ColorKind = ChatLineColors.KindOf(chatType, chan, text);
+        IsNpcTell = npcTell;
+        ColorKind = ChatLineColors.KindOf(chatType, chan, text, npcTell);
         ChatLineColors.NoteKind(ColorKind);
+        IsPlayerChat = !npcTell && ChatPlayerText.IsPlayerChat(chan, chatType, text);
         // The text already names the speaker ("Bob says, ..."); until 2026-09-29
         // the sender was printed in front of it as well ("Bob: Bob says, ...").
         FormattedText = $"{ts} {text}";
@@ -53,8 +57,27 @@ internal sealed class ChatLine
     /// <summary>Which line colour setting applies ("say", "chan:General", ...), or null:
     /// its tab's colour (ChatLineColors.KindOf, worked out once here).</summary>
     public string? ColorKind { get; }
+    /// <summary>The colour the plugin that wrote the line asked for (RynthAi's Info text colour;
+    /// ChatOwnColors), or null. Below a rule's line colour, above the kind / tab / retail ones.</summary>
+    public uint? OwnArgb { get; init; }
+    /// <summary>Colour runs the plugin that wrote the line asked for (RynthAi's per-part item info
+    /// colours; ChatOwnColors "nextspans"): offsets into Text, sorted, not overlapping, or null.
+    /// The rest of the line keeps its colour; a rule's colours win (ChatOwnColors.EffectiveSpans).</summary>
+    public ChatSpan[]? OwnSpans { get; init; }
+    /// <summary>A tell from an NPC (2026-12-02): its own colour (ChatLineColors.NpcTell), and not player chat.</summary>
+    public bool IsNpcTell { get; }
     /// <summary>"HH:mm:ss text": copy, log and the Avalonia face.</summary>
     public string FormattedText { get; }
+    /// <summary>Text a player typed (ChatPlayerText): shown under Channels too, and kept for
+    /// "Player chat history" (ChatHistory.MergeKeep). Worked out once here.</summary>
+    public bool IsPlayerChat { get; }
+    /// <summary>When the pump took it in (Environment.TickCount64); 0 when not from the pump.</summary>
+    public long ArrivedMs { get; init; }
+    /// <summary>How many times the line came in a row (ChatRepeats: "Collapse repeated lines"); 1 for most.
+    /// Set by the pump before the line is published, never after.</summary>
+    public int Repeat { get; internal set; } = 1;
+    /// <summary>The chat window's own cache for the line (ChatDisplay: its compact form); nothing else reads it.</summary>
+    internal object? DisplayCache;
 
     private ChatRoute _route = ChatRoute.Default;
 
@@ -75,7 +98,7 @@ internal sealed class ChatRoute
 {
     public static readonly ChatRoute Default = new(false, true, null, null, null, false);
 
-    public ChatRoute(bool hidden, bool inHome, string[]? tabs, uint? lineArgb, ChatSpan[]? spans, bool mention)
+    public ChatRoute(bool hidden, bool inHome, string[]? tabs, uint? lineArgb, ChatSpan[]? spans, bool mention, uint? highlightArgb = null)
     {
         Hidden = hidden;
         InHome = inHome;
@@ -83,6 +106,7 @@ internal sealed class ChatRoute
         LineArgb = lineArgb;
         Spans = spans;
         Mention = mention;
+        HighlightArgb = highlightArgb;
     }
 
     /// <summary>A Hide rule matched: shown nowhere.</summary>
@@ -97,11 +121,18 @@ internal sealed class ChatRoute
     public ChatSpan[]? Spans { get; }
     /// <summary>Someone said your name (or a mention word).</summary>
     public bool Mention { get; }
+    /// <summary>A "Highlight line" rule's colour (its swatch, 0xAARRGGBB): a band behind the
+    /// whole line, drawn at <see cref="ChatColorModes.BandArgb"/>; null = no band. The text
+    /// keeps its own colour (LineArgb or the channel's).</summary>
+    public uint? HighlightArgb { get; }
 
-    public bool ShowsIn(string tab, string channel)
+    /// <param name="playerChat">The line is player chat and the Channels tab shows all of it
+    /// (ChatModel.LineInTab): it shows there as well as under its own channel tab.</param>
+    public bool ShowsIn(string tab, string channel, bool playerChat = false)
     {
         if (Hidden) return false;
-        if (InHome && (tab == "All" || string.Equals(tab, channel, StringComparison.OrdinalIgnoreCase))) return true;
+        if (InHome && (tab == "All" || string.Equals(tab, channel, StringComparison.OrdinalIgnoreCase)
+                       || (playerChat && string.Equals(tab, ChatPlayerText.PlayerChatTab, StringComparison.OrdinalIgnoreCase)))) return true;
         if (Tabs != null)
             foreach (string t in Tabs)
                 if (string.Equals(t, tab, StringComparison.OrdinalIgnoreCase)) return true;
@@ -121,7 +152,52 @@ internal enum ChatRuleAction
     Color,
 }
 
-internal enum ChatColorMode { None, Line, Match }
+/// <summary>
+/// What a rule's colour does. Line: the line's text colour. Match: only the matched text.
+/// Highlight (2026-11-01): a band in the colour behind the whole line, text in its own colour.
+/// New values go at the end: the editor's dropdown is indexed by the value.
+/// </summary>
+internal enum ChatColorMode { None, Line, Match, Highlight }
+
+/// <summary>
+/// "colorMode" in rynthchat_settings.json and Export / Import, and the highlight band's colour.
+/// Kept apart from ChatModel so tools/ChatFilterTests can check them.
+/// </summary>
+internal static class ChatColorModes
+{
+    /// <summary>The value written to JSON; null (no key) for None, as every file before.</summary>
+    public static string? ToJson(ChatColorMode mode) => mode switch
+    {
+        ChatColorMode.Line => "line",
+        ChatColorMode.Match => "match",
+        ChatColorMode.Highlight => "highlight",
+        _ => null,
+    };
+
+    /// <summary>
+    /// Any case; "text" is an old spelling of "match". Unknown or absent: None. (A RynthCore
+    /// from before 2026-11-01 reads "highlight" the same way, as None: the rule loads, routes
+    /// as before and keeps its colour, it just doesn't colour.)
+    /// </summary>
+    public static ChatColorMode Parse(string? json) => (json ?? "").Trim().ToLowerInvariant() switch
+    {
+        "line" => ChatColorMode.Line,
+        "match" or "text" => ChatColorMode.Match,
+        "highlight" or "band" => ChatColorMode.Highlight,
+        _ => ChatColorMode.None,
+    };
+
+    /// <summary>How opaque the band is for an opaque swatch (0x66 = 40%).</summary>
+    public const uint BandAlpha = 0x66;
+
+    /// <summary>
+    /// The band drawn for a highlight colour: its RGB at 40% of its own alpha. The editor's
+    /// swatch is RGB only (always opaque), and at full strength a band in a light colour would
+    /// drown the text, which keeps its normal (often light) colour; 40% reads on the dark chat
+    /// with any text colour. An imported translucent colour ("#80RRGGBB") comes out fainter still.
+    /// </summary>
+    public static uint BandArgb(uint argb) => ((argb >> 24) * BandAlpha / 0xFF) << 24 | (argb & 0x00FFFFFF);
+}
 
 /// <summary>
 /// One rule. Its fields are edited in place by a rule editor (then
@@ -163,16 +239,28 @@ internal sealed class ChatFilterRule
     public volatile bool Invalid;
     /// <summary>Why it doesn't compile; null when it does or is just empty.</summary>
     public volatile string? Error;
-    /// <summary>A match timed out: skipped until the pattern is edited.</summary>
+    /// <summary>Too slow SlowStrikesToSkip times within SlowStrikeWindowMs: skipped until the pattern is edited.</summary>
     public volatile bool Slow;
+    /// <summary>Compiled non-backtracking (ChatRuleMatching.CompileForRouter): linear time, never Slow.</summary>
+    public volatile bool Linear;
+
+    /// <summary>One slow reading (a timeout, or a re-route over budget) is a strike, not a verdict: a
+    /// busy PC slows every rule now and then. This many within the window mark the rule Slow.</summary>
+    public const int SlowStrikesToSkip = 3;
+    public const long SlowStrikeWindowMs = 10 * 60_000;
+    internal int SlowStrikes;
+    internal long FirstStrikeMs;
 
     /// <summary>Compiles the pattern once (after every pattern edit). Any thread.</summary>
     public void Recompile()
     {
         Slow = false;
-        // A Regex rule compiles exactly as before; plain text is escaped (ChatRuleMatching).
-        Regex? rx = ChatRuleMatching.Compile(Mode, Pattern, TimeoutMs, out string? error);
+        SlowStrikes = 0;
+        // Non-backtracking when the pattern allows it (linear, no timeout); otherwise a Regex rule
+        // compiles exactly as before and plain text is escaped (ChatRuleMatching).
+        Regex? rx = ChatRuleMatching.CompileForRouter(Mode, Pattern, TimeoutMs, out string? error, out bool linear);
         Compiled = rx;
+        Linear = linear;
         Error = error;
         Invalid = rx == null;
     }
@@ -279,11 +367,11 @@ internal sealed class ChatRouter
     /// <summary>Adds a rule's matching time during a pass; marks it Slow past the budget. False once it's Slow.</summary>
     private bool Charge(int i, long ticks, List<Step>? trace)
     {
-        if (!_inPass) return true;
+        if (!_inPass || _rules[i].Linear) return true;   // linear time: the clock only measures the PC
         _passTicks[i] += Math.Min(ticks, MaxChargeTicks);
         if (_passTicks[i] <= _passBudgetTicks) return true;
-        MarkSlow(_rules[i], trace, i, $"over {PassBudgetMs:0} ms per {PassBudgetLines} lines to re-route the kept lines");
-        return false;
+        _passTicks[i] = 0;   // one strike per budget's worth, not one per line after it
+        return !MarkSlow(_rules[i], trace, i, $"over {PassBudgetMs:0} ms per {PassBudgetLines} lines to re-route the kept lines");
     }
 
     /// <summary>Before routing every kept line again.</summary>
@@ -305,7 +393,7 @@ internal sealed class ChatRouter
     {
         bool hidden = false, inHome = true, routed = false;
         List<string>? tabs = null;
-        uint? lineArgb = null;
+        uint? lineArgb = null, highlightArgb = null;
         List<(int Start, int Length, uint Argb)>? spans = null;
 
         for (int i = 0; i < _rules.Length; i++)
@@ -322,8 +410,11 @@ internal sealed class ChatRouter
             bool wantsRoute = routes && !routed;
             bool wantsLine = mode == ChatColorMode.Line && lineArgb == null;
             bool wantsMatch = mode == ChatColorMode.Match;
+            // The band works like the line colour, on its own: the first Highlight rule that
+            // matches picks it, whatever Line / Match rules did (they colour the text on top).
+            bool wantsHighlight = mode == ChatColorMode.Highlight && highlightArgb == null;
             // Nothing left for it to decide (the test box still shows that it matches).
-            if (!wantsRoute && !wantsLine && !wantsMatch && trace == null) continue;
+            if (!wantsRoute && !wantsLine && !wantsMatch && !wantsHighlight && trace == null) continue;
             if (!rule.WhenMatches(channel, chatType)) continue;
 
             Match m;
@@ -369,6 +460,13 @@ internal sealed class ChatRouter
             }
             else if (mode == ChatColorMode.Line && trace != null)
                 what!.Append(what.Length > 0 ? ", " : "").Append("(line colour already set above)");
+            if (wantsHighlight)
+            {
+                highlightArgb = rule.ColorArgb;
+                what?.Append(what.Length > 0 ? ", " : "").Append("highlights the line");
+            }
+            else if (mode == ChatColorMode.Highlight && trace != null)
+                what!.Append(what.Length > 0 ? ", " : "").Append("(highlight already set above)");
             if (wantsMatch)
             {
                 int n = 0;
@@ -427,9 +525,9 @@ internal sealed class ChatRouter
             if (mention) trace?.Add(new Step(-1, "mentions you (highlighted)"));
         }
 
-        if (!hidden && inHome && tabs == null && lineArgb == null && spans == null && !mention)
+        if (!hidden && inHome && tabs == null && lineArgb == null && highlightArgb == null && spans == null && !mention)
             return ChatRoute.Default;
-        return new ChatRoute(hidden, inHome, tabs?.ToArray(), lineArgb, Resolve(spans, text.Length), mention);
+        return new ChatRoute(hidden, inHome, tabs?.ToArray(), lineArgb, Resolve(spans, text.Length), mention, highlightArgb);
     }
 
     private static void AddTab(ref List<string>? tabs, string tab)
@@ -439,16 +537,33 @@ internal sealed class ChatRouter
         tabs.Add(tab);
     }
 
-    private static void MarkSlow(ChatFilterRule rule, List<Step>? trace, int index, string why)
+    /// <summary>A slow reading for <paramref name="rule"/>: a strike, and on the
+    /// SlowStrikesToSkip-th within the window the rule is skipped until edited. True when it is.</summary>
+    private static bool MarkSlow(ChatFilterRule rule, List<Step>? trace, int index, string why)
     {
-        if (!rule.Slow)
+        if (!rule.Slow && !rule.Linear)
         {
-            rule.Slow = true;
-            RynthLog.UI($"ChatModel: rule \"{rule.Pattern}\" is too slow ({why}) and is skipped until edited.");
-            // Lines already routed with it are routed again without it.
-            ChatModel.BumpFiltersVersion();
+            long now = Environment.TickCount64;
+            if (rule.SlowStrikes == 0 || now - rule.FirstStrikeMs > ChatFilterRule.SlowStrikeWindowMs)
+            {
+                rule.SlowStrikes = 0;
+                rule.FirstStrikeMs = now;
+            }
+            rule.SlowStrikes++;
+            if (rule.SlowStrikes >= ChatFilterRule.SlowStrikesToSkip)
+            {
+                rule.Slow = true;
+                RynthLog.Info($"ChatModel: rule \"{rule.Pattern}\" is too slow ({why}, {rule.SlowStrikes} times in " +
+                              $"{(now - rule.FirstStrikeMs) / 1000} s) and is skipped until edited.");
+                // Lines already routed with it are routed again without it.
+                ChatModel.BumpFiltersVersion();
+            }
+            else
+                RynthLog.Info($"ChatModel: rule \"{rule.Pattern}\" was slow ({why}), {rule.SlowStrikes} of " +
+                              $"{ChatFilterRule.SlowStrikesToSkip} before it is skipped; still used.");
         }
-        trace?.Add(new Step(index, "too slow - now skipped until edited"));
+        trace?.Add(new Step(index, rule.Slow ? "too slow - now skipped until edited" : "slow this once - still used"));
+        return rule.Slow;
     }
 
     /// <summary>Overlapping spans: the earlier one (a higher rule) keeps its characters.</summary>

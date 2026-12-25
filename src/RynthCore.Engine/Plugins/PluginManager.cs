@@ -40,10 +40,11 @@ internal static partial class PluginManager
     private readonly record struct PendingEnchantmentAdded(uint SpellId, double DurationSeconds);
     private readonly record struct PendingEnchantmentRemoved(uint EnchantmentId);
 
-    // A /myquests reply is one line per quest flag (hundreds on a played character) and arrives
-    // in one burst; a slow pump tick (a busy plugin window) must not drop its head. Lines are short
-    // strings, so a deep queue costs little. Drops are counted and logged (DispatchQueuedChatWindowText).
-    private const int MaxPendingIncomingChats = 4096;
+    // A /myquests reply is one line per quest flag and arrives in one burst: hundreds on a played
+    // retail character, tens of thousands on some custom servers. A slow pump tick (a busy plugin
+    // window) must not drop its head. Lines are short strings (~100 bytes), so even a full queue is
+    // a few MB. Drops are counted and logged (DispatchQueuedChatWindowText).
+    private const int MaxPendingIncomingChats = 65_536;
     private static long _droppedIncomingChats;          // lines dropped unheard since the last log
     private static long _droppedIncomingChatsLoggedMs;  // when that was last logged
     private const int MaxPendingBusyCountEvents = 128;
@@ -288,6 +289,146 @@ internal static partial class PluginManager
     private static GetUiColorCallbackDelegate? _getUiColorCallback;                       // v89
     private static GetUiFontCallbackDelegate? _getUiFontCallback;                         // v89
     private static SetPanelOpenCallbackDelegate? _setPanelOpenCallback;                   // v89
+    private static PanelDragWithLastItemCallbackDelegate? _panelDragWithLastItemCallback; // v90
+    private static SetPanelPopOutCallbackDelegate? _setPanelPopOutCallback;               // v90
+    private static PanelTextSizeCallbackDelegate? _panelTextSizeCallback;                 // v90
+    private static RenderSettingsDrawerCallbackDelegate? _renderSettingsDrawerCallback;   // v90
+    private static GetShortcutsCallbackDelegate? _getShortcutsCallback;                   // v90
+    private static ShortcutActionCallbackDelegate? _shortcutActionCallback;               // v90
+    private static GetActionKeysCallbackDelegate? _getActionKeysCallback;                 // v90
+    private static GetIconTextureCallbackDelegate? _getIconTextureCallback;               // v90
+    private static KeyCaptureCallbackDelegate? _keyCaptureCallback;                       // v90
+    private static SetActionKeyCallbackDelegate? _setActionKeyCallback;                   // v90
+    private static AcPanelCallbackDelegate? _acPanelCallback;                             // v90
+    private static PanelScaleCallbackDelegate? _panelScaleCallback;                       // v90
+    private static DropTargetCallbackDelegate? _dropTargetCallback;                       // v90
+    private static SetAmbientLightFloorCallbackDelegate? _setAmbientLightFloorCallback;   // v91
+    private static GetAmbientLightCallbackDelegate? _getAmbientLightCallback;             // v91
+    private static GetMonsterHealthCallbackDelegate? _getMonsterHealthCallback;           // v93
+#if ENGINE_CORECLR
+    private static WebPanelOpenCallbackDelegate? _webPanelOpenCallback;                   // v94
+    private static WebPanelNavigateCallbackDelegate? _webPanelNavigateCallback;           // v94
+    private static WebPanelCloseCallbackDelegate? _webPanelCloseCallback;                 // v94
+    private static WebPanelGetStateCallbackDelegate? _webPanelGetStateCallback;           // v94
+#endif
+    private static CameraActionCallbackDelegate? _cameraActionCallback;                   // v99
+    private static SetMotionSpeedCallbackDelegate? _setMotionSpeedCallback;               // v102
+
+    /// <summary>v102 SetMotionSpeed: 1 queued or done, 0 not available, -1 a bad motion or speed. Never throws.</summary>
+    private static int SetMotionSpeed(uint motion, int enabled, float speed, int hold)
+    {
+        try
+        {
+            if (motion is not (0x6500000Du or 0x6500000Eu or 0x45000005u or 0x45000006u or 0x6500000Fu or 0x65000010u)) return -1;
+            if (float.IsNaN(speed) || speed < 0f || speed > 1.5f || hold is < 0 or > 2) return -1;
+            // (no HasSetMotion check: the delegates bind on first use, on the main thread, inside the queued call)
+            bool ok = Compatibility.CommandInterpreterHooks.SetMotionSpeed(motion, enabled != 0, speed, hold);
+            return ok ? 1 : 0;
+        }
+        catch { return 0; }
+    }
+
+    /// <summary>v99 CameraAction: 1 queued, 0 not available, -1 a bad action. Never throws.</summary>
+    private static int CameraAction(int action, int pressed)
+    {
+        try
+        {
+            if (action is < 0 or > 7) return -1;
+            return Compatibility.AcCamera.Enqueue((Compatibility.AcCamera.Action)action, pressed != 0) ? 1 : 0;
+        }
+        catch { return 0; }
+    }
+
+    private static GetPlayerPickCallbackDelegate? _getPlayerPickCallback;                 // v100
+    private static GetCreatureAttributesCallbackDelegate? _getCreatureAttributesCallback; // v100
+    private static GetClientDataFolderCallbackDelegate? _getClientDataFolderCallback; // v103
+    private static GetObjectBodyCallbackDelegate? _getObjectBodyCallback;             // v105
+    private static GetCharacterOptionsCallbackDelegate? _getCharacterOptionsCallback; // v105
+
+    /// <summary>v105 GetObjectBody: 1 with the model id, height and radius, 0 not known. Never throws.</summary>
+    private static unsafe int GetObjectBody(uint objectId, uint* setupId, float* height, float* radius)
+    {
+        try
+        {
+            bool known = ClientObjectHooks.TryGetObjectBody(objectId, out Compatibility.ObjectBody.Size body);
+            if (setupId != null) *setupId = body.SetupId;
+            if (height != null) *height = body.Height;
+            if (radius != null) *radius = body.Radius;
+            return known ? 1 : 0;
+        }
+        catch { return 0; }
+    }
+
+    /// <summary>v105 GetCharacterOptions: 1 with the two option words, 0 not in the world. Never throws.</summary>
+    private static unsafe int GetCharacterOptions(uint* options1, uint* options2)
+    {
+        try
+        {
+            bool known = ClientObjectHooks.TryGetCharacterOptions(out uint one, out uint two);
+            if (options1 != null) *options1 = one;
+            if (options2 != null) *options2 = two;
+            return known ? 1 : 0;
+        }
+        catch { return 0; }
+    }
+
+    /// <summary>v100 GetPlayerPick: the pick's sequence number (0 none yet), its object and kind. Never throws.</summary>
+    private static unsafe int GetPlayerPick(uint* objectId, uint* kind)
+    {
+        try
+        {
+            int seq = Compatibility.PlayerPicks.Read(out uint id, out uint k);
+            if (objectId != null) *objectId = id;
+            if (kind != null) *kind = k;
+            return seq;
+        }
+        catch { return 0; }
+    }
+
+    /// <summary>v103 GetClientDataFolder: acclient.exe's folder, where its .dat files are. Never throws.</summary>
+    private static unsafe int GetClientDataFolder(byte* buffer, int length)
+    {
+        try
+        {
+            string? exe = Environment.ProcessPath;
+            string? folder = string.IsNullOrEmpty(exe) ? null : Path.GetDirectoryName(exe);
+            return WriteFolderUtf8(folder, buffer, length);
+        }
+        catch { return 0; }
+    }
+
+    /// <summary>A path as UTF-8 into a plugin's buffer, cut to fit and NUL-terminated; the bytes it needs, 0 for none.</summary>
+    internal static unsafe int WriteFolderUtf8(string? text, byte* buffer, int length)
+    {
+        if (string.IsNullOrEmpty(text)) return 0;
+        byte[] bytes = System.Text.Encoding.UTF8.GetBytes(text);
+        if (buffer != null && length > 0)
+        {
+            int n = Math.Min(bytes.Length, length - 1);
+            new ReadOnlySpan<byte>(bytes, 0, n).CopyTo(new Span<byte>(buffer, n));
+            buffer[n] = 0;
+        }
+        return bytes.Length;
+    }
+
+    /// <summary>v100 GetCreatureAttributes: 1 with the six attributes and enchantment bits, 0 none. Never throws.</summary>
+    private static unsafe int GetCreatureAttributes(uint objectId, uint* values, uint* enchantBits)
+    {
+        try
+        {
+            if (values == null || !Compatibility.ObjectQualityCache.TryGetCreatureAttributes(objectId, out var a))
+                return 0;
+            values[0] = a.Strength;
+            values[1] = a.Endurance;
+            values[2] = a.Quickness;
+            values[3] = a.Coordination;
+            values[4] = a.Focus;
+            values[5] = a.Self;
+            if (enchantBits != null) *enchantBits = a.EnchantmentBits;
+            return 1;
+        }
+        catch { return 0; }
+    }
     private static ForceResetBusyCountCallbackDelegate? _forceResetBusyCountCallback;
     private static GetObjectSpellIdsCallbackDelegate? _getObjectSpellIdsCallback;
     private static GetObjectSkillLevelCallbackDelegate? _getObjectSkillBuffedCallback;
@@ -334,6 +475,14 @@ internal static partial class PluginManager
     }
     public static bool HasObservedUIInitialized => _uiInitializedObserved;
     public static bool HasObservedLoginComplete => _loginCompleteObserved;
+
+    /// <summary>
+    /// The plugins are initialised and have had OnLoginComplete for this login: a chat command
+    /// sent now reaches them. Read off the main thread by the OnLogin command runner
+    /// (R-20261209-100007-2ff5: its "/ra start" went out before RynthAi existed).
+    /// </summary>
+    public static bool PluginsHadLoginComplete
+        => Volatile.Read(ref _initialized) && Volatile.Read(ref _loginCompleteObserved) && !Volatile.Read(ref _loginDispatchPending);
 
     public static void LoadPlugins(string engineDir)
     {
@@ -730,6 +879,8 @@ internal static partial class PluginManager
     public static void QueueSelectedTargetChange(uint currentTargetId, uint previousTargetId)
     {
         ImGuiBackend.Hud.HudFeed.OnSelection(currentTargetId);   // debuff target matching
+        // A selection makes the client query its health: the server's health stream follows it (HealthProbe).
+        ImGuiBackend.Hud.HealthProbe.NoteQuery(currentTargetId);
 
         if (!_initialized || _plugins.Count == 0)
             return;
@@ -909,12 +1060,21 @@ internal static partial class PluginManager
         }
     }
 
-    public static void QueueUpdateHealth(uint targetId, float healthRatio, uint currentHealth, uint maxHealth)
+    /// <summary>
+    /// One health observation. <paramref name="healthReply"/>: it is a 0x01C0 UpdateHealth (a QueryHealth
+    /// reply or the server's stream); one that answers the nameplates' own probe (HealthProbe) is the
+    /// HUD's alone - plugins never asked for it, and a bot must not read someone else's hit on a monster
+    /// it isn't fighting as its own. (A plugin can still ask for the plates' last reading by id, API v93
+    /// GetMonsterHealth: a number to rank by, not an UpdateHealth event.)
+    /// </summary>
+    public static void QueueUpdateHealth(uint targetId, float healthRatio, uint currentHealth, uint maxHealth, bool healthReply = false)
     {
         // Monster nameplates keep the last ratio per object (engine-side, plugins or not).
         ImGuiBackend.Hud.MonsterHudData.RecordHealth(targetId, healthRatio, currentHealth, maxHealth);
 
         if (_plugins.Count == 0)
+            return;
+        if (healthReply && ImGuiBackend.Hud.HealthProbe.IsProbeReply(targetId, Environment.TickCount64))
             return;
 
         lock (PendingUpdateHealthLock)
@@ -1003,10 +1163,14 @@ internal static partial class PluginManager
                 int eat = 0;
                 IntPtr eatPtr = new(&eat);
 
+                // RynthChat hears the line last, after every plugin that may eat it (ChatDispatchOrder).
+                for (int pass = 0; pass < ChatDispatchOrder.Passes; pass++)
                 for (int i = 0; i < _plugins.Count; i++)
                 {
                     var plugin = _plugins[i];
                     if (!plugin.Initialized || plugin.Failed)
+                        continue;
+                    if (ChatDispatchOrder.PassOf(plugin.DisplayName, plugin.FileName) != pass)
                         continue;
 
                     try
@@ -1197,6 +1361,7 @@ internal static partial class PluginManager
             if (!plugin.Initialized || plugin.Failed || plugin.Render == null)
                 continue;
 
+            long cost = ImGuiBackend.UiCost.Start();   // UiCost: each plugin's Render, by name
             try
             {
                 plugin.Render();
@@ -1206,6 +1371,7 @@ internal static partial class PluginManager
                 plugin.Failed = true;
                 RynthLog.Error($"PluginManager: {plugin.DisplayName} Render threw {ex.GetType().Name}: {ex.Message}{PluginTrace(ex)} - disabled.");
             }
+            ImGuiBackend.UiCost.StopPluginRender(plugin.DisplayName, cost);
         }
     }
 
@@ -1271,6 +1437,7 @@ internal static partial class PluginManager
                 RynthLog.Plugin($"PluginManager: first RenderOverlay call for {plugin.DisplayName}.");
             }
 
+            long cost = ImGuiBackend.UiCost.Start();   // UiCost: each plugin's RenderOverlay, by name
             try
             {
                 overlay();
@@ -1280,6 +1447,7 @@ internal static partial class PluginManager
                 plugin.RenderOverlay = null;
                 RynthLog.Error($"PluginManager: {plugin.DisplayName} RenderOverlay threw {ex.GetType().Name}: {ex.Message} - overlay windows off for this session (plugin keeps running).");
             }
+            ImGuiBackend.UiCost.StopPluginOverlay(plugin.DisplayName, cost);
         }
     }
 
@@ -1336,8 +1504,8 @@ internal static partial class PluginManager
     /// Render thread only. Returns <see cref="EmbedDrawn"/>, <see cref="EmbedNotReady"/> (the
     /// plugin isn't ready: before login, no ImGui context, or too old to draw in a pop-out),
     /// <see cref="EmbedNoPlugin"/> (not loaded, or too old to have the export) or
-    /// <see cref="EmbedFailed"/> (it threw: the export is switched off for this session; the
-    /// plugin keeps running).
+    /// <see cref="EmbedFailed"/> (it threw, or returned -2 to say it caught its own exception:
+    /// the export is switched off for this session; the plugin keeps running).
     /// </summary>
     internal static unsafe int RenderEmbed(string pluginName, ReadOnlySpan<byte> surfaceUtf8, System.Numerics.Vector2 size, out System.Numerics.Vector2 want)
     {
@@ -1380,6 +1548,15 @@ internal static partial class PluginManager
             fixed (byte* s = surfaceUtf8)
                 r = ((delegate* unmanaged[Cdecl]<byte*, float, float, float*, float*, int>)fn)(s, size.X, size.Y, &w, &h);
             want = new System.Numerics.Vector2(float.IsFinite(w) ? MathF.Max(0, w) : 0, float.IsFinite(h) ? MathF.Max(0, h) : 0);
+            if (r == EmbedFailed)
+            {
+                // The plugin caught its own exception and says so (an exception can't leave a
+                // managed plugin's [UnmanagedCallersOnly] export, so plugins catch everything; with
+                // 0 the window would say "Waiting..." for ever): the same as a throw.
+                p.RenderEmbedPtr = IntPtr.Zero;
+                RynthLog.Error($"PluginManager: {p.DisplayName} RenderEmbed reported a failure (-2) - embedded surfaces off for this session (plugin keeps running).");
+                return EmbedFailed;
+            }
             return r == 1 ? EmbedDrawn : EmbedNotReady;
         }
         catch (Exception ex)
@@ -1436,6 +1613,17 @@ internal static partial class PluginManager
 
     public static void ShutdownAll()
     {
+        // A plugin's Shutdown never runs alongside its Tick on the pump thread (audit
+        // 2026-10-21, 01 #1). EngineLifecycle.Shutdown stops the pump before anything reaches
+        // here, so this returns at once; a frame still running gets ShutdownWaitMs more, and
+        // if it outlasts that the plugins are left alone. Nothing below changes then: the
+        // teardown's defensive ShutdownAll asks again after its other steps.
+        PluginShutdownGate.Verdict gate = EntryPoint.StopTickPumpForPluginShutdown(PluginShutdownGate.ShutdownWaitMs);
+        if (!PluginShutdownGate.MayShutDownPlugins(gate))
+        {
+            RynthLog.Error(PluginShutdownGate.DescribeRefusal(_plugins.Count, DescribePumpDispatch()));
+            return;
+        }
         RynthLog.Plugin($"PluginManager: Shutting down {_plugins.Count} plugin(s)...");
         UiLifecycleHooks.UiInitialized -= OnUIInitializedObserved;
         LoginLifecycleHooks.LoginComplete -= OnLoginCompleteObserved;
@@ -1574,9 +1762,16 @@ internal static partial class PluginManager
 
     private static void LogFromPlugin(IntPtr messageUtf8)
     {
-        string? msg = Marshal.PtrToStringAnsi(messageUtf8);
-        if (msg != null)
-            RynthLog.Plugin($"[Plugin] {msg}");
+        try
+        {
+            string? msg = Marshal.PtrToStringAnsi(messageUtf8);
+            if (msg != null)
+                RynthLog.Plugin($"[Plugin] {msg}");
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("LogFromPlugin", ex);
+        }
     }
 
     private static void OnUIInitializedObserved()
@@ -1643,7 +1838,15 @@ internal static partial class PluginManager
         Compatibility.RadarHooks.ResetCachedInstance();
         Compatibility.PowerbarHooks.ResetCachedInstance();
         Compatibility.RetailVitalsHooks.ResetCachedInstance();
+        Compatibility.RetailToolbarHooks.ResetCachedInstance();
+        Compatibility.RetailSpellbarHooks.ResetCachedInstance();
+        Compatibility.AcShortcuts.Reset();
+        Compatibility.AcSpellFavorites.Reset();
+        Compatibility.AcCamera.Reset();
+        Compatibility.AcKeymapLive.Reset();
+        Compatibility.AcPanels.Reset();
         Compatibility.ChatCallbackHooks.ResetOutgoingTarget();
+        UI.Data.ChatModel.ResetTalkTarget();   // the next character starts at Chat to All, as in the client
 
         // Drop the cached PlayerDesc/CACQualities pointer so the next call into the
         // buffed-max inq function can't AV on a freed allocation. Re-seeded on the next
@@ -1770,10 +1973,14 @@ internal static partial class PluginManager
                     IntPtr eatPtr = new(&eat);
                     bool threw = false;
 
+                    // RynthChat hears the line last, after every plugin that may eat it (ChatDispatchOrder).
+                    for (int pass = 0; pass < ChatDispatchOrder.Passes; pass++)
                     for (int i = 0; i < _plugins.Count; i++)
                     {
                         var plugin = _plugins[i];
                         if (!plugin.Initialized || plugin.Failed)
+                            continue;
+                        if (ChatDispatchOrder.PassOf(plugin.DisplayName, plugin.FileName) != pass)
                             continue;
 
                         LoadedPlugin? outer = EnterDispatch(plugin);
@@ -2653,6 +2860,7 @@ internal static partial class PluginManager
     private static void LoadPluginsFromDisk()
     {
         _loadGeneration++;
+        long loadT0 = System.Diagnostics.Stopwatch.GetTimestamp();
 
         // Plugin discovery is opt-in via the launcher UI: users add specific
         // DLL paths through "Add Plugin DLL", which the launcher persists to
@@ -2701,10 +2909,14 @@ internal static partial class PluginManager
         // a newer engine API or a missing plugin, and put required plugins first. Without
         // manifests the list loads exactly as before. Server plugins: the connect host picks this
         // server's (the others stay unloaded; their runtimes would only take address space).
+        long planT0 = System.Diagnostics.Stopwatch.GetTimestamp();
         PluginManifestGate.LoadPlan plan = PluginManifestGate.Plan(candidates, PluginContractVersion.Current, RawFileVersion,
             Compatibility.ServerInfo.LaunchHost, EngineSettings.LoadAllServerPlugins);
+        double planMs = System.Diagnostics.Stopwatch.GetElapsedTime(planT0).TotalMilliseconds;
         foreach (string line in plan.Log)
             RynthLog.Plugin($"PluginManager: {line}");
+        // A first open after an update waits for the antivirus scan of the file (PluginFilePrefetch).
+        RynthLog.Plugin($"PluginManager: {candidates.Count} manifest(s) read in {planMs:0} ms.");
         if (plan.SkippedForServer.Count > 0)
             RynthLog.Info($"PluginManager: {plan.SkippedForServer.Count} server plugin(s) for other servers not loaded (host {Compatibility.ServerInfo.HostDescription}).");
         RememberSkippedServerPlugins(plan.SkippedServerPlugins);
@@ -2724,8 +2936,10 @@ internal static partial class PluginManager
             // Address space before and after each load: a 32-bit client runs out on the largest
             // free block, and a reload stacks copies (Compatibility/AddressSpace.cs).
             RynthLog.Plugin($"PluginManager: Loading extra plugin: {dllPath} (va before: {Compatibility.AddressSpace.Describe()})");
+            long oneT0 = System.Diagnostics.Stopwatch.GetTimestamp();
             var plugin = PluginLoader.LoadSingle(dllPath, _shadowRootDir, _loadGeneration);
-            RynthLog.Plugin($"PluginManager: loaded {Path.GetFileName(dllPath)}{(plugin == null ? " (FAILED)" : "")} (va after: {Compatibility.AddressSpace.Describe()})");
+            double oneMs = System.Diagnostics.Stopwatch.GetElapsedTime(oneT0).TotalMilliseconds;
+            RynthLog.Plugin($"PluginManager: loaded {Path.GetFileName(dllPath)}{(plugin == null ? " (FAILED)" : "")} in {oneMs:0} ms (va after: {Compatibility.AddressSpace.Describe()})");
             Compatibility.MemoryUse.Mark($"{Path.GetFileNameWithoutExtension(dllPath)} loaded");
             if (plugin != null)
             {
@@ -2738,7 +2952,7 @@ internal static partial class PluginManager
 
         // RenderAll / RenderOverlayAll iterate only this snapshot; without it they see no plugins.
         PublishPluginsRenderSnapshot();
-        RynthLog.Plugin($"PluginManager: render snapshot published ({_plugins.Count} plugin(s)).");
+        RynthLog.Plugin($"PluginManager: render snapshot published ({_plugins.Count} plugin(s)); the plugins loaded in {System.Diagnostics.Stopwatch.GetElapsedTime(loadT0).TotalMilliseconds:0} ms (manifests {planMs:0} ms).");
     }
 
     private static void TryAddCanonicalPath(HashSet<string> set, string path)
@@ -2856,6 +3070,7 @@ internal static partial class PluginManager
         plugin.NotStartedReason = "";
 
         LoadedPlugin? outer = EnterDispatch(plugin);
+        long initT0 = System.Diagnostics.Stopwatch.GetTimestamp();
         try
         {
             int result = plugin.Init!(ref _api);
@@ -2865,7 +3080,7 @@ internal static partial class PluginManager
                 plugin.Failed = false;
                 plugin.UIInitializedDispatched = false;
                 plugin.LoginCompleteDispatched = false;
-                RynthLog.Plugin($"PluginManager: {plugin.DisplayName} initialized OK (api v{PluginContractVersion.Current}).");
+                RynthLog.Plugin($"PluginManager: {plugin.DisplayName} initialized OK (api v{PluginContractVersion.Current}) in {System.Diagnostics.Stopwatch.GetElapsedTime(initT0).TotalMilliseconds:0} ms.");
                 Compatibility.MemoryUse.Mark($"{plugin.DisplayName} Init");
             }
             else
@@ -2974,11 +3189,12 @@ internal static partial class PluginManager
                 continue;
 
             LoadedPlugin? outer = EnterDispatch(plugin);
+            long loginT0 = System.Diagnostics.Stopwatch.GetTimestamp();
             try
             {
                 plugin.OnLoginComplete();
                 plugin.LoginCompleteDispatched = true;
-                RynthLog.Plugin($"PluginManager: {plugin.DisplayName} received OnLoginComplete.");
+                RynthLog.Plugin($"PluginManager: {plugin.DisplayName} received OnLoginComplete ({System.Diagnostics.Stopwatch.GetElapsedTime(loginT0).TotalMilliseconds:0} ms).");
                 Compatibility.MemoryUse.Mark($"{plugin.DisplayName} OnLoginComplete");
             }
             catch (Exception ex)
@@ -3174,6 +3390,29 @@ internal static partial class PluginManager
         _getUiColorCallback ??= UiKit.GetUiColor;
         _getUiFontCallback ??= UiKit.GetUiFont;
         unsafe { _setPanelOpenCallback ??= UiKit.SetPanelOpen; }
+        _panelDragWithLastItemCallback ??= UiKit.PanelDragWithLastItem;   // v90
+        unsafe { _setPanelPopOutCallback ??= UiKit.SetPanelPopOut; }
+        unsafe { _panelTextSizeCallback ??= UiKit.PanelTextSize; }
+        unsafe { _renderSettingsDrawerCallback ??= UiKit.RenderSettingsDrawer; }
+        unsafe { _getShortcutsCallback ??= ShortcutApi.GetShortcuts; }
+        _shortcutActionCallback ??= ShortcutApi.ShortcutAction;
+        unsafe { _getActionKeysCallback ??= ShortcutApi.GetActionKeys; }
+        _getIconTextureCallback ??= ShortcutApi.GetIconTexture;
+        unsafe { _keyCaptureCallback ??= ShortcutApi.KeyCapture; }
+        unsafe { _setActionKeyCallback ??= ShortcutApi.SetActionKey; }
+        _acPanelCallback ??= ShortcutApi.AcPanel;
+        unsafe { _panelScaleCallback ??= UiKit.PanelScale; }
+        unsafe { _dropTargetCallback ??= ShortcutApi.DropTarget; }
+        _setAmbientLightFloorCallback ??= AmbientLight.SetFloor;      // v91
+        unsafe { _getAmbientLightCallback ??= AmbientLight.Get; }
+        unsafe { _getMonsterHealthCallback ??= GetMonsterHealthAction; }   // v93
+#if ENGINE_CORECLR
+        // v94: the AOT engine leaves these slots zero, so HasWebPanel is false there.
+        unsafe { _webPanelOpenCallback ??= WebPanel.WebPanelApi.Open; }
+        unsafe { _webPanelNavigateCallback ??= WebPanel.WebPanelApi.Navigate; }
+        _webPanelCloseCallback ??= WebPanel.WebPanelApi.Close;
+        unsafe { _webPanelGetStateCallback ??= WebPanel.WebPanelApi.GetState; }
+#endif
 
         _api.Version = PluginContractVersion.Current;
         _api.LogFn = Marshal.GetFunctionPointerForDelegate(_logCallback);
@@ -3331,6 +3570,45 @@ internal static partial class PluginManager
         _api.GetUiColorFn = Marshal.GetFunctionPointerForDelegate(_getUiColorCallback);
         _api.GetUiFontFn = Marshal.GetFunctionPointerForDelegate(_getUiFontCallback);
         _api.SetPanelOpenFn = Marshal.GetFunctionPointerForDelegate(_setPanelOpenCallback);
+        _api.PanelDragWithLastItemFn = Marshal.GetFunctionPointerForDelegate(_panelDragWithLastItemCallback);
+        _api.SetPanelPopOutFn = Marshal.GetFunctionPointerForDelegate(_setPanelPopOutCallback);
+        _api.PanelTextSizeFn = Marshal.GetFunctionPointerForDelegate(_panelTextSizeCallback);
+        _api.RenderSettingsDrawerFn = Marshal.GetFunctionPointerForDelegate(_renderSettingsDrawerCallback);
+        _api.GetShortcutsFn = Marshal.GetFunctionPointerForDelegate(_getShortcutsCallback);
+        _api.ShortcutActionFn = Marshal.GetFunctionPointerForDelegate(_shortcutActionCallback);
+        _api.GetActionKeysFn = Marshal.GetFunctionPointerForDelegate(_getActionKeysCallback);
+        _api.GetIconTextureFn = Marshal.GetFunctionPointerForDelegate(_getIconTextureCallback);
+        _api.KeyCaptureFn = Marshal.GetFunctionPointerForDelegate(_keyCaptureCallback);
+        _api.SetActionKeyFn = Marshal.GetFunctionPointerForDelegate(_setActionKeyCallback);
+        _api.AcPanelFn = Marshal.GetFunctionPointerForDelegate(_acPanelCallback);
+        _api.PanelScaleFn = Marshal.GetFunctionPointerForDelegate(_panelScaleCallback);
+        _api.DropTargetFn = Marshal.GetFunctionPointerForDelegate(_dropTargetCallback);
+        _api.SetAmbientLightFloorFn = Marshal.GetFunctionPointerForDelegate(_setAmbientLightFloorCallback);
+        _api.GetAmbientLightFn = Marshal.GetFunctionPointerForDelegate(_getAmbientLightCallback);
+        _api.GetMonsterHealthFn = Marshal.GetFunctionPointerForDelegate(_getMonsterHealthCallback);
+#if ENGINE_CORECLR
+        _api.WebPanelOpenFn = Marshal.GetFunctionPointerForDelegate(_webPanelOpenCallback!);
+        _api.WebPanelNavigateFn = Marshal.GetFunctionPointerForDelegate(_webPanelNavigateCallback!);
+        _api.WebPanelCloseFn = Marshal.GetFunctionPointerForDelegate(_webPanelCloseCallback!);
+        _api.WebPanelGetStateFn = Marshal.GetFunctionPointerForDelegate(_webPanelGetStateCallback!);
+#endif
+        _cameraActionCallback ??= CameraAction;
+        _api.CameraActionFn = Marshal.GetFunctionPointerForDelegate(_cameraActionCallback);
+        unsafe
+        {
+            _getPlayerPickCallback ??= GetPlayerPick;
+            _getCreatureAttributesCallback ??= GetCreatureAttributes;
+            _getClientDataFolderCallback ??= GetClientDataFolder;
+            _getObjectBodyCallback ??= GetObjectBody;
+            _getCharacterOptionsCallback ??= GetCharacterOptions;
+        }
+        _api.GetPlayerPickFn = Marshal.GetFunctionPointerForDelegate(_getPlayerPickCallback);
+        _api.GetCreatureAttributesFn = Marshal.GetFunctionPointerForDelegate(_getCreatureAttributesCallback);
+        _setMotionSpeedCallback ??= SetMotionSpeed;
+        _api.SetMotionSpeedFn = Marshal.GetFunctionPointerForDelegate(_setMotionSpeedCallback);
+        _api.GetClientDataFolderFn = Marshal.GetFunctionPointerForDelegate(_getClientDataFolderCallback);
+        _api.GetObjectBodyFn = Marshal.GetFunctionPointerForDelegate(_getObjectBodyCallback);
+        _api.GetCharacterOptionsFn = Marshal.GetFunctionPointerForDelegate(_getCharacterOptionsCallback);
         RouteApiThroughLoader();
     }
 
@@ -3359,142 +3637,237 @@ internal static partial class PluginManager
 
     private static void ProbeClientHooks()
     {
-        // Host ProbeClientHooksFn is called from the plugin pump. A probe Resets and
-        // rebinds the combat/movement/object delegates the main-thread drain is using
-        // and re-scans AC memory, so it must not run there: off the main thread,
-        // ask MainThreadSnapshots.Tick to re-probe on AC's main thread (only if the
-        // action hooks are not initialized; bootstrap already probed them).
-        // Fire-and-forget: plugins read readiness through GetClientHookFlags.
-        if (!MainThreadGuard.IsOnMainThread())
+        try
         {
-            if (!ClientActionHooks.GetStatus().CombatInitialized)
-                MainThreadSnapshots.RequestClientHookProbe();
-            if (System.Threading.Interlocked.Exchange(ref _loggedOffThreadProbe, 1) == 0)
-                RynthLog.Compat("ProbeClientHooks: called off AC's main thread - "
-                    + (ClientActionHooks.GetStatus().CombatInitialized
-                        ? "hooks already initialized, nothing to do."
-                        : "re-probe queued for AC's main thread."));
-            return;
+            // Host ProbeClientHooksFn is called from the plugin pump. A probe Resets and
+            // rebinds the combat/movement/object delegates the main-thread drain is using
+            // and re-scans AC memory, so it must not run there: off the main thread,
+            // ask MainThreadSnapshots.Tick to re-probe on AC's main thread (only if the
+            // action hooks are not initialized; bootstrap already probed them).
+            // Fire-and-forget: plugins read readiness through GetClientHookFlags.
+            if (!MainThreadGuard.IsOnMainThread())
+            {
+                if (!ClientActionHooks.GetStatus().CombatInitialized)
+                    MainThreadSnapshots.RequestClientHookProbe();
+                if (System.Threading.Interlocked.Exchange(ref _loggedOffThreadProbe, 1) == 0)
+                    RynthLog.Compat("ProbeClientHooks: called off AC's main thread - "
+                        + (ClientActionHooks.GetStatus().CombatInitialized
+                            ? "hooks already initialized, nothing to do."
+                            : "re-probe queued for AC's main thread."));
+                return;
+            }
+            ClientActionHooks.Probe();
+            // ClientCombatHooks.Probe() is called during engine bootstrap (EntryPoint.cs)
+            // — do NOT re-probe here, it uses GetDelegateForFunctionPointer (no MinHook).
         }
-        ClientActionHooks.Probe();
-        // ClientCombatHooks.Probe() is called during engine bootstrap (EntryPoint.cs)
-        // — do NOT re-probe here, it uses GetDelegateForFunctionPointer (no MinHook).
+        catch (Exception ex)
+        {
+            NoteCallbackFault("ProbeClientHooks", ex);
+        }
     }
 
     private static uint GetClientHookFlags()
     {
-        ClientActionHookStatus status = ClientActionHooks.GetStatus();
-        uint flags = 0;
+        try
+        {
+            ClientActionHookStatus status = ClientActionHooks.GetStatus();
+            uint flags = 0;
 
-        if (status.CombatInitialized)
-            flags |= ClientActionHookFlags.CombatInitialized;
+            if (status.CombatInitialized)
+                flags |= ClientActionHookFlags.CombatInitialized;
 
-        if (status.MovementInitialized)
-            flags |= ClientActionHookFlags.MovementInitialized;
+            if (status.MovementInitialized)
+                flags |= ClientActionHookFlags.MovementInitialized;
 
-        if (status.MeleeAvailable)
-            flags |= ClientActionHookFlags.MeleeAttack;
+            if (status.MeleeAvailable)
+                flags |= ClientActionHookFlags.MeleeAttack;
 
-        if (status.MissileAvailable)
-            flags |= ClientActionHookFlags.MissileAttack;
+            if (status.MissileAvailable)
+                flags |= ClientActionHookFlags.MissileAttack;
 
-        if (status.ChangeCombatModeAvailable)
-            flags |= ClientActionHookFlags.ChangeCombatMode;
+            if (status.ChangeCombatModeAvailable)
+                flags |= ClientActionHookFlags.ChangeCombatMode;
 
-        if (status.CancelAttackAvailable)
-            flags |= ClientActionHookFlags.CancelAttack;
+            if (status.CancelAttackAvailable)
+                flags |= ClientActionHookFlags.CancelAttack;
 
-        if (status.QueryHealthAvailable)
-            flags |= ClientActionHookFlags.QueryHealth;
+            if (status.QueryHealthAvailable)
+                flags |= ClientActionHookFlags.QueryHealth;
 
-        if (status.DoMovementAvailable)
-            flags |= ClientActionHookFlags.DoMovement;
+            if (status.DoMovementAvailable)
+                flags |= ClientActionHookFlags.DoMovement;
 
-        if (status.StopMovementAvailable)
-            flags |= ClientActionHookFlags.StopMovement;
+            if (status.StopMovementAvailable)
+                flags |= ClientActionHookFlags.StopMovement;
 
-        if (status.JumpNonAutonomousAvailable)
-            flags |= ClientActionHookFlags.JumpNonAutonomous;
+            if (status.JumpNonAutonomousAvailable)
+                flags |= ClientActionHookFlags.JumpNonAutonomous;
 
-        if (status.AutonomyLevelAvailable)
-            flags |= ClientActionHookFlags.SetAutonomyLevel;
+            if (status.AutonomyLevelAvailable)
+                flags |= ClientActionHookFlags.SetAutonomyLevel;
 
-        if (status.SetAutoRunAvailable)
-            flags |= ClientActionHookFlags.SetAutoRun;
+            if (status.SetAutoRunAvailable)
+                flags |= ClientActionHookFlags.SetAutoRun;
 
-        if (status.TapJumpAvailable)
-            flags |= ClientActionHookFlags.TapJump;
+            if (status.TapJumpAvailable)
+                flags |= ClientActionHookFlags.TapJump;
 
-        if (status.SetMotionAvailable)
-            flags |= ClientActionHookFlags.SetMotion;
+            if (status.SetMotionAvailable)
+                flags |= ClientActionHookFlags.SetMotion;
 
-        if (status.GetPlayerHeadingAvailable)
-            flags |= ClientActionHookFlags.GetPlayerHeading;
+            if (status.GetPlayerHeadingAvailable)
+                flags |= ClientActionHookFlags.GetPlayerHeading;
 
-        if (status.StopCompletelyAvailable)
-            flags |= ClientActionHookFlags.StopCompletely;
+            if (status.StopCompletelyAvailable)
+                flags |= ClientActionHookFlags.StopCompletely;
 
-        if (status.TurnToHeadingAvailable)
-            flags |= ClientActionHookFlags.TurnToHeading;
+            if (status.TurnToHeadingAvailable)
+                flags |= ClientActionHookFlags.TurnToHeading;
 
-        return flags;
+            return flags;
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetClientHookFlags", ex);
+            return 0;
+        }
     }
 
     private static int ChangeCombatMode(int combatMode)
     {
-        Compatibility.AcActionTrace.Record("ChangeCombatMode", (uint)combatMode);
-        return ToAbiBool(ClientActionHooks.ChangeCombatMode(combatMode));
+        try
+        {
+            Compatibility.AcActionTrace.Record("ChangeCombatMode", (uint)combatMode);
+            return ToAbiBool(ClientActionHooks.ChangeCombatMode(combatMode));
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("ChangeCombatMode", ex);
+            return 0;
+        }
     }
 
     private static int CancelAttack()
     {
-        Compatibility.AcActionTrace.Record("CancelAttack");
-        return ToAbiBool(ClientActionHooks.CancelAttack());
+        try
+        {
+            Compatibility.AcActionTrace.Record("CancelAttack");
+            return ToAbiBool(ClientActionHooks.CancelAttack());
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("CancelAttack", ex);
+            return 0;
+        }
     }
 
     private static int QueryHealth(uint targetId)
     {
-        return ToAbiBool(ClientActionHooks.QueryHealth(targetId));
+        try
+        {
+            return ToAbiBool(ClientActionHooks.QueryHealth(targetId));
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("QueryHealth", ex);
+            return 0;
+        }
     }
 
     private static int RequestIdAction(uint objectId)
     {
-        // A plugin's identify: never limited by AutoIdMode; its 0xC8 is tagged [eng:plugin].
-        using (Net.EngineSendMarker.Enter(Net.IdRequester.Plugin))
-            return ToAbiBool(ClientActionHooks.RequestId(objectId));
+        try
+        {
+            // A plugin's identify: never limited by AutoIdMode; its 0xC8 is tagged [eng:plugin].
+            using (Net.EngineSendMarker.Enter(Net.IdRequester.Plugin))
+                return ToAbiBool(ClientActionHooks.RequestId(objectId));
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("RequestIdAction", ex);
+            return 0;
+        }
     }
 
     private static int CastSpellAction(uint targetId, int spellId)
     {
-        Compatibility.AcActionTrace.Record("CastSpell", targetId, (uint)spellId);
-        return ToAbiBool(ClientActionHooks.CastSpell(targetId, spellId));
+        try
+        {
+            Compatibility.AcActionTrace.Record("CastSpell", targetId, (uint)spellId);
+            return ToAbiBool(ClientActionHooks.CastSpell(targetId, spellId));
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("CastSpellAction", ex);
+            return 0;
+        }
+    }
+
+    // Every host callback a plugin calls is a delegate behind a function
+    // pointer; an exception escaping one crosses into the plugin's native code and ends the client. Each
+    // body is wrapped: the failure value goes back, and each callback logs its first few faults.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> s_callbackFaults = new();
+
+    private static void NoteCallbackFault(string callback, Exception ex)
+    {
+        try
+        {
+            int n = s_callbackFaults.AddOrUpdate(callback, 1, (_, c) => c + 1);
+            if (n <= 3)
+                RynthLog.Plugin($"PluginManager: host callback {callback} threw {ex.GetType().Name}: {ex.Message} (answered as a failure){(n == 3 ? "; not logged again" : "")}");
+        }
+        catch { }
     }
 
     private static unsafe int GetItemTypeAction(uint objectId, uint* typeFlags)
     {
-        if (!ClientObjectHooks.TryGetItemType(objectId, out uint flags))
-            return 0;
+        try
+        {
+            if (!ClientObjectHooks.TryGetItemType(objectId, out uint flags))
+                return 0;
 
-        *typeFlags = flags;
-        return 1;
+            *typeFlags = flags;
+            return 1;
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetItemTypeAction", ex);
+            return 0;
+        }
     }
 
     private static unsafe int GetObjectIntPropertyAction(uint objectId, uint stype, int* value)
     {
-        if (!ClientObjectHooks.TryGetObjectIntProperty(objectId, stype, out int v))
-            return 0;
+        try
+        {
+            if (!ClientObjectHooks.TryGetObjectIntProperty(objectId, stype, out int v))
+                return 0;
 
-        *value = v;
-        return 1;
+            *value = v;
+            return 1;
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetObjectIntPropertyAction", ex);
+            return 0;
+        }
     }
 
     private static unsafe int GetObjectDataIdPropertyAction(uint objectId, uint stype, uint* value)
     {
-        if (!ClientObjectHooks.TryGetObjectDataIdProperty(objectId, stype, out uint v))
-            return 0;
+        try
+        {
+            if (!ClientObjectHooks.TryGetObjectDataIdProperty(objectId, stype, out uint v))
+                return 0;
 
-        *value = v;
-        return 1;
+            *value = v;
+            return 1;
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetObjectDataIdPropertyAction", ex);
+            return 0;
+        }
     }
 
     private static unsafe int GetVTankStateAction(int* sequence)
@@ -3528,6 +3901,27 @@ internal static partial class PluginManager
     /// v86: the server list as JSON (UI/Sections/ServerStateJson.cs) from the published snapshot.
     /// Any thread: the snapshot is immutable and the strings are volatile reads. -1 on failure.
     /// </summary>
+    /// <summary>
+    /// v93: the monster plates' last SERVER health reading for <paramref name="id"/> and its age
+    /// (MonsterHudData.TryGetServerHealth; probe replies included, estimates never). The probe replies
+    /// still don't reach plugins as UpdateHealth (QueueUpdateHealth drops them): a plugin asking here
+    /// gets a number, not someone else's hit as its own. Read-only, any thread, no game calls.
+    /// </summary>
+    private static unsafe int GetMonsterHealthAction(uint id, float* ratio, uint* ageMs)
+    {
+        try
+        {
+            bool ok = ImGuiBackend.Hud.MonsterHudData.TryGetServerHealth(id, out float r, out uint age);
+            if (ratio != null) *ratio = ok ? r : -1f;
+            if (ageMs != null) *ageMs = ok ? age : uint.MaxValue;
+            return ok ? 1 : 0;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
     /// <summary>v87: what the player wields (EquipmentTracker). -1 while it can't start.</summary>
     private static unsafe int GetWieldedItemsAction(uint* ids, uint* locations, int max)
     {
@@ -3590,103 +3984,183 @@ internal static partial class PluginManager
 
     private static unsafe int GetObjectInstanceIdPropertyAction(uint objectId, uint stype, uint* value)
     {
-        if (!ClientObjectHooks.TryGetObjectInstanceIdProperty(objectId, stype, out uint v))
-            return 0;
+        try
+        {
+            if (!ClientObjectHooks.TryGetObjectInstanceIdProperty(objectId, stype, out uint v))
+                return 0;
 
-        *value = v;
-        return 1;
+            *value = v;
+            return 1;
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetObjectInstanceIdPropertyAction", ex);
+            return 0;
+        }
     }
 
     private static unsafe int GetObjectDoublePropertyAction(uint objectId, uint stype, double* value)
     {
-        if (!ClientObjectHooks.TryGetObjectDoubleProperty(objectId, stype, out double v))
-            return 0;
+        try
+        {
+            if (!ClientObjectHooks.TryGetObjectDoubleProperty(objectId, stype, out double v))
+                return 0;
 
-        *value = v;
-        return 1;
+            *value = v;
+            return 1;
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetObjectDoublePropertyAction", ex);
+            return 0;
+        }
     }
 
     private static unsafe int GetObjectQuadPropertyAction(uint objectId, uint stype, long* value)
     {
-        if (!ClientObjectHooks.TryGetObjectQuadProperty(objectId, stype, out long v))
-            return 0;
+        try
+        {
+            if (!ClientObjectHooks.TryGetObjectQuadProperty(objectId, stype, out long v))
+                return 0;
 
-        *value = v;
-        return 1;
+            *value = v;
+            return 1;
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetObjectQuadPropertyAction", ex);
+            return 0;
+        }
     }
 
     private static unsafe int GetObjectAttribute2ndBaseLevelAction(uint objectId, uint stype2nd, uint* value)
     {
-        if (!ClientObjectHooks.TryGetObjectAttribute2ndBaseLevel(objectId, stype2nd, out uint v))
-            return 0;
+        try
+        {
+            if (!ClientObjectHooks.TryGetObjectAttribute2ndBaseLevel(objectId, stype2nd, out uint v))
+                return 0;
 
-        *value = v;
-        return 1;
+            *value = v;
+            return 1;
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetObjectAttribute2ndBaseLevelAction", ex);
+            return 0;
+        }
     }
 
     private static unsafe int GetPlayerBaseVitalsAction(uint* baseMaxHp, uint* baseMaxStam, uint* baseMaxMana)
     {
-        if (!PlayerVitalsHooks.TryGetPlayerBaseVitals(out uint hp, out uint stam, out uint mana))
-            return 0;
+        try
+        {
+            if (!PlayerVitalsHooks.TryGetPlayerBaseVitals(out uint hp, out uint stam, out uint mana))
+                return 0;
 
-        *baseMaxHp = hp;
-        *baseMaxStam = stam;
-        *baseMaxMana = mana;
-        return 1;
+            *baseMaxHp = hp;
+            *baseMaxStam = stam;
+            *baseMaxMana = mana;
+            return 1;
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetPlayerBaseVitalsAction", ex);
+            return 0;
+        }
     }
 
     private static unsafe int GetObjectBoolPropertyAction(uint objectId, uint stype, int* value)
     {
-        if (!ClientObjectHooks.TryGetObjectBoolProperty(objectId, stype, out bool v))
-            return 0;
+        try
+        {
+            if (!ClientObjectHooks.TryGetObjectBoolProperty(objectId, stype, out bool v))
+                return 0;
 
-        *value = v ? 1 : 0;
-        return 1;
+            *value = v ? 1 : 0;
+            return 1;
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetObjectBoolPropertyAction", ex);
+            return 0;
+        }
     }
 
     [ThreadStatic] private static IntPtr _stringPropertyScratchPtr;
 
     private static IntPtr GetObjectStringPropertyAction(uint objectId, uint stype)
     {
-        if (!ClientObjectHooks.TryGetObjectStringProperty(objectId, stype, out string v) || string.IsNullOrEmpty(v))
-            return IntPtr.Zero;
-
-        if (_stringPropertyScratchPtr != IntPtr.Zero)
+        try
         {
-            Marshal.FreeHGlobal(_stringPropertyScratchPtr);
-            _stringPropertyScratchPtr = IntPtr.Zero;
-        }
+            if (!ClientObjectHooks.TryGetObjectStringProperty(objectId, stype, out string v) || string.IsNullOrEmpty(v))
+                return IntPtr.Zero;
 
-        _stringPropertyScratchPtr = Marshal.StringToHGlobalAnsi(v);
-        return _stringPropertyScratchPtr;
+            if (_stringPropertyScratchPtr != IntPtr.Zero)
+            {
+                Marshal.FreeHGlobal(_stringPropertyScratchPtr);
+                _stringPropertyScratchPtr = IntPtr.Zero;
+            }
+
+            _stringPropertyScratchPtr = Marshal.StringToHGlobalAnsi(v);
+            return _stringPropertyScratchPtr;
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetObjectStringPropertyAction", ex);
+            return IntPtr.Zero;
+        }
     }
 
     private static int ObjectIsAttackableAction(uint objectId)
     {
-        return ClientObjectHooks.ObjectIsAttackable(objectId) ? 1 : 0;
+        try
+        {
+            return ClientObjectHooks.ObjectIsAttackable(objectId) ? 1 : 0;
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("ObjectIsAttackableAction", ex);
+            return 0;
+        }
     }
 
     private static unsafe int GetObjectWielderInfoAction(uint objectId, uint* wielderID, uint* location)
     {
-        if (!ClientObjectHooks.TryGetObjectWielderInfo(objectId, out uint wid, out uint loc))
+        try
+        {
+            if (!ClientObjectHooks.TryGetObjectWielderInfo(objectId, out uint wid, out uint loc))
+                return 0;
+            *wielderID = wid;
+            *location = loc;
+            return 1;
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetObjectWielderInfoAction", ex);
             return 0;
-        *wielderID = wid;
-        *location = loc;
-        return 1;
+        }
     }
 
     private static unsafe int GetObjectOwnershipInfoAction(uint objectId, uint* containerID, uint* wielderID, uint* location)
     {
-        if (containerID == null || wielderID == null || location == null)
-            return 0;
+        try
+        {
+            if (containerID == null || wielderID == null || location == null)
+                return 0;
 
-        if (!ClientObjectHooks.TryGetObjectOwnershipInfo(objectId, out uint cid, out uint wid, out uint loc))
-            return 0;
+            if (!ClientObjectHooks.TryGetObjectOwnershipInfo(objectId, out uint cid, out uint wid, out uint loc))
+                return 0;
 
-        *containerID = cid;
-        *wielderID = wid;
-        *location = loc;
-        return 1;
+            *containerID = cid;
+            *wielderID = wid;
+            *location = loc;
+            return 1;
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetObjectOwnershipInfoAction", ex);
+            return 0;
+        }
     }
 
     private static int GetCurrentCombatModeAction() => CombatModeHooks.ReadCurrentCombatMode();
@@ -3702,218 +4176,485 @@ internal static partial class PluginManager
 
     private static unsafe int GetContainerContentsAction(uint containerId, uint* itemIds, int maxCount)
     {
-        RynthLog.Verbose($"Compat: GetContainerContentsAction ENTRY id=0x{containerId:X8} itemIds=0x{(int)itemIds:X8} maxCount={maxCount}");
-        if (itemIds == null || maxCount <= 0)
-            return 0;
+        try
+        {
+            RynthLog.Verbose($"Compat: GetContainerContentsAction ENTRY id=0x{containerId:X8} itemIds=0x{(int)itemIds:X8} maxCount={maxCount}");
+            if (itemIds == null || maxCount <= 0)
+                return 0;
 
-        return UpdateObjectInventoryHooks.GetContainerContents(containerId, itemIds, maxCount);
+            return UpdateObjectInventoryHooks.GetContainerContents(containerId, itemIds, maxCount);
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetContainerContentsAction", ex);
+            return 0;
+        }
     }
 
     private static unsafe int GetObjectSkillAction(uint objectId, uint skillStype, int* buffed, int* training)
     {
-        if (!ClientObjectHooks.TryGetObjectSkill(objectId, skillStype, out int b, out int t))
-            return 0;
+        try
+        {
+            if (!ClientObjectHooks.TryGetObjectSkill(objectId, skillStype, out int b, out int t))
+                return 0;
 
-        *buffed = b;
-        *training = t;
-        return 1;
+            *buffed = b;
+            *training = t;
+            return 1;
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetObjectSkillAction", ex);
+            return 0;
+        }
     }
 
     private static unsafe int GetObjectSkillLevelAction(uint objectId, uint skillStype, int raw, int* level)
     {
-        if (!ClientObjectHooks.TryGetObjectSkillLevel(objectId, skillStype, raw, out int v))
+        try
+        {
+            if (!ClientObjectHooks.TryGetObjectSkillLevel(objectId, skillStype, raw, out int v))
+                return 0;
+            *level = v;
+            return 1;
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetObjectSkillLevelAction", ex);
             return 0;
-        *level = v;
-        return 1;
+        }
     }
 
     private static unsafe int GetObjectAttributeAction(uint objectId, uint stype, int raw, uint* value)
     {
-        if (!ClientObjectHooks.TryGetObjectAttribute(objectId, stype, raw, out uint v))
+        try
+        {
+            if (!ClientObjectHooks.TryGetObjectAttribute(objectId, stype, raw, out uint v))
+                return 0;
+            *value = v;
+            return 1;
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetObjectAttributeAction", ex);
             return 0;
-        *value = v;
-        return 1;
+        }
     }
 
     private static unsafe int GetObjectMotionOnAction(uint objectId, int* isOn)
     {
-        if (!DoMotionHooks.TryGetObjectMotionOn(objectId, out bool v))
+        try
+        {
+            if (!DoMotionHooks.TryGetObjectMotionOn(objectId, out bool v))
+                return 0;
+            *isOn = v ? 1 : 0;
+            return 1;
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetObjectMotionOnAction", ex);
             return 0;
-        *isOn = v ? 1 : 0;
-        return 1;
+        }
     }
 
     private static unsafe int GetObjectStateAction(uint objectId, uint* state)
     {
-        if (!ClientObjectHooks.TryGetObjectPhysicsState(objectId, out uint s))
+        try
+        {
+            if (!ClientObjectHooks.TryGetObjectPhysicsState(objectId, out uint s))
+                return 0;
+            *state = s;
+            return 1;
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetObjectStateAction", ex);
             return 0;
-        *state = s;
-        return 1;
+        }
     }
 
     private static unsafe int ReadPlayerEnchantmentsAction(uint* spellIds, double* expiryTimes, int maxCount)
     {
-        return EnchantmentHooks.ReadPlayerEnchantments(spellIds, expiryTimes, maxCount);
+        try
+        {
+            return EnchantmentHooks.ReadPlayerEnchantments(spellIds, expiryTimes, maxCount);
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("ReadPlayerEnchantmentsAction", ex);
+            return 0;
+        }
     }
 
     private static unsafe int ReadKnownSpellsAction(uint* spellIds, int maxCount)
     {
-        return ClientObjectHooks.CopyCachedKnownSpells(spellIds, maxCount);
+        try
+        {
+            return ClientObjectHooks.CopyCachedKnownSpells(spellIds, maxCount);
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("ReadKnownSpellsAction", ex);
+            return 0;
+        }
     }
 
     private static unsafe int ReadObjectEnchantmentsAction(uint objectId, uint* spellIds, double* expiryTimes, int maxCount)
     {
-        return EnchantmentHooks.ReadObjectEnchantments(objectId, spellIds, expiryTimes, maxCount);
+        try
+        {
+            return EnchantmentHooks.ReadObjectEnchantments(objectId, spellIds, expiryTimes, maxCount);
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("ReadObjectEnchantmentsAction", ex);
+            return 0;
+        }
     }
 
     private static double GetServerTimeAction()
     {
-        return TimeSyncHooks.GetCurrentServerTime();
+        try
+        {
+            return TimeSyncHooks.GetCurrentServerTime();
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetServerTimeAction", ex);
+            return 0d;
+        }
     }
 
     private static int IsSpellKnownAction(uint objectId, uint spellId)
     {
-        if (!ClientObjectHooks.TryIsSpellKnown(objectId, spellId, out bool known))
-            return -1; // API unavailable — caller should treat as unknown
-        return known ? 1 : 0;
+        try
+        {
+            if (!ClientObjectHooks.TryIsSpellKnown(objectId, spellId, out bool known))
+                return -1; // API unavailable — caller should treat as unknown
+            return known ? 1 : 0;
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("IsSpellKnownAction", ex);
+            return 0;
+        }
     }
 
     private static int MeleeAttack(uint targetId, int attackHeight, float powerLevel)
     {
-        Compatibility.AcActionTrace.Record("MeleeAttack", targetId, (uint)attackHeight);
-        return ToAbiBool(ClientActionHooks.MeleeAttack(targetId, attackHeight, powerLevel));
+        try
+        {
+            Compatibility.AcActionTrace.Record("MeleeAttack", targetId, (uint)attackHeight);
+            return ToAbiBool(ClientActionHooks.MeleeAttack(targetId, attackHeight, powerLevel));
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("MeleeAttack", ex);
+            return 0;
+        }
     }
 
     private static int MissileAttack(uint targetId, int attackHeight, float accuracyLevel)
     {
-        Compatibility.AcActionTrace.Record("MissileAttack", targetId, (uint)attackHeight);
-        return ToAbiBool(ClientActionHooks.MissileAttack(targetId, attackHeight, accuracyLevel));
+        try
+        {
+            Compatibility.AcActionTrace.Record("MissileAttack", targetId, (uint)attackHeight);
+            return ToAbiBool(ClientActionHooks.MissileAttack(targetId, attackHeight, accuracyLevel));
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("MissileAttack", ex);
+            return 0;
+        }
     }
 
     private static int NativeAttackAction(int attackHeight, float power)
     {
-        Compatibility.AcActionTrace.Record("NativeAttack", 0, (uint)attackHeight);
-        return ToAbiBool(ClientCombatHooks.NativeAttack(attackHeight, power));
+        try
+        {
+            Compatibility.AcActionTrace.Record("NativeAttack", 0, (uint)attackHeight);
+            return ToAbiBool(ClientCombatHooks.NativeAttack(attackHeight, power));
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("NativeAttackAction", ex);
+            return 0;
+        }
     }
 
     private static int IsPlayerReadyAction()
     {
-        return ToAbiBool(ClientCombatHooks.IsPlayerReady());
+        try
+        {
+            return ToAbiBool(ClientCombatHooks.IsPlayerReady());
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("IsPlayerReadyAction", ex);
+            return 0;
+        }
     }
 
     private static void SetFpsLimitAction(int enabled, int focusedFps, int backgroundFps)
     {
-        EndSceneHook.FpsLimitEnabled = enabled != 0;
-        EndSceneHook.FpsTargetFocused = Math.Clamp(focusedFps, 1, 240);
-        EndSceneHook.FpsTargetBackground = Math.Clamp(backgroundFps, 1, 240);
+        try
+        {
+            EndSceneHook.FpsLimitEnabled = enabled != 0;
+            EndSceneHook.FpsTargetFocused = Math.Clamp(focusedFps, 1, 240);
+            EndSceneHook.FpsTargetBackground = Math.Clamp(backgroundFps, 1, 240);
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("SetFpsLimitAction", ex);
+        }
     }
 
     private static int DoMovement(uint motion, float speed, int holdKey)
     {
-        return ToAbiBool(ClientActionHooks.DoMovement(motion, speed, holdKey));
+        try
+        {
+            return ToAbiBool(ClientActionHooks.DoMovement(motion, speed, holdKey));
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("DoMovement", ex);
+            return 0;
+        }
     }
 
     private static int StopMovement(uint motion, int holdKey)
     {
-        return ToAbiBool(ClientActionHooks.StopMovement(motion, holdKey));
+        try
+        {
+            return ToAbiBool(ClientActionHooks.StopMovement(motion, holdKey));
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("StopMovement", ex);
+            return 0;
+        }
     }
 
     private static int JumpNonAutonomous(float extent)
     {
-        return ToAbiBool(ClientActionHooks.JumpNonAutonomous(extent));
+        try
+        {
+            return ToAbiBool(ClientActionHooks.JumpNonAutonomous(extent));
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("JumpNonAutonomous", ex);
+            return 0;
+        }
     }
 
     private static int SetAutonomyLevel(uint level)
     {
-        return ToAbiBool(ClientActionHooks.SetAutonomyLevel(level));
+        try
+        {
+            return ToAbiBool(ClientActionHooks.SetAutonomyLevel(level));
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("SetAutonomyLevel", ex);
+            return 0;
+        }
     }
 
     private static int SetAutoRun(int enabled)
     {
-        return ToAbiBool(ClientActionHooks.SetAutoRun(enabled != 0));
+        try
+        {
+            return ToAbiBool(ClientActionHooks.SetAutoRun(enabled != 0));
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("SetAutoRun", ex);
+            return 0;
+        }
     }
 
     private static int TapJump()
     {
-        return ToAbiBool(ClientActionHooks.TapJump());
+        try
+        {
+            return ToAbiBool(ClientActionHooks.TapJump());
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("TapJump", ex);
+            return 0;
+        }
     }
 
     private static int CommenceJump()
     {
-        return ToAbiBool(ClientActionHooks.CommenceJump());
+        try
+        {
+            return ToAbiBool(ClientActionHooks.CommenceJump());
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("CommenceJump", ex);
+            return 0;
+        }
     }
 
     private static int DoJump(int autonomous)
     {
-        return ToAbiBool(ClientActionHooks.DoJump(autonomous != 0));
+        try
+        {
+            return ToAbiBool(ClientActionHooks.DoJump(autonomous != 0));
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("DoJump", ex);
+            return 0;
+        }
     }
 
     private static int LaunchJumpWithMotion(int shift, int w, int x, int z, int c)
     {
-        return ToAbiBool(ClientActionHooks.LaunchJumpWithMotion(shift != 0, w != 0, x != 0, z != 0, c != 0));
+        try
+        {
+            return ToAbiBool(ClientActionHooks.LaunchJumpWithMotion(shift != 0, w != 0, x != 0, z != 0, c != 0));
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("LaunchJumpWithMotion", ex);
+            return 0;
+        }
     }
 
     private static unsafe int GetRadarRect(int* x0, int* y0, int* x1, int* y1)
     {
-        if (x0 == null || y0 == null || x1 == null || y1 == null)
-            return 0;
+        try
+        {
+            if (x0 == null || y0 == null || x1 == null || y1 == null)
+                return 0;
 
-        if (!RadarHooks.TryGetRadarRect(out int rx0, out int ry0, out int rx1, out int ry1))
-            return 0;
+            if (!RadarHooks.TryGetRadarRect(out int rx0, out int ry0, out int rx1, out int ry1))
+                return 0;
 
-        *x0 = rx0; *y0 = ry0; *x1 = rx1; *y1 = ry1;
-        return 1;
+            *x0 = rx0; *y0 = ry0; *x1 = rx1; *y1 = ry1;
+            return 1;
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetRadarRect", ex);
+            return 0;
+        }
     }
 
     private static void SetRadarSuppressed(int enabled)
     {
-        RadarHooks.SuppressOriginalDraw = enabled != 0;
+        try
+        {
+            RadarHooks.SuppressOriginalDraw = enabled != 0;
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("SetRadarSuppressed", ex);
+        }
     }
 
     private static void SetChatSuppressed(int enabled)
     {
-        ChatHooks.SuppressOriginalChat = enabled != 0;
+        try
+        {
+            ChatHooks.SuppressOriginalChat = enabled != 0;
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("SetChatSuppressed", ex);
+        }
     }
 
     private static void SetPowerbarSuppressed(int enabled)
     {
-        bool was = PowerbarHooks.SuppressOriginalDraw;
-        bool now = enabled != 0;
-        PowerbarHooks.SuppressOriginalDraw = now;
-        if (was != now)
-            RynthLog.Compat($"Compat: powerbar suppress -> {now}");
+        try
+        {
+            bool was = PowerbarHooks.SuppressOriginalDraw;
+            bool now = enabled != 0;
+            PowerbarHooks.SuppressOriginalDraw = now;
+            if (was != now)
+                RynthLog.Compat($"Compat: powerbar suppress -> {now}");
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("SetPowerbarSuppressed", ex);
+        }
     }
 
     private static int SetMotion(uint motion, int enabled)
     {
-        return ToAbiBool(ClientActionHooks.SetMotion(motion, enabled != 0));
+        try
+        {
+            return ToAbiBool(ClientActionHooks.SetMotion(motion, enabled != 0));
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("SetMotion", ex);
+            return 0;
+        }
     }
 
     private static int StopCompletely()
     {
-        return ToAbiBool(ClientActionHooks.StopCompletely());
+        try
+        {
+            return ToAbiBool(ClientActionHooks.StopCompletely());
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("StopCompletely", ex);
+            return 0;
+        }
     }
 
     private static int TurnToHeading(float headingDegrees)
     {
-        return ToAbiBool(ClientActionHooks.TurnToHeading(headingDegrees));
+        try
+        {
+            return ToAbiBool(ClientActionHooks.TurnToHeading(headingDegrees));
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("TurnToHeading", ex);
+            return 0;
+        }
     }
 
     private static unsafe int GetPlayerHeading(float* headingDegrees)
     {
-        if (headingDegrees == null)
+        try
+        {
+            if (headingDegrees == null)
+                return 0;
+
+            bool success = ClientActionHooks.TryGetPlayerHeading(out float value);
+            if (success)
+                *headingDegrees = value;
+
+            return ToAbiBool(success);
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetPlayerHeading", ex);
             return 0;
-
-        bool success = ClientActionHooks.TryGetPlayerHeading(out float value);
-        if (success)
-            *headingDegrees = value;
-
-        return ToAbiBool(success);
+        }
     }
 
     private static void SetIncomingChatSuppression(int enabled)
     {
-        ChatCallbackHooks.SetIncomingChatSuppression(enabled != 0);
+        try
+        {
+            ChatCallbackHooks.SetIncomingChatSuppression(enabled != 0);
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("SetIncomingChatSuppression", ex);
+        }
     }
 
     // ── SelectItem dedupe window ─────────────────────────────────────────
@@ -3935,86 +4676,174 @@ internal static partial class PluginManager
 
     private static int SelectItem(uint objectId)
     {
-        long nowTicks = Environment.TickCount64;
-        uint prevTarget = _lastSelectItemTarget;
-        long prevTicks = System.Threading.Volatile.Read(ref _lastSelectItemTicks);
-
-        if (objectId == prevTarget && objectId != 0 && (nowTicks - prevTicks) < SelectItemDedupeMs)
+        try
         {
-            // Suppress: same target seen within the window. Record under a
-            // distinct trace name so post-crash analysis shows the dedupe is
-            // actually firing in the wild. Return success because the prior
-            // call already established the selection AC needs.
-            Compatibility.AcActionTrace.Record("SelectItem-dedup", objectId);
-            return 1;
-        }
+            long nowTicks = Environment.TickCount64;
+            uint prevTarget = _lastSelectItemTarget;
+            long prevTicks = System.Threading.Volatile.Read(ref _lastSelectItemTicks);
 
-        _lastSelectItemTarget = objectId;
-        System.Threading.Volatile.Write(ref _lastSelectItemTicks, nowTicks);
-        Compatibility.AcActionTrace.Record("SelectItem", objectId);
-        return ToAbiBool(ClientHelperHooks.SelectItem(objectId));
+            if (objectId == prevTarget && objectId != 0 && (nowTicks - prevTicks) < SelectItemDedupeMs)
+            {
+                // Suppress: same target seen within the window. Record under a
+                // distinct trace name so post-crash analysis shows the dedupe is
+                // actually firing in the wild. Return success because the prior
+                // call already established the selection AC needs.
+                Compatibility.AcActionTrace.Record("SelectItem-dedup", objectId);
+                return 1;
+            }
+
+            _lastSelectItemTarget = objectId;
+            System.Threading.Volatile.Write(ref _lastSelectItemTicks, nowTicks);
+            Compatibility.AcActionTrace.Record("SelectItem", objectId);
+            return ToAbiBool(ClientHelperHooks.SelectItem(objectId));
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("SelectItem", ex);
+            return 0;
+        }
     }
 
     private static int SetSelectedObjectId(uint objectId)
     {
-        return ToAbiBool(ClientHelperHooks.SetSelectedObjectId(objectId));
+        try
+        {
+            return ToAbiBool(ClientHelperHooks.SetSelectedObjectId(objectId));
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("SetSelectedObjectId", ex);
+            return 0;
+        }
     }
 
     private static uint GetSelectedItemId()
     {
-        return ClientHelperHooks.GetSelectedItemId();
+        try
+        {
+            return ClientHelperHooks.GetSelectedItemId();
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetSelectedItemId", ex);
+            return 0;
+        }
     }
 
     private static uint GetPreviousSelectedItemId()
     {
-        return ClientHelperHooks.GetPreviousSelectedItemId();
+        try
+        {
+            return ClientHelperHooks.GetPreviousSelectedItemId();
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetPreviousSelectedItemId", ex);
+            return 0;
+        }
     }
 
     private static uint GetPlayerId()
     {
-        return ClientHelperHooks.GetPlayerId();
+        try
+        {
+            return ClientHelperHooks.GetPlayerId();
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetPlayerId", ex);
+            return 0;
+        }
     }
 
     private static uint GetGroundContainerId()
     {
-        return ClientHelperHooks.GetGroundContainerId();
+        try
+        {
+            return ClientHelperHooks.GetGroundContainerId();
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetGroundContainerId", ex);
+            return 0;
+        }
     }
 
     private static int GetNumContainedItemsAction(uint objectId)
     {
-        return ClientObjectHooks.GetNumContainedItems(objectId);
+        try
+        {
+            return ClientObjectHooks.GetNumContainedItems(objectId);
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetNumContainedItemsAction", ex);
+            return 0;
+        }
     }
 
     private static int GetNumContainedContainersAction(uint objectId)
     {
-        return ClientObjectHooks.GetNumContainedContainers(objectId);
+        try
+        {
+            return ClientObjectHooks.GetNumContainedContainers(objectId);
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetNumContainedContainersAction", ex);
+            return 0;
+        }
     }
 
     private static unsafe int GetCurCoords(double* northSouth, double* eastWest)
     {
-        if (northSouth == null || eastWest == null)
+        try
+        {
+            if (northSouth == null || eastWest == null)
+                return 0;
+
+            // Prefer live coordinates from SmartBox physics pose — InqPlayerCoords
+            // returns stale/cached data that doesn't update while running.
+            if (PlayerPhysicsHooks.TryGetLiveCoords(out *northSouth, out *eastWest))
+                return 1;
+
+            return ToAbiBool(ClientHelperHooks.TryGetCurCoords(out *northSouth, out *eastWest));
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetCurCoords", ex);
             return 0;
-
-        // Prefer live coordinates from SmartBox physics pose — InqPlayerCoords
-        // returns stale/cached data that doesn't update while running.
-        if (PlayerPhysicsHooks.TryGetLiveCoords(out *northSouth, out *eastWest))
-            return 1;
-
-        return ToAbiBool(ClientHelperHooks.TryGetCurCoords(out *northSouth, out *eastWest));
+        }
     }
 
     private static int UseObject(uint objectId)
     {
-        Compatibility.AcActionTrace.Record("UseObject", objectId);
-        LogPluginUse("UseObject", objectId, 0);
-        return ToAbiBool(ClientHelperHooks.UseObject(objectId));
+        try
+        {
+            Compatibility.AcActionTrace.Record("UseObject", objectId);
+            LogPluginUse("UseObject", objectId, 0);
+            return ToAbiBool(ClientHelperHooks.UseObject(objectId));
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("UseObject", ex);
+            return 0;
+        }
     }
 
     private static int UseObjectOn(uint sourceObjectId, uint targetObjectId)
     {
-        Compatibility.AcActionTrace.Record("UseObjectOn", sourceObjectId, targetObjectId);
-        LogPluginUse("UseObjectOn", sourceObjectId, targetObjectId);
-        return ToAbiBool(ClientHelperHooks.UseObjectOn(sourceObjectId, targetObjectId));
+        try
+        {
+            Compatibility.AcActionTrace.Record("UseObjectOn", sourceObjectId, targetObjectId);
+            LogPluginUse("UseObjectOn", sourceObjectId, targetObjectId);
+            return ToAbiBool(ClientHelperHooks.UseObjectOn(sourceObjectId, targetObjectId));
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("UseObjectOn", ex);
+            return 0;
+        }
     }
 
     // ── Use backstop log (2026-10-04) ─────────────────────────────────────────
@@ -4062,32 +4891,72 @@ internal static partial class PluginManager
 
     private static int UseEquippedItem(uint sourceObjectId, uint targetObjectId)
     {
-        Compatibility.AcActionTrace.Record("UseEquippedItem", sourceObjectId, targetObjectId);
-        return ToAbiBool(ClientHelperHooks.UseEquippedItem(sourceObjectId, targetObjectId));
+        try
+        {
+            Compatibility.AcActionTrace.Record("UseEquippedItem", sourceObjectId, targetObjectId);
+            return ToAbiBool(ClientHelperHooks.UseEquippedItem(sourceObjectId, targetObjectId));
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("UseEquippedItem", ex);
+            return 0;
+        }
     }
 
     private static int MoveItemExternal(uint objectId, uint targetContainerId, int amount)
     {
-        Compatibility.AcActionTrace.Record("MoveItemExternal", objectId, targetContainerId);
-        return ToAbiBool(ClientHelperHooks.MoveItemExternal(objectId, targetContainerId, amount));
+        try
+        {
+            Compatibility.AcActionTrace.Record("MoveItemExternal", objectId, targetContainerId);
+            return ToAbiBool(ClientHelperHooks.MoveItemExternal(objectId, targetContainerId, amount));
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("MoveItemExternal", ex);
+            return 0;
+        }
     }
 
     private static int MoveItemInternal(uint objectId, uint targetContainerId, int slot, int amount)
     {
-        Compatibility.AcActionTrace.Record("MoveItemInternal", objectId, targetContainerId);
-        return ToAbiBool(ClientHelperHooks.MoveItemInternal(objectId, targetContainerId, slot, amount));
+        try
+        {
+            Compatibility.AcActionTrace.Record("MoveItemInternal", objectId, targetContainerId);
+            return ToAbiBool(ClientHelperHooks.MoveItemInternal(objectId, targetContainerId, slot, amount));
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("MoveItemInternal", ex);
+            return 0;
+        }
     }
 
     private static int SplitStackInternal(uint objectId, uint targetContainerId, int slot, int amount)
     {
-        Compatibility.AcActionTrace.Record("SplitStackInternal", objectId, targetContainerId);
-        return ToAbiBool(ClientHelperHooks.SplitStackInternal(objectId, targetContainerId, slot, amount));
+        try
+        {
+            Compatibility.AcActionTrace.Record("SplitStackInternal", objectId, targetContainerId);
+            return ToAbiBool(ClientHelperHooks.SplitStackInternal(objectId, targetContainerId, slot, amount));
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("SplitStackInternal", ex);
+            return 0;
+        }
     }
 
     private static int MergeStackInternal(uint sourceObjectId, uint targetObjectId)
     {
-        Compatibility.AcActionTrace.Record("MergeStackInternal", sourceObjectId, targetObjectId);
-        return ToAbiBool(ClientHelperHooks.MergeStackInternal(sourceObjectId, targetObjectId));
+        try
+        {
+            Compatibility.AcActionTrace.Record("MergeStackInternal", sourceObjectId, targetObjectId);
+            return ToAbiBool(ClientHelperHooks.MergeStackInternal(sourceObjectId, targetObjectId));
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("MergeStackInternal", ex);
+            return 0;
+        }
     }
 
     // v68: outcome of the latest MergeStackInternal(source, target) (MergeStackResults codes).
@@ -4134,60 +5003,143 @@ internal static partial class PluginManager
 
     private static int GiveObjectTo(uint objectId, uint targetId, int amount)
     {
-        Compatibility.AcActionTrace.Record("GiveObjectTo", objectId, targetId);
-        return ToAbiBool(ClientHelperHooks.GiveObjectTo(objectId, targetId, amount));
+        try
+        {
+            Compatibility.AcActionTrace.Record("GiveObjectTo", objectId, targetId);
+            return ToAbiBool(ClientHelperHooks.GiveObjectTo(objectId, targetId, amount));
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GiveObjectTo", ex);
+            return 0;
+        }
     }
 
     private static int WriteToChat(IntPtr textUtf16, int chatType)
     {
-        string? text = textUtf16 != IntPtr.Zero ? Marshal.PtrToStringUni(textUtf16) : null;
-        return ToAbiBool(ClientHelperHooks.WriteToChat(text, chatType));
+        try
+        {
+            string? text = textUtf16 != IntPtr.Zero ? Marshal.PtrToStringUni(textUtf16) : null;
+            // A colour the plugin armed just before (SendPluginCommand "RynthCore.Chat" nextcolor):
+            // RynthCore's chat draws this line in it; the chat type still decides where it goes.
+            long now = Environment.TickCount64;
+            uint? own = UI.Data.ChatOwnColors.TakeArmed(now);
+            // And colour runs ("nextspans", 2026-11-11): every run must fit inside this text, or none is used.
+            UI.Data.ChatSpan[]? spans = UI.Data.ChatOwnColors.TakeArmedSpans(now);
+            if (spans != null && !string.IsNullOrEmpty(text))
+            {
+                spans = UI.Data.ChatOwnColors.FitSpans(spans, UI.Data.ChatOwnColorQueue.Key(text).Length, out string? why);
+                if (why != null) LogChatSpansRefused($"WriteToChat: colour runs dropped, {why}");
+            }
+            bool noted = (own != null || spans != null) && !string.IsNullOrEmpty(text);
+            if (noted)
+                UI.Data.ChatOwnColors.Lines.Expect(text!, chatType, own, spans, now);
+            bool written = ClientHelperHooks.WriteToChat(text, chatType);
+            if (!written && noted)
+                UI.Data.ChatOwnColors.Lines.Forget(text!, chatType);
+            return ToAbiBool(written);
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("WriteToChat", ex);
+            return 0;
+        }
+    }
+
+    private static int _chatSpansRefused;
+
+    /// <summary>A plugin's bad colour runs: the first few, then one in a hundred (a plugin bug could send one per line).</summary>
+    private static void LogChatSpansRefused(string why)
+    {
+        int n = Interlocked.Increment(ref _chatSpansRefused);
+        if (n <= 5 || n % 100 == 0)
+            RynthLog.Warn($"RynthCore.Chat nextspans: {why} (#{n}; the line keeps its own colour)");
     }
 
     private static int InvokeChatParser(IntPtr textUtf16)
     {
-        string? text = textUtf16 != IntPtr.Zero ? Marshal.PtrToStringUni(textUtf16) : null;
-        return ToAbiBool(ClientHelperHooks.InvokeParser(text));
+        try
+        {
+            string? text = textUtf16 != IntPtr.Zero ? Marshal.PtrToStringUni(textUtf16) : null;
+            return ToAbiBool(ClientHelperHooks.InvokeParser(text));
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("InvokeChatParser", ex);
+            return 0;
+        }
     }
 
     private static int IsPortalingCallback()
     {
-        return TeleportStateHooks.IsPortaling ? 1 : 0;
+        try
+        {
+            return TeleportStateHooks.IsPortaling ? 1 : 0;
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("IsPortalingCallback", ex);
+            return 0;
+        }
     }
 
     private static float GetVitaeAction(uint playerId)
     {
-        return ClientObjectHooks.TryGetVitae(playerId, out float v) ? v : 1.0f;
+        try
+        {
+            return ClientObjectHooks.TryGetVitae(playerId, out float v) ? v : 1.0f;
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetVitaeAction", ex);
+            return 0f;
+        }
     }
 
     private static IntPtr GetAccountNameAction()
     {
-        if (!AccountHooks.TryGetAccountName(out string name) || string.IsNullOrEmpty(name))
-            return IntPtr.Zero;
-
-        if (_accountNameScratchPtr != IntPtr.Zero)
+        try
         {
-            Marshal.FreeHGlobal(_accountNameScratchPtr);
-            _accountNameScratchPtr = IntPtr.Zero;
-        }
+            if (!AccountHooks.TryGetAccountName(out string name) || string.IsNullOrEmpty(name))
+                return IntPtr.Zero;
 
-        _accountNameScratchPtr = Marshal.StringToHGlobalAnsi(name);
-        return _accountNameScratchPtr;
+            if (_accountNameScratchPtr != IntPtr.Zero)
+            {
+                Marshal.FreeHGlobal(_accountNameScratchPtr);
+                _accountNameScratchPtr = IntPtr.Zero;
+            }
+
+            _accountNameScratchPtr = Marshal.StringToHGlobalAnsi(name);
+            return _accountNameScratchPtr;
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetAccountNameAction", ex);
+            return IntPtr.Zero;
+        }
     }
 
     private static IntPtr GetWorldNameAction()
     {
-        if (!AccountHooks.TryGetWorldName(out string name) || string.IsNullOrEmpty(name))
-            return IntPtr.Zero;
-
-        if (_worldNameScratchPtr != IntPtr.Zero)
+        try
         {
-            Marshal.FreeHGlobal(_worldNameScratchPtr);
-            _worldNameScratchPtr = IntPtr.Zero;
-        }
+            if (!AccountHooks.TryGetWorldName(out string name) || string.IsNullOrEmpty(name))
+                return IntPtr.Zero;
 
-        _worldNameScratchPtr = Marshal.StringToHGlobalAnsi(name);
-        return _worldNameScratchPtr;
+            if (_worldNameScratchPtr != IntPtr.Zero)
+            {
+                Marshal.FreeHGlobal(_worldNameScratchPtr);
+                _worldNameScratchPtr = IntPtr.Zero;
+            }
+
+            _worldNameScratchPtr = Marshal.StringToHGlobalAnsi(name);
+            return _worldNameScratchPtr;
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetWorldNameAction", ex);
+            return IntPtr.Zero;
+        }
     }
 
     // ─── Status export / cross-plugin bridges (v64) ─────────────────────────
@@ -4729,15 +5681,31 @@ internal static partial class PluginManager
     /// <summary>v76: close an external container (see PluginContract.CloseContainerFn).</summary>
     private static int CloseContainerAction(uint containerId)
     {
-        Compatibility.AcActionTrace.Record("CloseContainer", containerId);
-        return ToAbiBool(ClientHelperHooks.CloseContainer(containerId));
+        try
+        {
+            Compatibility.AcActionTrace.Record("CloseContainer", containerId);
+            return ToAbiBool(ClientHelperHooks.CloseContainer(containerId));
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("CloseContainerAction", ex);
+            return 0;
+        }
     }
 
     /// <summary>v70: wield into a chosen slot (see PluginContract.WieldItemFn).</summary>
     private static int WieldItemAction(uint objectId, uint equipMask)
     {
-        Compatibility.AcActionTrace.Record("WieldItem", objectId, equipMask);
-        return ToAbiBool(ClientHelperHooks.WieldItem(objectId, equipMask));
+        try
+        {
+            Compatibility.AcActionTrace.Record("WieldItem", objectId, equipMask);
+            return ToAbiBool(ClientHelperHooks.WieldItem(objectId, equipMask));
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("WieldItemAction", ex);
+            return 0;
+        }
     }
 
     /// <summary>
@@ -4784,6 +5752,16 @@ internal static partial class PluginManager
                 string? value = valueAnsi != IntPtr.Zero ? Marshal.PtrToStringAnsi(valueAnsi) : null;
                 return Net.FlightRecorder.HandlePluginCommand(action, value) ? 1 : 0;
             }
+            // So does a line's own colour in RynthCore's chat (UI/Data/ChatOwnColors.cs, 2026-11-05).
+            if (name == UI.Data.ChatOwnColors.CommandTarget)
+            {
+                string? action = actionAnsi != IntPtr.Zero ? Marshal.PtrToStringAnsi(actionAnsi) : null;
+                string? value = valueAnsi != IntPtr.Zero ? Marshal.PtrToStringAnsi(valueAnsi) : null;
+                bool ok = UI.Data.ChatOwnColors.HandlePluginCommand(action, value, Environment.TickCount64, out string? why);
+                if (!ok && why != null)
+                    LogChatSpansRefused($"refused '{(value is { Length: > 120 } ? value[..120] + "..." : value)}': {why}");
+                return ok ? 1 : 0;
+            }
 
             IntPtr export = ResolvePluginExport(name, "RynthPluginApplyRemoteCommand");
             if (export == IntPtr.Zero)
@@ -4802,36 +5780,84 @@ internal static partial class PluginManager
 
     private static uint GetObjectWcidAction(uint objectId)
     {
-        return ClientObjectHooks.TryGetObjectWcid(objectId, out uint wcid) ? wcid : 0u;
+        try
+        {
+            return ClientObjectHooks.TryGetObjectWcid(objectId, out uint wcid) ? wcid : 0u;
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetObjectWcidAction", ex);
+            return 0;
+        }
     }
 
     private static uint GetObjectBitfieldAction(uint objectId)
     {
-        return ClientObjectHooks.TryGetObjectBitfield(objectId, out uint bitfield) ? bitfield : 0u;
+        try
+        {
+            return ClientObjectHooks.TryGetObjectBitfield(objectId, out uint bitfield) ? bitfield : 0u;
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetObjectBitfieldAction", ex);
+            return 0;
+        }
     }
 
     private static unsafe int GetObjectPalettesAction(uint objectId, uint* subIds, uint* offsets, int maxCount)
     {
-        if (subIds == null || offsets == null || maxCount <= 0) return -1;
-        return PaletteCache.Fill(objectId, subIds, offsets, maxCount);
+        try
+        {
+            if (subIds == null || offsets == null || maxCount <= 0) return -1;
+            return PaletteCache.Fill(objectId, subIds, offsets, maxCount);
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetObjectPalettesAction", ex);
+            return 0;
+        }
     }
 
     private static int HasAppraisalDataAction(uint objectId)
     {
-        return AppraisalHooks.HasAppraisalData(objectId) ? 1 : 0;
+        try
+        {
+            return AppraisalHooks.HasAppraisalData(objectId) ? 1 : 0;
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("HasAppraisalDataAction", ex);
+            return 0;
+        }
     }
 
     private static long GetLastIdTimeAction(uint objectId)
     {
-        return AppraisalHooks.GetLastIdTime(objectId);
+        try
+        {
+            return AppraisalHooks.GetLastIdTime(objectId);
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetLastIdTimeAction", ex);
+            return 0;
+        }
     }
 
     private static unsafe int GetObjectHeadingAction(uint objectId, float* headingDegrees)
     {
-        if (!ClientObjectHooks.TryGetObjectHeading(objectId, out float h))
+        try
+        {
+            if (!ClientObjectHooks.TryGetObjectHeading(objectId, out float h))
+                return 0;
+            *headingDegrees = h;
+            return 1;
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetObjectHeadingAction", ex);
             return 0;
-        *headingDegrees = h;
-        return 1;
+        }
     }
 
     private static int GetBusyStateAction() => BusyCountHooks.GetBusyState();
@@ -4892,23 +5918,40 @@ internal static partial class PluginManager
 
     private static void ForceResetBusyCountAction()
     {
-        Net.FlightRecorder.Mark(Net.FlightMark.BusyForceClearAsk, text: "a plugin (host ForceResetBusyCount)");
-        BusyCountHooks.ForceResetBusyCount();
+        try
+        {
+            Net.FlightRecorder.Mark(Net.FlightMark.BusyForceClearAsk, text: "a plugin (host ForceResetBusyCount)");
+            BusyCountHooks.ForceResetBusyCount();
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("ForceResetBusyCountAction", ex);
+        }
     }
 
     private static unsafe int GetObjectSpellIdsAction(uint guid, uint* spellIds, int maxCount)
     {
-        if (spellIds == null || maxCount <= 0)
-            return -1;
-        var output = new uint[maxCount];
-        int result = AppraisalHooks.GetObjectSpellIds(guid, output, maxCount);
-        if (result > 0)
+        try
         {
-            int count = Math.Min(result, maxCount);
-            for (int i = 0; i < count; i++)
-                spellIds[i] = output[i];
+            if (spellIds == null || maxCount <= 0)
+                return -1;
+            // The array is sized by the plugin's count: capped (an item has a few dozen spells at most).
+            if (maxCount > 4096) maxCount = 4096;
+            var output = new uint[maxCount];
+            int result = AppraisalHooks.GetObjectSpellIds(guid, output, maxCount);
+            if (result > 0)
+            {
+                int count = Math.Min(result, maxCount);
+                for (int i = 0; i < count; i++)
+                    spellIds[i] = output[i];
+            }
+            return result;
         }
-        return result;
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetObjectSpellIdsAction", ex);
+            return 0;
+        }
     }
 
     private static unsafe int GetPlayerPose(
@@ -4921,35 +5964,51 @@ internal static partial class PluginManager
         float* qy,
         float* qz)
     {
-        if (objCellId == null || x == null || y == null || z == null || qw == null || qx == null || qy == null || qz == null)
+        try
+        {
+            if (objCellId == null || x == null || y == null || z == null || qw == null || qx == null || qy == null || qz == null)
+                return 0;
+
+            bool success = PlayerPhysicsHooks.TryGetPlayerPose(
+                out *objCellId,
+                out *x,
+                out *y,
+                out *z,
+                out *qw,
+                out *qx,
+                out *qy,
+                out *qz);
+
+            return ToAbiBool(success);
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetPlayerPose", ex);
             return 0;
-
-        bool success = PlayerPhysicsHooks.TryGetPlayerPose(
-            out *objCellId,
-            out *x,
-            out *y,
-            out *z,
-            out *qw,
-            out *qx,
-            out *qy,
-            out *qz);
-
-        return ToAbiBool(success);
+        }
     }
 
     private static IntPtr GetObjectName(uint objectId)
     {
-        if (!ClientActionHooks.TryGetObjectName(objectId, out string name) || string.IsNullOrWhiteSpace(name))
-            return IntPtr.Zero;
-
-        if (_objectNameScratchPtr != IntPtr.Zero)
+        try
         {
-            Marshal.FreeHGlobal(_objectNameScratchPtr);
-            _objectNameScratchPtr = IntPtr.Zero;
-        }
+            if (!ClientActionHooks.TryGetObjectName(objectId, out string name) || string.IsNullOrWhiteSpace(name))
+                return IntPtr.Zero;
 
-        _objectNameScratchPtr = Marshal.StringToHGlobalAnsi(name);
-        return _objectNameScratchPtr;
+            if (_objectNameScratchPtr != IntPtr.Zero)
+            {
+                Marshal.FreeHGlobal(_objectNameScratchPtr);
+                _objectNameScratchPtr = IntPtr.Zero;
+            }
+
+            _objectNameScratchPtr = Marshal.StringToHGlobalAnsi(name);
+            return _objectNameScratchPtr;
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetObjectName", ex);
+            return IntPtr.Zero;
+        }
     }
 
     private static unsafe int GetPlayerVitals(
@@ -4960,21 +6019,29 @@ internal static partial class PluginManager
         uint* mana,
         uint* maxMana)
     {
-        if (health == null || maxHealth == null || stamina == null || maxStamina == null || mana == null || maxMana == null)
-            return 0;
-
-        bool success = PlayerVitalsHooks.TryGetSnapshot(out PlayerVitalsSnapshot snapshot);
-        if (success)
+        try
         {
-            *health = snapshot.Health;
-            *maxHealth = snapshot.MaxHealth;
-            *stamina = snapshot.Stamina;
-            *maxStamina = snapshot.MaxStamina;
-            *mana = snapshot.Mana;
-            *maxMana = snapshot.MaxMana;
-        }
+            if (health == null || maxHealth == null || stamina == null || maxStamina == null || mana == null || maxMana == null)
+                return 0;
 
-        return ToAbiBool(success);
+            bool success = PlayerVitalsHooks.TryGetSnapshot(out PlayerVitalsSnapshot snapshot);
+            if (success)
+            {
+                *health = snapshot.Health;
+                *maxHealth = snapshot.MaxHealth;
+                *stamina = snapshot.Stamina;
+                *maxStamina = snapshot.MaxStamina;
+                *mana = snapshot.Mana;
+                *maxMana = snapshot.MaxMana;
+            }
+
+            return ToAbiBool(success);
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetPlayerVitals", ex);
+            return 0;
+        }
     }
 
     private static unsafe int GetTargetVitals(
@@ -4986,21 +6053,29 @@ internal static partial class PluginManager
         uint* mana,
         uint* maxMana)
     {
-        if (health == null || maxHealth == null || stamina == null || maxStamina == null || mana == null || maxMana == null)
-            return 0;
-
-        bool success = ObjectQualityCache.TryGetCreatureVitals(objectId, out CreatureVitals vitals);
-        if (success)
+        try
         {
-            *health = vitals.Health;
-            *maxHealth = vitals.MaxHealth;
-            *stamina = vitals.Stamina;
-            *maxStamina = vitals.MaxStamina;
-            *mana = vitals.Mana;
-            *maxMana = vitals.MaxMana;
-        }
+            if (health == null || maxHealth == null || stamina == null || maxStamina == null || mana == null || maxMana == null)
+                return 0;
 
-        return ToAbiBool(success);
+            bool success = ObjectQualityCache.TryGetCreatureVitals(objectId, out CreatureVitals vitals);
+            if (success)
+            {
+                *health = vitals.Health;
+                *maxHealth = vitals.MaxHealth;
+                *stamina = vitals.Stamina;
+                *maxStamina = vitals.MaxStamina;
+                *mana = vitals.Mana;
+                *maxMana = vitals.MaxMana;
+            }
+
+            return ToAbiBool(success);
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetTargetVitals", ex);
+            return 0;
+        }
     }
 
     private static unsafe int GetObjectPosition(
@@ -5010,19 +6085,27 @@ internal static partial class PluginManager
         float* y,
         float* z)
     {
-        if (objCellId == null || x == null || y == null || z == null)
-            return 0;
-
-        bool success = ClientObjectHooks.TryGetObjectPosition(objectId, out uint cell, out float ox, out float oy, out float oz);
-        if (success)
+        try
         {
-            *objCellId = cell;
-            *x = ox;
-            *y = oy;
-            *z = oz;
-        }
+            if (objCellId == null || x == null || y == null || z == null)
+                return 0;
 
-        return ToAbiBool(success);
+            bool success = ClientObjectHooks.TryGetObjectPosition(objectId, out uint cell, out float ox, out float oy, out float oz);
+            if (success)
+            {
+                *objCellId = cell;
+                *x = ox;
+                *y = oy;
+                *z = oz;
+            }
+
+            return ToAbiBool(success);
+        }
+        catch (Exception ex)
+        {
+            NoteCallbackFault("GetObjectPosition", ex);
+            return 0;
+        }
     }
 
     private static int ToAbiBool(bool value)

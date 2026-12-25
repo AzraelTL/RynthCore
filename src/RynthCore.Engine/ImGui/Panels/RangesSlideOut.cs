@@ -119,7 +119,7 @@ internal sealed class RangesSlideOut : RynthAiDrawer
     private string _facts1 = "", _facts2 = "", _factsTip = "";
     private string _editTip = NoEditTip, _damageTip = NoDamageTip;
     private const string NoEditTip = "Select a monster to edit its rule.";
-    private const string NoDamageTip = "Select a monster to see it on the Damage panel.";
+    private const string NoDamageTip = "Select a monster to see it on the Monsters panel.";
     private bool _factsGold;
 
     private const uint TypeCreature = 0x10;   // ITEM_TYPE TYPE_CREATURE
@@ -158,10 +158,18 @@ internal sealed class RangesSlideOut : RynthAiDrawer
 
     public override void DrawPanel(Vector2 origin, float panelW, float panelH, float k)
     {
-        var dl = ImGuiNET.ImGui.GetWindowDrawList();
         // Title row: ruler + RANGES (yards) | close.
         float y = PanelFrame(origin, panelW, panelH, k, PhosphorIcons.Ruler, "RANGES", "yards", "Hide the ranges");
-        float x = origin.X + Pad * k, w = panelW - 2 * Pad * k;
+        DrawBody(origin.X + Pad * k, y, panelW - 2 * Pad * k, k);
+    }
+
+    /// <summary>The body's height under the title row (pixels): RynthAi's own dashboard window draws the frame (SettingsDrawerBodies).</summary>
+    public static float BodyHeight(float k) => (3 * LineH + 6 + 3 + Math.Max(1, Rows.Length) * (RowH + RowGap)) * k;
+
+    /// <summary>The selected monster and the range rows at (<paramref name="x"/>, <paramref name="y"/>), <paramref name="w"/> wide.</summary>
+    public void DrawBody(float x, float y, float w, float k)
+    {
+        var dl = ImGuiNET.ImGui.GetWindowDrawList();
         ImFontPtr f10 = ImGuiFonts.Get(UiFont.Dash10);
 
         MonsterBlock(dl, x, y, w, k);
@@ -387,7 +395,7 @@ internal sealed class RangesSlideOut : RynthAiDrawer
             ClientObjectHooks.TryGetObjectWcid(sel, out _selWcid);   // 0: the rule alone (by name)
             _editTip = "Edit " + _selName + ": its Monster Detail page (priority, damage type, shapes).\n" +
                        "On Default, a change there gives it a rule of its own.";
-            _damageTip = "Damage panel: " + _selName + "'s row (weapon, off hand, pet, debuffs).\n" +
+            _damageTip = "Monsters panel: " + _selName + "'s row (weapon, off hand, pet, debuffs).\n" +
                          "The selected monster is highlighted (and listed first with Nearby first on).";
         }
         _kind = kind;
@@ -458,8 +466,8 @@ internal sealed class RangesSlideOut : RynthAiDrawer
 
         if (row == null)
         {
-            _facts2 = dmg == null ? "Loading…" : "Not on the Damage panel yet";
-            tip.Append(dmg == null ? "" : "Nothing learned about it yet: it joins the Damage panel once fought.\n");
+            _facts2 = dmg == null ? "Loading…" : "Not on the Monsters panel yet";
+            tip.Append(dmg == null ? "" : "Nothing learned about it yet: it joins the Monsters panel once fought.\n");
         }
         else if (row.AssignedWid != 0)
         {
@@ -472,7 +480,7 @@ internal sealed class RangesSlideOut : RynthAiDrawer
             _facts2 = row.BestWid != 0 ? "Weapon Auto: " + row.BestWeapon : "Weapon Auto";
             tip.Append("Weapon: Auto").Append(row.BestWid != 0 ? " (learned best: " + row.BestWeapon + ")" : "").Append(".\n");
         }
-        tip.Append("Gold = its own rule. Edit opens Monster Detail; the skull, the Damage panel.");
+        tip.Append("Gold = its own rule. Edit opens Monster Detail; the skull, the Monsters panel.");
         _factsTip = tip.ToString();
     }
 

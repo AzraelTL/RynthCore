@@ -57,10 +57,48 @@ internal sealed class QuickSettingsDrawer : RynthAiDrawer
 
     public override void Update(bool showing)
     {
+        UpdateRulesFeed(showing);
         if (showing == _sub) return;
         _sub = showing;
         if (showing) { UiSources.Settings.Subscribe(); UiSources.Settings.RequestRefresh(); }
         else UiSources.Settings.Unsubscribe();
+    }
+
+    // A pinned Attack Spell Shapes row (Settings > Spell Combat) reads RynthAi's monster rules, and a pinned
+    // Navmesh View row (Settings > Navigation) RynthNav's status: polled while the drawer shows such a pin
+    // (checked once a second, not every frame).
+    private bool _rulesSub, _navSub;
+    private long _rulesCheckMs;
+
+    private void UpdateRulesFeed(bool showing)
+    {
+        bool want = _rulesSub, wantNav = _navSub;
+        if (!showing) want = wantNav = false;
+        else
+        {
+            long now = Environment.TickCount64;
+            if (now >= _rulesCheckMs)
+            {
+                _rulesCheckMs = now + 1000;
+                want = wantNav = false;
+                foreach (string key in QuickSettings.Pins)
+                {
+                    string? label = QuickSettings.RowOf(key)?.Label;
+                    want |= DefaultSpellShapes.IsShapeLabel(label);
+                    wantNav |= NavmeshView.IsMeshLabel(label);
+                }
+            }
+        }
+        if (wantNav != _navSub)
+        {
+            _navSub = wantNav;
+            if (wantNav) { UiSources.RynthNav.Subscribe(); UiSources.RynthNav.RequestRefresh(); }
+            else UiSources.RynthNav.Unsubscribe();
+        }
+        if (want == _rulesSub) return;
+        _rulesSub = want;
+        if (want) { UiSources.MonsterRules.Subscribe(); UiSources.MonsterRules.RequestRefresh(); }
+        else UiSources.MonsterRules.Unsubscribe();
     }
 
     public override void DrawPanel(Vector2 origin, float panelW, float panelH, float k)
@@ -78,16 +116,34 @@ internal sealed class QuickSettingsDrawer : RynthAiDrawer
             ImGuiNET.ImGui.OpenPopup(AddPopupId);
         }
         ImGuiNET.ImGui.SetItemTooltip("Pin or unpin settings");
+        DrawBody(x, y, w, MathF.Max(1, origin.Y + panelH - Pad * k - y), k, openPicker: false);
+    }
+
+    /// <summary>
+    /// The pinned rows at (<paramref name="x"/>, <paramref name="y"/>) in a <paramref name="w"/> x
+    /// <paramref name="h"/> child that scrolls (RynthAi's own dashboard window draws the frame and the
+    /// + button: <paramref name="openPicker"/> opens the pin list at the mouse, SettingsDrawerBodies).
+    /// Returns the rows' height (pixels).
+    /// </summary>
+    public float DrawBody(float x, float y, float w, float h, float k, bool openPicker)
+    {
+        if (openPicker)
+        {
+            _filter = string.Empty;
+            ImGuiNET.ImGui.SetNextWindowPos(ImGuiNET.ImGui.GetMousePos() + new Vector2(0, 8 * k), ImGuiCond.Always, new Vector2(1, 0));
+            ImGuiNET.ImGui.OpenPopup(AddPopupId);
+        }
         AddPopup(k);
 
         ImGuiNET.ImGui.SetCursorScreenPos(new Vector2(x, y));
-        Vector2 size = new(w, MathF.Max(1, origin.Y + panelH - Pad * k - y));
+        Vector2 size = new(w, MathF.Max(1, h));
         ImGuiNET.ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
         bool open = ImGuiNET.ImGui.BeginChild("##quick_body", size, ImGuiChildFlags.None, ImGuiWindowFlags.NoBackground);
         ImGuiNET.ImGui.PopStyleVar();
+        float contentH = EmptyH * k;
         try
         {
-            if (!open) return;
+            if (!open) return contentH;
             _rows.Sync();
             ImGuiNET.ImGui.PushFont(ImGuiFonts.Get(UiFont.Ui11));
             ImGuiNET.ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(4, 0));
@@ -116,6 +172,8 @@ internal sealed class QuickSettingsDrawer : RynthAiDrawer
                     ImGuiNET.ImGui.PopTextWrapPos();
                     ImGuiNET.ImGui.PopStyleColor();
                 }
+                // What the rows took (unscrolled), for a host that fits its height to them.
+                contentH = ImGuiNET.ImGui.GetCursorPosY() + 2 * k;   // content space: the scroll is in it
             }
             finally
             {
@@ -124,6 +182,7 @@ internal sealed class QuickSettingsDrawer : RynthAiDrawer
             }
         }
         finally { ImGuiNET.ImGui.EndChild(); }
+        return contentH;
     }
 
     /// <summary>A pinned row's right-click, after Remove: Move up / Move down.</summary>

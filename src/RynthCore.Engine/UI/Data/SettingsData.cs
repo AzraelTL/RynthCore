@@ -1,11 +1,12 @@
 // ============================================================================
 //  RynthCore.Engine - UI/Data/SettingsData.cs
 //  RynthAi's Advanced Settings (docs/IMGUI_PARITY_PLAN.md §2.4): the payload,
-//  its hub source and save command, and the ONE schema both faces draw from
-//  (UI/Panels/SettingsPanel.cs, ImGui/Panels/SettingsFace.cs).
+//  its hub source and save command, and the row types of the ONE schema both
+//  faces draw from (SettingsSchema.cs; UI/Panels/SettingsPanel.cs,
+//  ImGui/Panels/SettingsFace.cs).
 //
 //  To add a setting: add the property to RynthAiSettings (it must match
-//  RynthAi's SettingsBridgePayload) and a row to SettingsSchema.Tabs. Both
+//  RynthAi's SettingsBridgePayload) and a row to SettingsSchema.Tabs (SettingsSchema.cs). Both
 //  faces pick it up. The payload always carries every property, so a save
 //  can't send a field missing (RynthAi applied missing fields as 0, 2026-09-27).
 // ============================================================================
@@ -39,20 +40,32 @@ internal sealed class RynthAiSettings
     public int TargetFPSFocused { get; set; } = 60;
     public int TargetFPSBackground { get; set; } = 30;
     public bool EnableAutocram { get; set; }
+    /// <summary>RynthSort's auto-sort is on (RynthAi sends it; never saved): Auto Cram is greyed out and off.</summary>
+    public bool AutoSortOn { get; set; }
     public bool PeaceModeWhenIdle { get; set; }
     // RynthAi's Weapons Back After Heals. Nullable: an older RynthAi doesn't send it, and the
     // engine then sends none back (a false would turn it off).
     public bool? RearmAfterVitals { get; set; }
+    // RynthAi's Fast Weapon Swap and Keep Hunting After Death. Nullable: a RynthAi without them doesn't
+    // send them, the rows stay hidden and nothing is sent back.
+    public bool? FastWeaponSwap { get; set; }
+    public bool? KeepHuntingAfterDeath { get; set; }
     public bool StartMacroOnLogin { get; set; }
     public bool PatrolOnLogin { get; set; }
+    // RynthAi's Hunt On Login (2026-11-11). Nullable: a RynthAi without it doesn't send it, and then the row is
+    // hidden and nothing is sent back. One or the other with Patrol On Login (RynthAi's LoginAutoStart).
+    public bool? HuntOnLogin { get; set; }
+    // RynthAi's Resume Meta After Reload (2026-11-07). Nullable: an older RynthAi doesn't send it,
+    // and then the row is hidden and nothing is sent back.
+    public bool? ResumeMetaOnReload { get; set; }
     // RynthAi's Escape Acid and Lava. Default on; an older RynthAi doesn't send it, and a missing
     // field must not read as "off".
     public bool EscapeHazards { get; set; } = true;
     // Decal bridge: stop RynthAi's macro when VTank's starts (one bot per client). Default on;
     // an older RynthAi doesn't send it, and a missing field must not read as "off".
     public bool YieldToVTank { get; set; } = true;
-    public bool EnableRaycasting { get; set; }
-    public bool UseArcs { get; set; }
+    public bool EnableRaycasting { get; set; } = true;   // RynthAi's own default (2026-11-05)
+    public bool UseArcs { get => true; set { } }   // no setting since 2026-12-23: arrows fly an arc. Still sent, for an older RynthAi
     public float BowArcVelocity { get; set; } = 25f;
     public float MissileArcClearance { get; set; } = 0.5f;
     // Vendoring (RynthAi AutoVendor; defaults match LegacyUiSettings)
@@ -66,20 +79,52 @@ internal sealed class RynthAiSettings
     public int AutoVendorTries { get; set; } = 4;
     public int AutoVendorTriesTime { get; set; } = 5000;
     public bool LosDebugLog { get; set; }
+    // RynthAi's Show Line of Sight (2026-11-26, a testing aid, off by default). Null until RynthAi sends it;
+    // a save sends null back, which RynthAi leaves alone (an older RynthAi: the row is hidden).
+    public bool? ShowLosLine { get; set; }
     public float CrossbowArcVelocity { get; set; } = 40f;
     public float AtlatlArcVelocity { get; set; } = 22f;
     // Arc spells' horizontal speed: ACE flies every player arc at 40 m/s across the ground.
     public float MagicArcVelocity { get; set; } = 40f;
     public int BlacklistAttempts { get; set; } = 3;
     public int BlacklistTimeoutSec { get; set; } = 30;
-    // Not shown in the panel, but carried so a save doesn't send them missing.
+    // Combat > Targeting > Cast Settle (ms) (a row since 2026-11-11) and Ranges > Disengage Range.
     public int BlacklistCastSettleMs { get; set; } = 1500;
     public int MonsterDisengageRange { get; set; }
-    // Ranges > Combat Targeting. Null until RynthAi sends them; an older RynthAi leaves them alone.
+    // Combat > Weapon Swaps (2026-11-11: RynthAi had them, the panel didn't). Null until RynthAi sends them;
+    // a save sends null back, which RynthAi leaves alone. OffhandDefault is RynthAi's spelling: Auto, Shield,
+    // Weapon or None.
+    public int? WeaponSwapSettleMs { get; set; }
+    public int? WeaponSwapMinHealthPct { get; set; }
+    public int? WeaponSwapMinGainPct { get; set; }
+    // RynthAi's Slayer Must Match Element (2026-12-08). Nullable: an older RynthAi doesn't send it, and
+    // then the row is hidden and nothing is sent back.
+    public bool? SlayerMatchesElement { get; set; }
+    public bool? PreferDualWield { get; set; }
+    public string? OffhandDefault { get; set; }
+    // Combat > Targeting. Null until RynthAi sends them; an older RynthAi leaves them alone.
     public int? TargetSelection { get; set; }
     public bool? TargetLock { get; set; }
+    // Fight the monster I select (RynthAi 2026-11-01). Null: a RynthAi without it; it leaves it alone.
+    public bool? FightSelectedTarget { get; set; }
+    // Melee through walls (RynthAi 2026-11-15, on by default). Null until RynthAi sends it; a save from an
+    // engine with the row never sends null over an older RynthAi's value (it leaves an absent one alone).
+    public bool? MeleeThroughWalls { get; set; }
+    // Debuff every monster in range before attacking (RynthAi 2026-11-22, off by default). Null until RynthAi
+    // sends it; a save sends null back, which RynthAi leaves alone.
+    public bool? DebuffAllBeforeAttacking { get; set; }
+    // Debuffs only (no attack spells) (RynthAi 2026-12-21, off by default). Null until RynthAi sends it.
+    public bool? DebuffsOnly { get; set; }
+    // Vulned monsters first (RynthAi 2026-12-21, off by default). Null until RynthAi sends it.
+    public bool? VulnedFirst { get; set; }
+    // Swap to a wand for debuffs, and its "Not while a monster is hitting you" (RynthAi 2026-11-29; off, and on
+    // by default). Buffing > Buff with the best melee-defense wand (off by default). Null until RynthAi sends
+    // them; a save sends null back, which RynthAi leaves alone.
+    public bool? DebuffWithWandInMelee { get; set; }
+    public bool? DebuffWandSkipWhenHit { get; set; }
+    public bool? BuffWandPrefersDefense { get; set; }
     public int TargetNoProgressTimeoutSec { get; set; }
-    public int GiveQueueIntervalMs { get; set; } = 150;
+    public int GiveQueueIntervalMs { get; set; }   // 0 = each give as soon as the server answers the last (RynthAi's default)
     // Recharge
     public int HealAt { get; set; } = 60;
     public int RestamAt { get; set; } = 30;
@@ -92,6 +137,15 @@ internal sealed class RynthAiSettings
     public int HealOthersAt { get; set; } = 50;
     public int RestamOthersAt { get; set; } = 10;
     public int InfuseOthersAt { get; set; } = 10;
+    // Heal Others (2026-12-14): the switch, the range and Infuse's own-mana floor. Null = a RynthAi without
+    // Heal Others: its rows stay hidden and nothing is sent back.
+    public bool? HealOthersOn { get; set; }
+    public int? HealOthersRange { get; set; }
+    public int? InfuseOthersMinOwnMana { get; set; }
+    // Top off others (2026-12-18): null = a RynthAi without them, rows hidden.
+    public int? HealOthersTo { get; set; }
+    public int? RestamOthersTo { get; set; }
+    public int? InfuseOthersTo { get; set; }
     // Kits, potions and safety stops
     public bool UsePotions { get; set; } = true;
     public bool UseBuffItems { get; set; } = true;
@@ -99,16 +153,25 @@ internal sealed class RynthAiSettings
     public bool UseKitsInMagicMode { get; set; } = true;
     public bool PeaceModeForKits { get; set; }
     public int KitMinSuccessPct { get; set; } = 70;
+    public int StaminaKitMinSuccessPct { get; set; } = 70;   // a RynthAi that doesn't send it: 70
     public int EmergencyHealAt { get; set; } = 30;
     public int StaminaToHealthAt { get; set; } = 30;
     public int StaminaToHealthMinStamina { get; set; } = 20;
     public bool StopMacroOnDeath { get; set; }
+    // RynthAi Leave Game On Death (2026-12-02): 0 off, 1 log out, 2 exit the game. Null until RynthAi sends it;
+    // a save sends null back, which RynthAi leaves alone.
+    public int? LeaveGameOnDeath { get; set; }
     // RynthAi Recall On Death: 0 off, 1 cast DeathRecallSpellId, 2 use the item named DeathRecallItem.
     // An older RynthAi ignores them.
     public int DeathRecallMode { get; set; }
     public int DeathRecallSpellId { get; set; } = 48;   // Primary Portal Recall
     public string DeathRecallItem { get; set; } = string.Empty;
     public bool StopMacroOnNoComponents { get; set; }
+    // RynthAi's Show No Components Warning (2026-11-27, on by default) and Buffing's Use fellowship buffs
+    // in a fellowship (off by default). Null until RynthAi sends them; a save sends null back, which RynthAi
+    // leaves alone (an older RynthAi: the rows are hidden).
+    public bool? ShowNoComponentsWarning { get; set; }
+    public bool? UseFellowshipBuffs { get; set; }
     // Recall When Low On Components (RynthAi's RynthAiPlugin.LowComponents.cs). An older RynthAi ignores them.
     public bool LowCompsRecall { get; set; }
     public int LowCompsTaperMin { get; set; } = 10;
@@ -121,6 +184,12 @@ internal sealed class RynthAiSettings
     public int MeleeAttackHeight { get; set; } = 1;
     public int MissileAttackPower { get; set; } = -1;
     public int MissileAttackHeight { get; set; } = 1;
+    // RynthAi's Dirty Fighting rotation (2026-11-11; its Dirty Fighting window, /ra dfheight): on/off, the order
+    // the effects are put on ("HML" and the like) and the height once all three are on (0 Low, 1 Medium, 2 High,
+    // -1 the Attack Height setting). Null until RynthAi sends them; a save then sends null, which it leaves alone.
+    public bool? DfHeightRotation { get; set; }
+    public string? DfHeightOrder { get; set; }
+    public int? DfDefaultHeight { get; set; }
     public bool UseNativeAttack { get; set; } = true;
     public bool SummonPets { get; set; }
     public int PetMinMonsters { get; set; } = 1;
@@ -165,6 +234,7 @@ internal sealed class RynthAiSettings
     public int ApproachRange { get; set; } = 4;
     public double CorpseApproachRangeMax { get; set; } = 10.0;
     public double CorpseApproachRangeMin { get; set; } = 2.0;
+    public bool? WalkToCorpseMin { get; set; }   // RynthAi 2026-12-11; absent (an older RynthAi) = row hidden
     // Navigation
     public bool BoostNavPriority { get; set; }
     /// <summary>
@@ -192,6 +262,10 @@ internal sealed class RynthAiSettings
     // rows hide, and a save sends null back, which RynthAi reads as unchanged.
     public bool? TrackBreadcrumbs { get; set; }
     public bool? ShowRouteOverlay { get; set; }
+    // RynthAi NavOverlay.ShowHud (the Nav HUD window, /ra navhud) and NavRecoveryEnabled (Find A Way Back
+    // When Stuck). Null = a RynthAi that doesn't send them: the rows hide, and a save sends null back.
+    public bool? ShowNavHud { get; set; }
+    public bool? NavRecoveryEnabled { get; set; }
     // RynthAi dungeon patrol (/ra dunnav-patrol; RynthAi DungeonPatrolOptions). The defaults are
     // the patrol as it was before these settings; an older plugin ignores them.
     public int DunPatrolCoverage { get; set; }               // 0 whole dungeon, 1 loops only, 2 everything, 3 sweep
@@ -200,6 +274,13 @@ internal sealed class RynthAiSettings
     public float DunPatrolWallDistance { get; set; } = 1f;   // every patrol point this far from walls where there is room
     public float DunPatrolLookInSize { get; set; } = 10f;    // rooms this big the patrol only skirts get a walk to their middle
     public float DunPatrolSightYd { get; set; } = 20f;       // sweep: how far a monster notices you (lane spacing)
+    // RynthAi outdoor hunt (/ra hunt; OutdoorHunt, 2026-10-23). Null = a RynthAi without it: the rows hide,
+    // and a save sends null back, which RynthAi reads as unchanged.
+    public float? OutdoorHuntRange { get; set; }             // yd from the character: how far the next monster may be
+    public float? OutdoorHuntRadius { get; set; }            // yd from where the hunt started (0 = anywhere)
+    public int? OutdoorHuntPick { get; set; }                // what it goes for: 0 nearest monster, 1 biggest pack, 2 most XP
+    // RynthAi's monster location tracker (2026-12-11). Null = a RynthAi without it: the row hides.
+    public bool? TrackMobLocations { get; set; }
     public bool OpenDoors { get; set; }
     public float OpenDoorRange { get; set; } = 5f;
     // RynthAi OpenDoorsOnPathOnly: Open Doors opens only a closed door on the path of travel. An older plugin ignores it.
@@ -232,6 +313,20 @@ internal sealed class RynthAiSettings
     // RynthAi's unticked prots and banes (buff base names). Null = never received from RynthAi:
     // sent back as null, which RynthAi reads as "unchanged".
     public System.Collections.Generic.List<string>? DisabledBuffs { get; set; }
+    // The Classic Buffs tab's two lists (2026-12-12): Extra Buff Spells (spell ids, cast on top of the buff
+    // list) and Blacklisted Buff Families (spell family ids, never cast). Null = this RynthAi doesn't send
+    // them (older): sent back as null, which RynthAi reads as "unchanged". Replaced, never edited in place
+    // (a clone shares the list with the snapshot it was made from).
+    public System.Collections.Generic.List<int>? ExtraBuffSpellIds { get; set; }
+    public System.Collections.Generic.List<int>? BlacklistedBuffFamilies { get; set; }
+    // Buffing's Idle Margin (minutes) and Skip buffs this character can't use (rows since 2026-11-11).
+    // Null until RynthAi sends them (0 is a real margin); a save sends null back, which RynthAi leaves alone.
+    public int? RebuffIdleMarginMinutes { get; set; }
+    public bool? SkipUnusableBuffs { get; set; }
+    // Recast dispelled buffs in a fight (2026-12-01: recasting dispels is an option). Null until RynthAi sends it.
+    public bool? RecastDispelledInFight { get; set; }
+    // RynthAi FastBuffChain: the next buff goes out on the server's answer. Null = a RynthAi that doesn't send it.
+    public bool? FastBuffChain { get; set; }
     public int BuffMinSkillLevelTier1 { get; set; } = 35;
     public int BuffMinSkillLevelTier2 { get; set; } = 85;
     public int BuffMinSkillLevelTier3 { get; set; } = 135;
@@ -250,6 +345,26 @@ internal sealed class RynthAiSettings
     public bool BoostLootPriority { get; set; }
     public bool LootOnlyRareCorpses { get; set; }
     public bool LootJumpEnabled { get; set; }
+    public bool LootChestsMacroOff { get; set; } = true;   // Pickup with macro off; a RynthAi that doesn't send it leaves it on
+    public bool LootChestsMacroOffLeaveOpen { get; set; }   // its "Leave the chest open", off by default
+    public bool? LootNearbyChests { get; set; }             // Loot Nearby Chests (off by default); null until RynthAi sends it
+    // Looting rows since 2026-11-11, null until RynthAi sends them (a save then sends null, which RynthAi
+    // leaves alone): Loot Mode (0 the loot profile, 1 rares and needed mana stones only), the Item Tool's
+    // chest relock wait (s), and Loot By Name (names separated by |, and the radius in yards).
+    public int? LootMode { get; set; }
+    public int? ChestRelockWaitSec { get; set; }
+    public string? LootByNames { get; set; }
+    public float? LootByNameRadius { get; set; }
+    // Loot chat lines (General > Chat Messages, 2026-12-09), null until RynthAi sends them:
+    // "[RynthAi] Looted [Keep] Pyreal" (each pickup) and "[RynthAi] Pyreal: [Keep] Pyreal" (which
+    // rule an item matches). The names of the Chat Messages switches (feature/chat-toggles).
+    public bool? ChatLootPickups { get; set; }
+    public bool? ChatLootRule { get; set; }
+    // The chat pass (2026-12-11), null until RynthAi sends them: loot details ("Loot rule:", "Nothing on
+    // <corpse> matches", Keep # counts), "Casting: <spell>" lines, and progress notes (rebuff done, route).
+    public bool? ChatLootDetails { get; set; }
+    public bool? ChatCasting { get; set; }
+    public bool? ChatStatus { get; set; }
     public int LootJumpHeight { get; set; } = 10;
     public int LootOwnership { get; set; }
     // Recover your own death corpse whole (default on), and travel back to it after a death
@@ -260,11 +375,15 @@ internal sealed class RynthAiSettings
     public bool ItemInfoOnSelect { get; set; } = true;
     public bool EnableAutostack { get; set; } = true;
     public bool ReadUnknownScrolls { get; set; } = true;   // VTank's default
+    // Unbox Aetheria When Idle (default off; a RynthAi that predates it doesn't send it: off).
+    public bool UnboxAetheriaWhenIdle { get; set; }
     public bool EnableCombineSalvage { get; set; } = true;
     public bool CombineBagsDuringSalvage { get; set; } = true;
     // Salvage with the 0x027D request sent straight to the server, no salvage panel on screen
     // (default on; used when the engine has API v81; an older RynthAi doesn't send it).
     public bool SalvageWithoutPanel { get; set; } = true;
+    // Take items only a Salvage rule wants when no UST is carried, and keep them (default off; a RynthAi that predates it ignores it).
+    public bool LootSalvageWithoutUst { get; set; }
     public int LootInterItemDelayMs { get; set; } = 50;
     public int LootContentSettleMs { get; set; } = 100;
     public int LootEmptyCorpseMs { get; set; } = 300;
@@ -297,10 +416,25 @@ internal sealed class RynthAiSettings
     // hidden, and a save sends null, which RynthAi leaves alone.
     public bool? UseDispelItems { get; set; }
     public bool? AutoFellowMgmt { get; set; }
+    // Open fellowship on create (2026-11-04): a fellowship RynthAi creates is opened, with AutoFellowMgmt on.
+    public bool? OpenFellowOnCreate { get; set; }
     public bool? MChargesWhenOff { get; set; }
     public int? CustomPetRange { get; set; }
 
-    public RynthAiSettings Clone() => (RynthAiSettings)MemberwiseClone();
+    /// <summary>
+    /// The snapshot this copy was cloned from (null on a snapshot itself). <see cref="SettingsCommands.Save"/>
+    /// sends only the fields that differ from it, so a face holding an old or default copy can change
+    /// nothing but what the player just edited (2026-11-05: after a hot reload the dashboard held
+    /// RynthAi's built-in defaults, and one click wrote them all over the character's profile).
+    /// </summary>
+    [JsonIgnore] public RynthAiSettings? Base { get; private set; }
+
+    public RynthAiSettings Clone()
+    {
+        var copy = (RynthAiSettings)MemberwiseClone();
+        copy.Base = Base ?? this;
+        return copy;
+    }
 }
 
 [JsonSerializable(typeof(RynthAiSettings))]
@@ -322,7 +456,14 @@ internal sealed unsafe class SettingsSource : UiSource<RynthAiSettings>
         if (_getSettingsJson == null) return;
         IntPtr ptr = _getSettingsJson();
         string? json = ptr == IntPtr.Zero ? null : Marshal.PtrToStringAnsi(ptr);
-        if (string.IsNullOrEmpty(json) || json == _lastJson) return;
+        if (string.IsNullOrEmpty(json) || json == "{}")
+        {
+            // RynthAi hasn't loaded the character's profile (it answers nothing until then): drop any
+            // copy held from before, so no face shows or saves values that aren't the character's.
+            if (_lastJson != null) { _lastJson = null; ClearSnapshot(); }
+            return;
+        }
+        if (json == _lastJson) return;
         _lastJson = json;
         RynthAiSettings? parsed = JsonSerializer.Deserialize(json, RynthAiSettingsJsonContext.Default.RynthAiSettings);
         if (parsed != null) Publish(parsed);
@@ -347,6 +488,52 @@ internal static unsafe class SettingsCommands
     }
 
     /// <summary>
+    /// The fields of <paramref name="settings"/> that differ from the snapshot it was cloned from, as a
+    /// JSON object (RynthAi lays sent fields over its own and keeps the rest). Null when nothing differs,
+    /// or when the copy has no snapshot behind it (it was never filled from RynthAi: never sent whole).
+    /// </summary>
+    internal static string? ChangedFieldsJson(RynthAiSettings settings)
+    {
+        RynthAiSettings? baseline = settings.Base;
+        if (baseline == null)
+        {
+            RynthLog.Compat("SettingsCommands: a settings save with no RynthAi snapshot behind it was not sent.");
+            return null;
+        }
+        var now = JsonSerializer.SerializeToNode(settings, RynthAiSettingsJsonContext.Default.RynthAiSettings)?.AsObject();
+        var before = JsonSerializer.SerializeToNode(baseline, RynthAiSettingsJsonContext.Default.RynthAiSettings)?.AsObject();
+        if (now == null || before == null) return null;
+        var changed = new System.Text.Json.Nodes.JsonObject();
+        foreach (var (name, value) in now)
+        {
+            string a = value?.ToJsonString() ?? "null";
+            string b = before.TryGetPropertyValue(name, out var old) ? old?.ToJsonString() ?? "null" : "\u0000";
+            if (a != b) changed[name] = value?.DeepClone();
+        }
+        return changed.Count == 0 ? null : changed.ToJsonString();
+    }
+
+    /// <summary>
+    /// Applies a row's edit to a face's copy; true when the copy should be saved. A click before
+    /// RynthAi's first snapshot had reached the copy changed one that was never sent and was then
+    /// replaced, so the toggle snapped back unsaved. The copy is filled from
+    /// <paramref name="snapshot"/> first; with no snapshot at all the edit goes to a throw-away
+    /// copy, so engine-stored rows (their setters ignore it) still act and RynthAi's stay as they are.
+    /// </summary>
+    internal static bool ApplyEdit(ref RynthAiSettings data, RynthAiSettings? snapshot, Action<RynthAiSettings> edit)
+    {
+        if (data.Base == null && snapshot != null)
+            data = snapshot.Clone();
+        if (data.Base == null)
+        {
+            edit(data.Clone());
+            return false;
+        }
+        edit(data);
+        return true;
+    }
+
+    /// <summary>
     /// <paramref name="settings"/> must be a copy the caller no longer changes
     /// (it is serialized later, on the pump thread). Any thread.
     /// </summary>
@@ -357,7 +544,8 @@ internal static unsafe class SettingsCommands
             if (_setSettingsJson == null)
                 _setSettingsJson = (delegate* unmanaged[Cdecl]<IntPtr, void>)PluginExportBinder.Resolve("RynthAi", "RynthPluginSetSettingsJson");
             if (_setSettingsJson == null) return;
-            string json = JsonSerializer.Serialize(settings, RynthAiSettingsJsonContext.Default.RynthAiSettings);
+            string? json = ChangedFieldsJson(settings);
+            if (json == null) return;   // nothing changed, or a copy with no snapshot behind it
             IntPtr ansi = Marshal.StringToHGlobalAnsi(json);
             try { _setSettingsJson(ansi); }
             finally { Marshal.FreeHGlobal(ansi); }
@@ -490,897 +678,28 @@ internal sealed record SettingRow(
     string? Hint = null,
     // Button rows that change settings: applied to the panel's copy, which is then saved like
     // any other edit (Click, when also set, runs after).
-    Action<RynthAiSettings>? Edit = null)
+    Action<RynthAiSettings>? Edit = null,
+    // Combo rows whose list changes while the game runs (the Theme picker's saved schemes):
+    // asked each time the row draws, in place of Items.
+    Func<string[]>? ItemsNow = null,
+    // Button rows that can't be undone: the question a click asks first (asked when it opens);
+    // Click/Edit run only when the player confirms.
+    Func<string>? Confirm = null,
+    // Bool rows: greyed out, shown off and not clickable while this holds; DisabledTip says why.
+    Func<RynthAiSettings, bool>? DisabledWhen = null,
+    string? DisabledTip = null,
+    // Section rows: where the section's settings are saved, a small tag on its header ("THIS PC",
+    // "PROFILE", "THIS CHARACTER", "MIXED"), and the tag's tooltip. SettingsSchema.WithScopes sets them.
+    string? Scope = null,
+    string? ScopeTip = null)
 {
+    public bool IsDisabled(RynthAiSettings s) => DisabledWhen != null && DisabledWhen(s);
+
     public bool IsVisible(RynthAiSettings s) => VisibleWhen == null || VisibleWhen(s);
+
+    /// <summary>A Combo row's list now: ItemsNow's when it has one, else Items.</summary>
+    public string[] CurrentItems => ItemsNow?.Invoke() ?? Items ?? Array.Empty<string>();
 }
 
-internal sealed record SettingsTab(string Name, SettingRow[] Rows);
-
-internal static class SettingsSchema
-{
-    // Also drawn on the Nav panel (ImGui/Panels/NavFace.cs).
-    public const string NavPointReachLabel = "Nav point reach (yd)";
-    private static readonly string[] DashboardLooks = { "Modern (compact)", "Classic (retail)" };
-    /// <summary>The Navigation row of RynthAi's Vaulted Dungeons master switch (<see cref="RynthAiSettings.EnableVaultedDungeons"/>).</summary>
-    public const string VaultedDungeonsLabel = "Vaulted Dungeons";
-    public const string NavPointReachTip =
-        "How close to get to each nav point before moving on to the next, in yards. VTank calls it " +
-        "Follow/Nav Min Distance (metas: FollowNavMin, or VTank's NavCloseStopRange). Follow stops this " +
-        "close to its leader, and the nav marker ring shows it. Dungeon doorways use at most 1 yd. Up to 2 yd, " +
-        "nav walks right up to each point before turning (tight dungeons); bigger values round corners.";
-
-    // The Nav panel's two overlay switches (ImGui/Panels/NavFace.cs), also on Settings > Navigation.
-    public const string BreadcrumbsTip =
-        "Record the trail you walk and draw it on the ground (/ra navtrail on|off).\n" +
-        "Turning it off hides the trail; /ra navtrail clear wipes it.";
-    public const string RouteOverlayTip =
-        "Draw the route in the world: waypoint rings and lines, waypoint labels and the guide line\n" +
-        "to the active waypoint (/ra navoverlay on|off). The waypoint HUD window is separate.";
-    private const string SameAsNavPanel = "\nThe same switch as on the Nav panel.";
-
-    // Also shown by the dashboard's Ranges slide-out (ImGui/Panels/RangesSlideOut.cs), which
-    // edits these same rows (found by label with Find).
-    public const string MonsterRangeTip =
-        "How far away a monster can be for the bot to attack it, in yards. Monsters inside it also\n" +
-        "count as \"in combat\" for buffing and the In Combat heal/stamina/mana thresholds.";
-    public const string RingRangeTip =
-        "Ring spells replace a monster's other shape when at least Min Ring Targets monsters are\n" +
-        "within this many yards (the monster's rule needs Ring on).";
-    public const string ApproachRangeTip =
-        "VTank's Approach Distance, in yards (metas: ApproachRange or ApproachDistance). Saved with\n" +
-        "the profile for metas; RynthAi's own combat doesn't use it at the moment.";
-    public const string CorpseMaxTip =
-        "Corpses within this many yards are walked to and looted (Looting on). Further ones are left.";
-
-    /// <summary>The first row with <paramref name="label"/> on any tab (null if none). Not for per-frame use.</summary>
-    public static SettingRow? Find(string label)
-    {
-        foreach (SettingsTab tab in Tabs)
-            foreach (SettingRow row in tab.Rows)
-                if (row.Label == label) return row;
-        return null;
-    }
-
-    public static readonly string[] AttackHeights = { "Low", "Medium", "High" };
-    // RynthAi's EnvironmentResponse, in its order (0 Off .. 3).
-    public static readonly string[] EnvironmentResponses = { "Off", "Move closer", "New target", "Move closer, then new target" };
-    // The rows below show only once RynthAi has sent the value (an older RynthAi omits them).
-    private static bool HasVariablePower(RynthAiSettings s) => s.VariablePowerMin.HasValue;
-    private static bool HasEnvironmentThrottle(RynthAiSettings s) => s.EnvironmentImpactLimit.HasValue;
-    private static bool HasKite(RynthAiSettings s) => s.KitePullMeters.HasValue;
-    public static readonly string[] LootOwnershipModes = { "My Kills Only", "Fellowship Kills", "All Corpses" };
-    public static readonly string[] NavLabelModes = { "Off", "Numbers", "Numbers and names" };
-    public static readonly string[] DunPatrolCoverages = { "Whole dungeon", "Loops only", "Everything", "Sweep (by sight)" };
-    public static readonly string[] DeathRecallModes = { "Off", "Cast a recall spell", "Use a recall item" };
-
-    // The nav editor's recall spells. Filled with "Spell N (N)" and named from the client's spell
-    // table as it loads: the combo reads this array every frame, and RecallSpellIndex refreshes it.
-    private static readonly string[] RecallSpellItems = Array.ConvertAll(NavCommands.RecallIds, id => $"Spell {id} ({id})");
-    private static bool _recallSpellItemsNamed;
-
-    private static int RecallSpellIndex(RynthAiSettings s)
-    {
-        if (!_recallSpellItemsNamed)
-        {
-            string[] labels = NavCommands.RecallLabels;
-            Array.Copy(labels, RecallSpellItems, Math.Min(labels.Length, RecallSpellItems.Length));
-            _recallSpellItemsNamed = Array.TrueForAll(RecallSpellItems, l => !l.StartsWith("Spell ", StringComparison.Ordinal));
-        }
-        return Math.Max(0, Array.IndexOf(NavCommands.RecallIds, s.DeathRecallSpellId));
-    }
-
-    private static SettingRow Bool(string label, Func<RynthAiSettings, bool> get, Action<RynthAiSettings, bool> set,
-        string? tip = null, Func<RynthAiSettings, bool>? when = null, bool gates = false) =>
-        new(SettingKind.Bool, label, tip, s => get(s) ? 1 : 0, (s, v) => set(s, v != 0), VisibleWhen: when, Gates: gates);
-
-    private static SettingRow Int(string label, Func<RynthAiSettings, int> get, Action<RynthAiSettings, int> set,
-        int min, int max, int step, string? tip = null, Func<RynthAiSettings, bool>? when = null) =>
-        new(SettingKind.Int, label, tip, s => get(s), (s, v) => set(s, (int)Math.Round(v)), min, max, step, VisibleWhen: when);
-
-    private static SettingRow Float(string label, Func<RynthAiSettings, float> get, Action<RynthAiSettings, float> set,
-        float min, float max, float step, string? tip = null, Func<RynthAiSettings, bool>? when = null) =>
-        new(SettingKind.Float, label, tip, s => get(s), (s, v) => set(s, (float)v), min, max, step, VisibleWhen: when);
-
-    private static SettingRow Double(string label, Func<RynthAiSettings, double> get, Action<RynthAiSettings, double> set,
-        double min, double max, double step, string? tip = null) =>
-        new(SettingKind.Double, label, tip, get, set, min, max, step);
-
-    private static SettingRow Combo(string label, string[] items, Func<RynthAiSettings, int> get, Action<RynthAiSettings, int> set,
-        string? tip = null, Func<RynthAiSettings, bool>? when = null) =>
-        new(SettingKind.Combo, label, tip, s => get(s), (s, v) => set(s, (int)v), 0, items.Length - 1, 1, items, VisibleWhen: when);
-
-    // Text size rows are stored by the engine (PanelTextScale), not in the
-    // RynthAi profile, so the settings object is ignored here.
-    private static SettingRow TextSize(string label, string panelTitle) =>
-        Combo("   " + label, PanelTextScale.SizeNames, _ => PanelTextScale.GetOwn(panelTitle), (_, v) => PanelTextScale.Set(panelTitle, v),
-            "Text size for this panel in the game: 0 = normal, each step 10% bigger, yourjokin = 2.5x.")
-        with { VisibleWhen = _ => PanelTextScale.PerPanel };
-
-    // One of the theme's eight colours (ImGuiBackend.RynthTheme); the settings object is ignored.
-    private static SettingRow Colour(int index, string tip) =>
-        new(SettingKind.Color, ImGuiBackend.ThemePalette.PrimaryNames[index], tip,
-            _ => ImGuiBackend.RynthTheme.GetPrimary(index), (_, v) => ImGuiBackend.RynthTheme.SetPrimary(index, (uint)v));
-
-    private static SettingRow Section(string text, Func<RynthAiSettings, bool>? when = null) =>
-        new(SettingKind.Section, text, VisibleWhen: when);
-
-    private static SettingRow Spacer(Func<RynthAiSettings, bool>? when = null) =>
-        new(SettingKind.Spacer, "", VisibleWhen: when);
-
-    private static SettingRow Note(string text, Func<RynthAiSettings, bool>? when = null) =>
-        new(SettingKind.Note, text, VisibleWhen: when);
-
-    private static SettingRow Button(string label, string buttonText, Action click, string? tip = null) =>
-        new(SettingKind.Button, label, tip, ButtonText: buttonText, Click: click);
-
-    // A button that edits the settings (the panel saves the result like a typed value).
-    private static SettingRow EditButton(string label, string buttonText, Action<RynthAiSettings> edit, string? tip = null) =>
-        new(SettingKind.Button, label, tip, ButtonText: buttonText, Edit: edit);
-
-    private static SettingRow Text(string label, Func<RynthAiSettings, string> get, Action<RynthAiSettings, string> set,
-        string? tip = null, string? hint = null) =>
-        new(SettingKind.Text, label, tip, GetText: get, SetText: set, Hint: hint);
-
-    // A one-line status RynthAi computes (read-only; empty = hidden).
-    private static SettingRow Status(Func<RynthAiSettings, string> get) =>
-        new(SettingKind.Status, "", GetText: get, VisibleWhen: s => !string.IsNullOrEmpty(get(s)));
-
-    private static SettingRow[] Tiers(Func<RynthAiSettings, int>[] get, Action<RynthAiSettings, int>[] set)
-    {
-        var rows = new SettingRow[get.Length];
-        for (int i = 0; i < rows.Length; i++)
-            rows[i] = Int($"Level {i + 1}", get[i], set[i], 1, 500, 5);
-        return rows;
-    }
-
-    // The prots and banes RynthAi lets you untick (its BuffManager.ToggleProtections/ToggleBanes):
-    // (buff base name, label). The names must match RynthAi's.
-    private static readonly (string Buff, string Label)[] ProtToggles =
-    {
-        ("Armor Self", "Armor"), ("Fire Protection Self", "Fire Protection"), ("Cold Protection Self", "Cold Protection"),
-        ("Acid Protection Self", "Acid Protection"), ("Lightning Protection Self", "Lightning Protection"),
-        ("Blade Protection Self", "Blade Protection"), ("Piercing Protection Self", "Piercing Protection"),
-        ("Bludgeoning Protection Self", "Bludgeoning Protection"),
-    };
-
-    private static readonly (string Buff, string Label)[] BaneToggles =
-    {
-        ("Impenetrability", "Impenetrability"), ("Flame Bane", "Flame Bane"), ("Frost Bane", "Frost Bane"),
-        ("Acid Bane", "Acid Bane"), ("Lightning Bane", "Lightning Bane"),
-        ("Blade Bane", "Blade Bane"), ("Piercing Bane", "Piercing Bane"),
-        ("Bludgeoning Bane", "Bludgeoning Bane"),
-    };
-
-    private static SettingRow[] BuffToggles((string Buff, string Label)[] toggles)
-    {
-        var rows = new SettingRow[toggles.Length];
-        for (int i = 0; i < toggles.Length; i++)
-        {
-            string buff = toggles[i].Buff;
-            rows[i] = Bool(toggles[i].Label, s => BuffOn(s, buff), (s, v) => SetBuffOn(s, buff, v),
-                "Ticked: RynthAi casts it in the buff cycle. Unticked: it is skipped and never waited on.");
-        }
-        return rows;
-    }
-
-    private static bool BuffOn(RynthAiSettings s, string buff)
-        => s.DisabledBuffs == null || !s.DisabledBuffs.Exists(b => string.Equals(b, buff, StringComparison.OrdinalIgnoreCase));
-
-    /// <summary>A new list each time (RynthAi replaces its list rather than editing it).</summary>
-    private static void SetBuffOn(RynthAiSettings s, string buff, bool on)
-    {
-        var list = s.DisabledBuffs == null ? new System.Collections.Generic.List<string>() : new System.Collections.Generic.List<string>(s.DisabledBuffs);
-        list.RemoveAll(b => string.Equals(b, buff, StringComparison.OrdinalIgnoreCase));
-        if (!on) list.Add(buff);
-        s.DisabledBuffs = list;
-    }
-
-    private static SettingRow[] Concat(params object[] parts)
-    {
-        var list = new System.Collections.Generic.List<SettingRow>();
-        foreach (object p in parts)
-        {
-            if (p is SettingRow r) list.Add(r);
-            else if (p is SettingRow[] rs) list.AddRange(rs);
-        }
-        return list.ToArray();
-    }
-
-    public static readonly SettingsTab[] Tabs =
-    {
-        new("Display", new[]
-        {
-            Bool("Show Target Stamina / Mana", s => s.ShowTargetStaminaMana, (s, v) => s.ShowTargetStaminaMana = v,
-                "When enabled, displays stamina and mana bars for the selected target (requires appraisal data)."),
-            // Stored with the dashboard's state (RynthAiDashboardState), not in the RynthAi profile.
-            Combo("RynthAi Dashboard Look", DashboardLooks, _ => RynthAiDashboardState.Classic ? 1 : 0,
-                (_, v) => ImGuiBackend.Panels.RynthAiFace.SwitchLook(v == 1),
-                "Modern: the compact dashboard. Classic: a retail-style window with tabs (Main, Monsters, Gear, Buffs,\nRoute, Loot, Meta, Tuning), drawn with the game's own pictures. Also: the button on either look's title bar."),
-            // Stored in engine.json for every client (EngineSettings), not in the RynthAi profile.
-            Bool("Insert Key Releases the UI", _ => Plugins.EngineSettings.InsertReleasesUi,
-                (_, v) => { Plugins.EngineSettings.InsertReleasesUi = v; if (!v) ImGuiBackend.Win32Backend.ReclaimUi(); },
-                "On: Insert switches between UI and GAME (shown on the RynthCore bar). In GAME, clicks pass through\nRynth windows to the game and Rynth text boxes can't be typed in. Press Insert again to get the UI back.\nOff (default): Insert does nothing. Applies to all your clients; others pick it up when they start."),
-            Bool("Borderless Windowed", _ => Plugins.EngineSettings.BorderlessWindowed,
-                (_, v) =>
-                {
-                    Plugins.EngineSettings.BorderlessWindowed = v;
-                    AcWindowChrome.RequestApply();   // applied from the game thread, not inside this frame
-                },
-                "On: hide the Asheron's Call window title bar and borders while staying windowed (exclusive fullscreen is left alone).\nOff (default): normal window chrome. Turning it off only gives back the chrome this setting removed.\nApplies to all your clients; others pick it up when they start."),
-            Spacer(),
-            Section("Window and HUD Layout"),
-            Bool("Remember Open Windows and Positions", _ => Plugins.EngineSettings.RememberWindowLayout,
-                (_, v) => Plugins.EngineSettings.RememberWindowLayout = v,
-                "On (default): reopen Rynth panels where you left them.\nOff: do not overwrite the saved panel layout or reopen panels from the last session. Applies to all your clients."),
-            Bool("Remember Game Window Position", _ => Plugins.EngineSettings.RememberAcWindowPosition,
-                (_, v) =>
-                {
-                    Plugins.EngineSettings.RememberAcWindowPosition = v;
-                    AcWindowChrome.RequestApply();
-                },
-                "On: save the Asheron's Call window's position and size for each character and put it back after you log in.\nOff (default): the game window is never moved. A saved spot that is off-screen (a monitor that is gone) is ignored."),
-            Button("Save Layout Now", "Save", () => AcWindowChrome.SaveLayoutNow(),
-                "Write the open panels, the game window position (when Remember Game Window Position is on),\nthe Vision HUD and the ImGui window positions to disk now."),
-            Spacer(),
-            // The colour theme is stored by the engine (theme.txt, ImGuiBackend.RynthTheme), not in the RynthAi profile.
-            Section("Colour Theme"),
-            Combo("Theme", ImGuiBackend.RynthTheme.PickerNames, _ => ImGuiBackend.RynthTheme.PickerIndex, (_, v) => ImGuiBackend.RynthTheme.SetPreset(v),
-                "The colours of every RynthCore window: RynthCore's own, a preset, or Custom (your own colours below).\nChanging any colour below makes the theme Custom. Applies to all your clients as they start."),
-            Colour(0, "The main highlight: outlines, selected tabs and buttons, toggles that are on, the dashboard's accent line."),
-            Colour(1, "Values, section headings and the bot's busy states (amber in RynthCore's colours)."),
-            Colour(2, "Window and drawer backgrounds. The fields, rows and popups are shades of it."),
-            Colour(3, "Panel title bars and table headers."),
-            Colour(4, "Button and tab backgrounds."),
-            Colour(5, "Button and field outlines; the dashboard's frame is a shade of it."),
-            Colour(6, "Main text."),
-            Colour(7, "Labels and quieter text."),
-            Button("Reset Colours", "Use RynthCore's", () => ImGuiBackend.RynthTheme.SetPreset(0),
-                "Back to RynthCore's own colours (the RynthCore theme)."),
-            Spacer(),
-            Section("Text Size (in-game panels)"),
-            Combo("All Panels", PanelTextScale.SizeNames, _ => PanelTextScale.GetAll(), (_, v) => PanelTextScale.SetAll(v),
-                "Text size for every in-game panel: 0 = normal, each step 10% bigger, yourjokin = 2.5x."),
-            Combo("Toolbar", PanelTextScale.SizeNames, _ => PanelTextScale.GetChrome(), (_, v) => PanelTextScale.SetChrome(v),
-                "Size of the RynthCore icon bar (its icons and tooltips), separate from the panels: 0 = normal, each step 10% bigger.\nAlso: right-click the bar's grip, Ctrl+wheel over the bar, or /rc ui barsize."),
-            // The bar's rows are stored by the engine (panel_state.txt, ImGuiBar), not in the RynthAi profile.
-            Combo("Toolbar Rows", BarLayout.RowNames, _ => ImGuiBackend.ImGuiBar.Rows - BarLayout.MinRows,
-                (_, v) => ImGuiBackend.ImGuiBar.SetRowLayout(v + BarLayout.MinRows, ImGuiBackend.ImGuiBar.MaxPerRow),
-                "How many rows the RynthCore icon bar spreads its icons over (Icons Per Row can add more).\nAlso: right-click the bar's grip, or /rc ui barrows."),
-            Combo("Toolbar Icons Per Row", BarLayout.MaxPerRowNames, _ => BarLayout.MaxPerRowToIndex(ImGuiBackend.ImGuiBar.MaxPerRow),
-                (_, v) => ImGuiBackend.ImGuiBar.SetRowLayout(ImGuiBackend.ImGuiBar.Rows, BarLayout.IndexToMaxPerRow(v)),
-                "The most icons one row of the bar holds; more icons start another row. No limit: the rows share them evenly.\nAlso: right-click the bar's grip, or /rc ui baricons."),
-            Bool("Size Each Panel Separately", _ => PanelTextScale.PerPanel, (_, v) => PanelTextScale.PerPanel = v,
-                "Off: every panel uses All Panels. On: set each panel's text size below.", gates: true),
-            TextSize("RynthAi Dashboard", "RynthAi"),
-            TextSize("Meta", "Meta"),
-            TextSize("Damage", "Damage"),
-            TextSize("Settings", "Settings"),
-            TextSize("Monsters", "Monsters"),
-            TextSize("Nav", "Nav"),
-            TextSize("Items", "Items"),
-            TextSize("Lua", "Lua"),
-            TextSize("Radar", "Radar"),
-            TextSize("Chat Filters", "ChatFilters"),
-            TextSize("RynthNav", "RynthNav"),
-            TextSize("Vision", "Vision"),
-            TextSize("Status", "Status"),
-            TextSize("Log", "Log"),
-            TextSize("Tracker", "Tracker"),
-            Spacer(),
-            Section("Item Info"),
-            Bool("Describe Items When Selected", s => s.ItemInfoOnSelect, (s, v) => s.ItemInfoOnSelect = v,
-                "Print a Mag-style description of an item in chat when you select it, identifying it\nfirst when needed. Items the bot selects while looting are skipped.\nAlso: /ra iteminfo on|off."),
-            Button("Item Info Options", "Open...", () => RynthAiCommands.ApplyRemoteCommand("iteminfo", "window"),
-                "Which fields the description shows and which item types are described on select (/ra iteminfo window)."),
-        }),
-
-        new("UI", new[]
-        {
-            Section("Radar"),
-            Bool("Hide retail radar", s => s.SuppressRetailRadar, (s, v) => s.SuppressRetailRadar = v,
-                "Suppress the game's built-in radar (bezel, compass, coords, blips)."),
-            // "Show RynthRadar" / "Radar Click-Through" and "Show RynthChat" / "Chat Click-Through"
-            // drove RynthAi's plugin-drawn radar and chat windows, which the engine no longer
-            // draws (plugin ImGui rendering is RYNTHCORE_FORCE_IMGUI only). The Radar and Chat
-            // panels open from the bar and have their own click-through (hold Ctrl) in their
-            // gear menus. "Hide retail chat" lives in the Chat panel's gear menu
-            // ("Hide retail chat"). The four fields stay in the payload so RynthAi and the
-            // engine keep round-tripping them whichever is newer.
-            Spacer(),
-            Section("Power Bar"),
-            Bool("Hide retail power bar", s => s.SuppressRetailPowerbar, (s, v) => s.SuppressRetailPowerbar = v,
-                "Hide the vanilla attack/magic power bar that appears under the cursor while charging.\nThe bar's underlying combat state still works — only the on-screen widget is hidden."),
-            Spacer(),
-            Section("Vitals"),
-            // Stored by the engine (RetailVitalsHooks, %LOCALAPPDATA%\RynthCore\retail_ui.txt),
-            // not in the RynthAi profile, so the settings object is ignored here.
-            Bool("Hide retail vitals bar", _ => Compatibility.RetailVitalsHooks.HideRetailVitals,
-                (_, v) => Compatibility.RetailVitalsHooks.HideRetailVitals = v,
-                "Hide the game's own health/stamina/mana bars; the RynthVision player plate and the RynthAi dashboard show them.\nSaved for this PC. Also: /rc ui retailvitals on|off."),
-        }),
-
-        // The user hotkeys: stored by the engine for the PC (Hotkeys/HotkeyService.cs, hotkeys.txt),
-        // not in the RynthAi profile; the ImGui face draws the whole editor for this one row.
-        new("Hotkeys", new[] { new SettingRow(SettingKind.Hotkeys, "Hotkeys") }),
-
-        new("Misc", new[]
-        {
-            Bool("Enable FPS Limit", s => s.EnableFPSLimit, (s, v) => s.EnableFPSLimit = v, gates: true),
-            Int("Focused FPS", s => s.TargetFPSFocused, (s, v) => s.TargetFPSFocused = v, 10, 240, 1, when: s => s.EnableFPSLimit),
-            Int("Background FPS", s => s.TargetFPSBackground, (s, v) => s.TargetFPSBackground = v, 5, 60, 1, when: s => s.EnableFPSLimit),
-            // Stored by the engine (D3D9/VideoPatch, %LOCALAPPDATA%\RynthCore\video_patch.txt, per
-            // character), not in the RynthAi profile, so the settings object is ignored here.
-            Combo("Video patch", D3D9.VideoPatchPolicy.ComboItems, _ => (int)D3D9.VideoPatch.Mode,
-                (_, v) => D3D9.VideoPatch.SetMode((D3D9.VideoPatchMode)Math.Clamp(v, 0, 3), save: true, "Settings"),
-                "Stop drawing the game to save CPU and GPU (game logic, the bot and the plugins keep running).\n" +
-                "World when unfocused: the 3D world isn't drawn while another window has the focus.\n" +
-                "World: the 3D world is never drawn; AC's windows and these panels still are.\n" +
-                "All: AC's windows aren't drawn either (this session only; /rc video off restores).\n" +
-                "Saved for this character. The phone live view shows what the client draws. Also: /rc video."),
-            Int("   Frame cap while patched", _ => D3D9.VideoPatch.FrameCapFps, (_, v) => D3D9.VideoPatch.SetFrameCap(v), 0, 60, 1,
-                "While the 3D world isn't drawn the client runs at most this many frames a second, so the\n" +
-                "saved time is slept (0 = no extra cap). Saved for this PC. Also: /rc video fps <n>.",
-                when: _ => D3D9.VideoPatch.Mode != D3D9.VideoPatchMode.Off),
-            // Stored in engine.json for every client (EngineSettings), not in the RynthAi profile.
-            Bool("Close Client on Server Disconnect", _ => Plugins.EngineSettings.CloseOnServerDisconnect,
-                (_, v) => Plugins.EngineSettings.CloseOnServerDisconnect = v,
-                "On (default): when the game shows \"The server has disconnected\" (only a Quit Game button),\n" +
-                "the client closes itself 5 seconds later, so the launcher's auto-relaunch can start it again.\n" +
-                "A logout or a quit never shows that screen. Applies to all your clients; others pick it up when they start."),
-            // Stored in engine.json for every client (EngineSettings.AutoIdMode, AutoIdPolicy).
-            Combo("Background Identify", new[] { "All", "Limited", "Off" }, _ => (int)Plugins.EngineSettings.AutoIdMode,
-                (_, v) => Plugins.EngineSettings.AutoIdMode = (Compatibility.AutoIdMode)Math.Clamp(v, 0, 2),
-                "How much the client identifies (appraises) on its own, in the background.\n" +
-                "All: everything in view, as before (monster levels on every nameplate; the most traffic).\n" +
-                "Limited (default): monsters, ground items and other players only when selected; your pack\n" +
-                "items after 30 s, at most 5 a second. Unselected monsters' nameplates show no level.\n" +
-                "Off: nothing in the background.\n" +
-                "RynthAi's own identifies (loot, monster weaknesses) are never limited. Applies to all your clients. Also: /rc autoid."),
-            // Stored in engine.json for every client (EngineSettings.HoldReloadInWorld, ReloadInWorldGate); opt-in.
-            Bool("Hold reloads while in the world", _ => Plugins.EngineSettings.HoldReloadInWorld,
-                (_, v) => Plugins.EngineSettings.HoldReloadInWorld = v,
-                "On: when a new RynthCore build is deployed (the automatic engine reload), the reload waits until you\n" +
-                "log out or reach character select instead of reloading mid-session. A workaround for client crashes\n" +
-                "when reloads stack up while you are in the world (SilentKelpie's).\n" +
-                "It never waits forever: after the time below it reloads anyway. A reload you ask for yourself\n" +
-                "(the RL button, ERl, /rc rl, the hotkey) is never held.\n" +
-                "Off (default): the engine reloads as soon as the new build is there. Applies to all your clients.", gates: true),
-            Int("   Give up holding after (min)", _ => Plugins.EngineSettings.HoldReloadInWorldMaxMinutes,
-                (_, v) => Plugins.EngineSettings.HoldReloadInWorldMaxMinutes = v, 1, 240, 1,
-                "How long a held reload waits for you to leave the world before it reloads anyway (default 10).",
-                when: _ => Plugins.EngineSettings.HoldReloadInWorld),
-            Spacer(),
-            Bool("Auto Cram", s => s.EnableAutocram, (s, v) => s.EnableAutocram = v,
-                "Automatically moves items from your main pack into side packs.\nNote: recently used weapons stay in the main pack."),
-            Bool("Peace Mode When Idle", s => s.PeaceModeWhenIdle, (s, v) => s.PeaceModeWhenIdle = v),
-            Bool("Weapons Back After Heals", s => s.RearmAfterVitals == true, (s, v) => s.RearmAfterVitals = v,
-                "After a heal, restam or remana spell with nothing to fight, put the last fight's weapons\n(main hand and off hand) back on instead of waiting for the next monster."),
-            Bool("Start Macro On Login", s => s.StartMacroOnLogin, (s, v) => s.StartMacroOnLogin = v,
-                "Automatically starts the macro when RynthAi loads."),
-            Bool("Patrol On Login", s => s.PatrolOnLogin, (s, v) => s.PatrolOnLogin = v,
-                "Automatically starts dungeon patrol when RynthAi loads."),
-            Bool("Escape Acid and Lava", s => s.EscapeHazards, (s, v) => s.EscapeHazards = v,
-                "When acid or lava hurts you, stop everything (combat, buffs, healing, looting)\nand walk back out the way you came. The spot is remembered so the patrol avoids it.\nTurn off for a character that walks through acid on purpose."),
-            Bool("Yield to VTank", s => s.YieldToVTank, (s, v) => s.YieldToVTank = v,
-                "With Decal: when VTank's macro starts (/vt start), RynthAi's macro stops, and it won't start while VTank runs.\nOne bot per client. Without Decal this does nothing. Also: /ra vtankyield on|off."),
-            Bool("Enable Raycasting", s => s.EnableRaycasting, (s, v) => s.EnableRaycasting = v),
-            // The Server Features (ILT) rows went with the ILT Hub to RynthILT (2026-10-13): its world
-            // list and "Treat this world as ILT" are on the Mini Remote's Character tab (/ra hub servers).
-            Spacer(),
-            Section("Missile Arc Velocities (m/s)"),
-            Bool("Use Arcs for Missile LoS", s => s.UseArcs, (s, v) => s.UseArcs = v,
-                "A missile target must pass both the straight line and the real arrow arc, ceilings included (dungeons too).\nWhen off, all missile LoS checks are linear (eye-to-eye).", gates: true),
-            Float("Bow", s => s.BowArcVelocity, (s, v) => s.BowArcVelocity = v, 10f, 60f, 0.5f,
-                "Bow projectile speed (m/s). Lower = higher arc.", when: s => s.UseArcs),
-            Float("Crossbow", s => s.CrossbowArcVelocity, (s, v) => s.CrossbowArcVelocity = v, 10f, 80f, 0.5f, when: s => s.UseArcs),
-            Float("Atlatl", s => s.AtlatlArcVelocity, (s, v) => s.AtlatlArcVelocity = v, 10f, 60f, 0.5f, when: s => s.UseArcs),
-            Float("Magic Arc", s => s.MagicArcVelocity, (s, v) => s.MagicArcVelocity = v, 10f, 60f, 0.5f,
-                "Arc spells' horizontal speed (m/s). ACE: 40. Lower = higher arc.\nA monster rule with Arc on casts an arc only when this path reaches the target (walls, and ceilings in dungeons); otherwise its other shape (Streak, Blast) or a bolt. Needs Enable Raycasting. /ra lostest magic shows the arc to the selected mob."),
-            Float("Arc Clearance (m)", s => s.MissileArcClearance, (s, v) => s.MissileArcClearance = MathF.Max(0f, v), 0f, 3f, 0.1f,
-                "Extra headroom the arc must have at mid-flight. Raise it if arrows still hit ceilings; lower it if reachable mobs get skipped.", when: s => s.UseArcs),
-            Bool("LoS Debug Log", s => s.LosDebugLog, (s, v) => s.LosDebugLog = v,
-                "Log each blocked missile target and why (arc peak, where it hits) to the RynthCore log. /ra lostest bow tests the selected mob."),
-            Spacer(),
-            Section("Monster Blacklist"),
-            Int("Attempts Before Blacklist", s => s.BlacklistAttempts, (s, v) => s.BlacklistAttempts = v, 1, 20, 1,
-                "How many failed attack attempts on a mob before it gets blacklisted."),
-            Int("Blacklist Timeout (sec)", s => s.BlacklistTimeoutSec, (s, v) => s.BlacklistTimeoutSec = v, 5, 120, 5,
-                "How long a blacklisted mob is ignored before re-trying."),
-            Int("No Progress Timeout (sec)", s => s.TargetNoProgressTimeoutSec, (s, v) => s.TargetNoProgressTimeoutSec = v, 0, 300, 10,
-                "Blacklist a target after being engaged this many seconds without dealing damage.\n0 = disabled. Default 60s."),
-            Spacer(),
-            Section("Give Queue"),
-            Int("Give Interval (ms)", s => s.GiveQueueIntervalMs, (s, v) => s.GiveQueueIntervalMs = v, 50, 2000, 50,
-                "Minimum delay between each item sent by /ra givea commands."),
-        }),
-
-        new("Recharge", new[]
-        {
-            Section("In Combat — target within Monster Range (%)"),
-            Int("Heal At", s => s.HealAt, (s, v) => s.HealAt = v, 0, 100, 1,
-                "While a target is within Monster Range, cast Heal Self when HP < this %."),
-            Int("Re-stam At", s => s.RestamAt, (s, v) => s.RestamAt = v, 0, 100, 1,
-                "While a target is within Monster Range, cast Revitalize Self when Stamina < this %."),
-            Int("Re-stam To", s => s.RestamTo, (s, v) => s.RestamTo = v, 0, 100, 1,
-                "Once a recharge starts under Re-stam At, keep recharging until Stamina reaches this %\n(one Revitalize often doesn't get far). 0 = one recharge, as before."),
-            Int("Get Mana At", s => s.GetManaAt, (s, v) => s.GetManaAt = v, 0, 100, 1,
-                "While a target is within Monster Range, cast Stamina to Mana Self when Mana < this % (needs stam > 15%)."),
-            Spacer(),
-            Section("Idle Top-Off — no targets in range (%)"),
-            Int("Top HP", s => s.TopOffHP, (s, v) => s.TopOffHP = v, 0, 100, 1,
-                "When no targets are within Monster Range, heal up to this HP %. Usually set higher than Heal At."),
-            Int("Top Stam", s => s.TopOffStam, (s, v) => s.TopOffStam = v, 0, 100, 1,
-                "When no targets are within Monster Range, re-stam up to this %."),
-            Int("Top Mana", s => s.TopOffMana, (s, v) => s.TopOffMana = v, 0, 100, 1,
-                "When no targets are within Monster Range, recharge mana up to this %."),
-            Spacer(),
-            Section("Kits & Potions"),
-            Bool("Use Potions", s => s.UsePotions, (s, v) => s.UsePotions = v,
-                "Drink health, mana and stamina potions from the Items panel when a vital is low\nand no spell can fix it (no spell, Life Magic untrained, out of components)."),
-            Bool("Use Buff Items", s => s.UseBuffItems, (s, v) => s.UseBuffItems = v,
-                "Use Asheron's Benediction, Asheron's Lesser Benediction and Blackmoor's Favor\nfrom your pack whenever their buff isn't on you (they're never used up)."),
-            Int("Make Field Rations Below", s => s.MakeRationsBelow, (s, v) => s.MakeRationsBelow = v, 0, 100, 1,
-                "Cook field rations (Cooking Pot on Dried Rations, 25 at a time) when you have fewer than this.\n0 = off. Rations restore stamina and are eaten like stamina potions."),
-            Bool("Use Kits In Magic Mode", s => s.UseKitsInMagicMode, (s, v) => s.UseKitsInMagicMode = v,
-                "Allow healing kits while in magic mode."),
-            Bool("Peace Mode For Kits", s => s.PeaceModeForKits, (s, v) => s.PeaceModeForKits = v,
-                "Switch to peace mode before using a healing kit."),
-            Int("Emergency Heal At", s => s.EmergencyHealAt, (s, v) => s.EmergencyHealAt = v, 0, 100, 1,
-                "At or under this health %, out of Magic mode a healing kit is used ahead of the\nnormal Heal At chain (kit, Heal Self, potion), and while a spell cast is pending a kit\nor potion is used. Stamina to Health has its own line below. 0 = off. Starts at 30."),
-            Int("Stamina To Health At", s => s.StaminaToHealthAt, (s, v) => s.StaminaToHealthAt = v, 0, 100, 1,
-                "At or under this health %, cast Stamina to Health Self ahead of the normal\nHeal At chain (out of Magic mode a kit is tried first). If it can't be cast,\nthe normal chain (kit, Heal Self, potion) runs. 0 = never cast it. Starts at 30."),
-            Int("Stamina To Health Min Stamina", s => s.StaminaToHealthMinStamina, (s, v) => s.StaminaToHealthMinStamina = v, 0, 100, 1,
-                "Cast Stamina to Health only while stamina is over this %, so it doesn't\ndrain you to nothing. Starts at 20."),
-            Int("Kit Min Success %", s => s.KitMinSuccessPct, (s, v) => s.KitMinSuccessPct = v, 0, 100, 1,
-                "Use a healing or stamina kit only when its chance to work is at least this %,\nworked out like the server does: Healing skill + the kit's bonus vs. what's missing.\nBelow it, the spell is cast instead. 0 = always use kits. Starts at 70."),
-            Spacer(),
-            Section("Safety Stops"),
-            Bool("Stop Macro On Death", s => s.StopMacroOnDeath, (s, v) => s.StopMacroOnDeath = v,
-                "Stop the macro when you die. Off by default: most metas run back on their own."),
-            Bool("Stop Macro On No Components", s => s.StopMacroOnNoComponents, (s, v) => s.StopMacroOnNoComponents = v,
-                "Stop the macro after 3 \"missing components\" failures within a minute."),
-            Bool("Recall When Low On Components", s => s.LowCompsRecall, (s, v) => s.LowCompsRecall = v,
-                "With the macro running: when your tapers (all kinds together) drop to Low Tapers At, or any one kind of\n" +
-                "scarab (not Diamond) drops to Low Scarabs At, stop the macro and recall to the lifestone, and say in chat\n" +
-                "which ran low. Only kinds you've carried this session count, so a character with no scarabs isn't 'low'.\n" +
-                "Off by default.", gates: true),
-            Int("Low Tapers At", s => s.LowCompsTaperMin, (s, v) => s.LowCompsTaperMin = v, 0, 500, 5,
-                "Recall when your tapers, all kinds together, are at or under this many. 0 = don't check tapers. Default 10.",
-                when: s => s.LowCompsRecall),
-            Int("Low Scarabs At", s => s.LowCompsScarabMin, (s, v) => s.LowCompsScarabMin = v, 0, 50, 1,
-                "Recall when any one kind of scarab (Lead, Iron, Copper, Silver, Gold, Pyreal, Platinum, Mana; not Diamond)\n" +
-                "is at or under this many. 0 = don't check scarabs. Default 2.",
-                when: s => s.LowCompsRecall),
-            Bool("Stop Macro When Pack Full", s => s.StopMacroWhenPackFull, (s, v) => s.StopMacroWhenPackFull = v,
-                "Stop the macro when no pack has a free slot."),
-            Spacer(),
-            Section("On Death"),
-            Combo("Recall On Death", DeathRecallModes, s => Math.Clamp(s.DeathRecallMode, 0, DeathRecallModes.Length - 1), (s, v) => s.DeathRecallMode = v,
-                "After you die with the macro running, once you've respawned: cast a recall spell or use\n" +
-                "a recall item (a gem, scroll or token) from your pack. Nothing else runs until the teleport\n" +
-                "lands; a fizzle is retried (5 tries, 60 s at most). Then nav rejoins the route at the closest\n" +
-                "waypoint, and Travel Back To My Corpse walks to the corpse from there. Stop Macro On Death\n" +
-                "still recalls first. Off by default: most metas handle a death themselves."),
-            Combo("Recall Spell", RecallSpellItems, RecallSpellIndex, (s, v) => s.DeathRecallSpellId = NavCommands.RecallIds[Math.Clamp(v, 0, NavCommands.RecallIds.Length - 1)],
-                "The recall spell to cast after a death (you must know it). Primary Portal Recall takes you\n" +
-                "to where you last tied a primary portal, often next to your hunting ground.")
-                with { VisibleWhen = s => s.DeathRecallMode == 1 },
-            Text("Recall Item", s => s.DeathRecallItem, (s, v) => s.DeathRecallItem = v.Trim(),
-                "Name of the item to use after a death, as it shows in your inventory. An exact match wins;\n" +
-                "otherwise the first item whose name contains it.", hint: "item name, as in your inventory")
-                with { VisibleWhen = s => s.DeathRecallMode == 2 },
-            Spacer(),
-            Section("Helper Settings (%) — NOT WIRED YET"),
-            Int("Heal Others", s => s.HealOthersAt, (s, v) => s.HealOthersAt = v, 0, 100, 1,
-                "Intended: cast Heal Other on a fellow when their HP < this %. Not implemented yet — slider is inert."),
-            Int("Re-stam Others", s => s.RestamOthersAt, (s, v) => s.RestamOthersAt = v, 0, 100, 1,
-                "Intended: cast Revitalize Other on a fellow when their Stamina < this %. Not implemented yet — slider is inert."),
-            Int("Infuse Others", s => s.InfuseOthersAt, (s, v) => s.InfuseOthersAt = v, 0, 100, 1,
-                "Intended: cast Infuse Mana Other on a fellow when their Mana < this %. Not implemented yet — slider is inert."),
-        }),
-
-        new("Melee Combat", new[]
-        {
-            Section("Attack Power & Height"),
-            Bool("Use Recklessness", s => s.UseRecklessness, (s, v) => s.UseRecklessness = v,
-                "When enabled and Recklessness is trained, auto power uses 80% instead of 100%."),
-            Spacer(),
-            Bool("Melee Auto Power", s => s.MeleeAttackPower < 0, (s, v) => s.MeleeAttackPower = v ? -1 : 100, gates: true),
-            Int("Melee Power %", s => s.MeleeAttackPower, (s, v) => s.MeleeAttackPower = v, 0, 100, 5, when: s => s.MeleeAttackPower >= 0),
-            Combo("Melee Attack Height", AttackHeights, s => s.MeleeAttackHeight, (s, v) => s.MeleeAttackHeight = v),
-            Spacer(),
-            Bool("Missile Auto Power", s => s.MissileAttackPower < 0, (s, v) => s.MissileAttackPower = v ? -1 : 100, gates: true),
-            Int("Missile Power %", s => s.MissileAttackPower, (s, v) => s.MissileAttackPower = v, 0, 100, 5, when: s => s.MissileAttackPower >= 0),
-            Combo("Missile Attack Height", AttackHeights, s => s.MissileAttackHeight, (s, v) => s.MissileAttackHeight = v),
-            Spacer(),
-            Section("Variable Power (monster rules)", HasVariablePower),
-            Int("Variable Min %", s => s.VariablePowerMin ?? 50, (s, v) => s.VariablePowerMin = v, 0, 100, 5,
-                "A monster rule's Power picks per monster (Damage panel, a monster's detail):\n" +
-                "Default (the settings above), High (100%), Reckless (80%, needs Recklessness trained),\n" +
-                "Variable (a new random power each attack, between these two), or Reckless + Variable\n" +
-                "(random, kept inside the Recklessness band 20-80%).",
-                when: HasVariablePower),
-            Int("Variable Max %", s => s.VariablePowerMax ?? 100, (s, v) => s.VariablePowerMax = v, 0, 100, 5,
-                when: HasVariablePower),
-            Spacer(HasVariablePower),
-            Section("Hitting the Environment", HasEnvironmentThrottle),
-            Combo("Missile Response", EnvironmentResponses, s => s.MissileEnvironmentResponse ?? 0, (s, v) => s.MissileEnvironmentResponse = v,
-                "When arrows or bolts keep hitting walls or objects instead of the target\n" +
-                "(\"Your missile attack hit the environment.\"), stop shooting and:\n" +
-                "  Move closer - run toward the target for a clearer shot\n" +
-                "  New target - skip this one for a while and fight another\n" +
-                "  Move closer, then new target - one approach, then switch\n" +
-                "The only monster in reach is never skipped. Off by default. Magic: Spell Combat tab.",
-                when: HasEnvironmentThrottle),
-            Int("Hits to trip", s => s.EnvironmentImpactLimit ?? 2, (s, v) => s.EnvironmentImpactLimit = v, 1, 10, 1,
-                "Environment hits on one target, within the window, before combat reacts (missiles and magic).",
-                when: HasEnvironmentThrottle),
-            Int("Window (s)", s => s.EnvironmentImpactWindowSec ?? 20, (s, v) => s.EnvironmentImpactWindowSec = v, 5, 120, 5,
-                when: HasEnvironmentThrottle),
-            Int("Move closer by (m)", s => s.EnvironmentApproachMeters ?? 6, (s, v) => s.EnvironmentApproachMeters = v, 1, 30, 1,
-                when: HasEnvironmentThrottle),
-            Int("Closest (m)", s => s.EnvironmentMinDistance ?? 3, (s, v) => s.EnvironmentMinDistance = v, 1, 30, 1,
-                "Never moves nearer than this. Already this close, a new target is picked instead.",
-                when: HasEnvironmentThrottle),
-            Int("Skip target (s)", s => s.EnvironmentSkipSec ?? 30, (s, v) => s.EnvironmentSkipSec = v, 5, 300, 5,
-                when: HasEnvironmentThrottle),
-            Spacer(HasEnvironmentThrottle),
-            Section("Pull Away (Kite)", HasKite),
-            Int("Pull Distance (m)", s => s.KitePullMeters ?? 20, (s, v) => s.KitePullMeters = v, 3, 100, 1,
-                "When a monster rule's Kite is PullAway (or Default follows the DEFAULT row set to PullAway),\n" +
-                "tag the mob then run until it has been dragged this many metres from where it stood, then kill it.\n" +
-                "Set per mob on the Damage panel (Kite). Off for every monster until a rule asks for it.",
-                when: HasKite),
-            Bool("Tag Before Fleeing", s => s.KiteTagFirst ?? true, (s, v) => s.KiteTagFirst = v,
-                "Land a hit before running so aggro sticks. Off = flee as soon as locked.",
-                when: HasKite),
-            Spacer(HasKite),
-            Bool("Use Native Attack", s => s.UseNativeAttack, (s, v) => s.UseNativeAttack = v,
-                "Uses the client's combat pipeline for attacks.\nThe client handles turn-to-face naturally (no backwards arrows)."),
-            Spacer(),
-            Bool("Summon Pets", s => s.SummonPets, (s, v) => s.SummonPets = v),
-            Int("Pet Min Monsters", s => s.PetMinMonsters, (s, v) => s.PetMinMonsters = v, 1, 20, 1),
-            new(SettingKind.Int, "Pet Range",
-                "A pet is summoned when at least Pet Min Monsters attackable monsters are this close (yards).",
-                s => s.CustomPetRange ?? 5, (s, v) => s.CustomPetRange = (int)Math.Round(v), 1, 50, 1,
-                VisibleWhen: s => s.CustomPetRange.HasValue),
-        }),
-
-        new("Spell Combat", Concat(
-            Section("War/Void Casting Settings"),
-            Int("Buff Spell Interval (ms)", s => s.SpellCastIntervalMs, (s, v) => s.SpellCastIntervalMs = v, 100, 1500, 50,
-                "Delay between BUFF / utility spell casts (not combat).\nLower = faster buff chains. 400ms is a good balance.\nBelow 200ms may cause fizzles or dropped casts on laggy servers."),
-            Int("Attack Spell Delay (ms)", s => s.AttackSpellIntervalMs, (s, v) => s.AttackSpellIntervalMs = v, 0, 5000, 50,
-                "Least time between offensive (war/void) COMBAT casts at one target.\nThe next cast also waits until the last one is finished (the server's\nanswer and the casting animation), so 0 = cast again as soon as it is.\nDoes NOT affect buffing speed."),
-            Bool("Cast Dispel Self", s => s.CastDispelSelf, (s, v) => s.CastDispelSelf = v),
-            Bool("Use Dispel Items", s => s.UseDispelItems ?? false, (s, v) => s.UseDispelItems = v,
-                "VTank's Use Dispel Items, saved with the profile. Metas read it (UseDispelItems).",
-                when: s => s.UseDispelItems.HasValue),
-            Bool("Auto Fellowship Management", s => s.AutoFellowMgmt ?? false, (s, v) => s.AutoFellowMgmt = v,
-                "VTank's Auto Fellow Mgmt., saved with the profile. Metas read it (AutoFellowMgmt).",
-                when: s => s.AutoFellowMgmt.HasValue),
-            Bool("M. Charges When Off", s => s.MChargesWhenOff ?? false, (s, v) => s.MChargesWhenOff = v,
-                "VTank's option of this name, saved with the profile for VTank users. RynthAi doesn't act on it yet.",
-                when: s => s.MChargesWhenOff.HasValue),
-            Spacer(),
-            Section("Ring Spell Override"),
-            Int("Min Ring Targets", s => s.MinRingTargets, (s, v) => s.MinRingTargets = v, 1, 20, 1,
-                "If this many monsters are within ring range, ring spells are used instead of arc/bolt/streak."),
-            Spacer(),
-            Section("Blast Spell Override"),
-            Int("Blast Range (yd)", s => s.BlastRange, (s, v) => s.BlastRange = v, 0, 100, 1,
-                "0 = off: monsters with Blast on always cast blasts.\nAbove 0: a blast is cast only when Min Blast Targets monsters are\nwithin this range in the blast's fan toward the target (it fires 3\nprojectiles over 90 degrees); otherwise the monster's other shape, or a bolt."),
-            Int("Min Blast Targets", s => s.MinBlastTargets, (s, v) => s.MinBlastTargets = v, 1, 20, 1,
-                "How many monsters (the target included) must be in the blast's fan, within Blast Range."),
-            Spacer(),
-            Section("Wall Spell Override"),
-            Int("Wall Range (yd)", s => s.WallRange, (s, v) => s.WallRange = v, 0, 100, 1,
-                "0 = off: walls are never cast.\nAbove 0: monsters with Wall on cast a wall when Min Wall Targets monsters stand in its\npath toward the target, within this range. RynthAi turns to face the target first\n(a wall flies straight ahead of the caster)."),
-            Int("Min Wall Targets", s => s.MinWallTargets, (s, v) => s.MinWallTargets = v, 1, 20, 1,
-                "How many monsters (the target included) must be in the wall's path, within Wall Range."),
-            Spacer(),
-            Section("Hitting the Environment", HasEnvironmentThrottle),
-            Combo("Magic Response", EnvironmentResponses, s => s.MagicEnvironmentResponse ?? 0, (s, v) => s.MagicEnvironmentResponse = v,
-                "When bolts, streaks, arcs or blasts keep stopping short of the target\n" +
-                "(a wall, a pillar, the ceiling) with no hit or resist, stop casting and:\n" +
-                "  Move closer - run toward the target for a clearer line\n" +
-                "  New target - skip this one for a while and fight another\n" +
-                "  Move closer, then new target - one approach, then switch\n" +
-                "Rings and walls aren't judged. The only monster in reach is never skipped. Off by default.\n" +
-                "Hits to trip, the window, distances and the skip time: Melee Combat tab.",
-                when: HasEnvironmentThrottle),
-            Spacer(HasEnvironmentThrottle),
-            Section("Spell Difficulty (Min Buffed Skill)"),
-            Tiers(
-                new Func<RynthAiSettings, int>[] { s => s.MinSkillLevelTier1, s => s.MinSkillLevelTier2, s => s.MinSkillLevelTier3, s => s.MinSkillLevelTier4,
-                                                   s => s.MinSkillLevelTier5, s => s.MinSkillLevelTier6, s => s.MinSkillLevelTier7, s => s.MinSkillLevelTier8 },
-                new Action<RynthAiSettings, int>[] { (s, v) => s.MinSkillLevelTier1 = v, (s, v) => s.MinSkillLevelTier2 = v, (s, v) => s.MinSkillLevelTier3 = v, (s, v) => s.MinSkillLevelTier4 = v,
-                                                     (s, v) => s.MinSkillLevelTier5 = v, (s, v) => s.MinSkillLevelTier6 = v, (s, v) => s.MinSkillLevelTier7 = v, (s, v) => s.MinSkillLevelTier8 = v }))),
-
-        new("Ranges", new[]
-        {
-            Section("Standard Ranges (Yards)"),
-            Int("Monster Range", s => s.MonsterRange, (s, v) => s.MonsterRange = v, 1, 200, 1, MonsterRangeTip),
-            Int("Ring Range", s => s.RingRange, (s, v) => s.RingRange = v, 1, 50, 1, RingRangeTip),
-            Int("Approach Range", s => s.ApproachRange, (s, v) => s.ApproachRange = v, 1, 50, 1, ApproachRangeTip),
-            Int("Disengage Range", s => s.MonsterDisengageRange, (s, v) => s.MonsterDisengageRange = v, 0, 200, 1,
-                "Drop a locked target only once it is this far away (yards).\n0, or anything up to Monster Range, = automatic (Monster Range + 3)."),
-            Spacer(),
-            Section("Combat Targeting"),
-            Combo("Targeting", new[] { "Lowest health", "Closest", "Farthest", "Least turning" },
-                s => Math.Clamp(s.TargetSelection ?? 0, 0, 3), (s, v) => s.TargetSelection = Math.Clamp(v, 0, 3),
-                "Which monster to attack, among those of the highest priority inside Monster Range.\n" +
-                "Least turning: the one needing the smallest turn to face. Unknown health counts as full."),
-            Bool("Target Lock", s => s.TargetLock ?? true, (s, v) => s.TargetLock = v,
-                "On: keeps the target it picked until it dies, leaves range (Disengage Range), or a higher-priority monster shows up.\n" +
-                "Off: switches whenever another monster is clearly better by the Targeting rule."),
-            Spacer(),
-            Section("Corpse Acquisition (Yards)"),
-            Double("Corpse Max (yd)", s => s.CorpseApproachRangeMax, (s, v) => s.CorpseApproachRangeMax = v, 0.5, 50.0, 0.5, CorpseMaxTip),
-            Double("Corpse Min (yd)", s => s.CorpseApproachRangeMin, (s, v) => s.CorpseApproachRangeMin = v, 0.5, 20.0, 0.5,
-                "How close to walk to a corpse before opening it, in yards (never more than Corpse Max)."),
-        }),
-
-        new("Navigation", new[]
-        {
-            Bool("Boost Nav Priority", s => s.BoostNavPriority, (s, v) => s.BoostNavPriority = v),
-            Float(NavPointReachLabel, s => s.FollowNavMin, (s, v) => s.FollowNavMin = v, 0.5f, 20f, 0.1f, NavPointReachTip),
-            Spacer(),
-            Section("Infinite Leaftide"),
-            Bool(VaultedDungeonsLabel, s => s.EnableVaultedDungeons ?? false, (s, v) => s.EnableVaultedDungeons = v,
-                "Master switch of the Vaulted Dungeons keeper (Infinite Leaftide / ACECustom only). Off by default.\n" +
-                "While off the keeper does nothing: no recalls, no /rc quit, no Mini Remote tab, and a saved On or\n" +
-                "Auto Start is ignored. Turning it off while it runs stops it at once.\n" +
-                "On: the Mini Remote shows the \"Vaulted Dungeons\" tab on those worlds, where you pick a dungeon and a\n" +
-                "tied Portal Recall Gem and start it yourself (/ilt vaulted on); it never resumes by itself after a\n" +
-                "relog unless Auto Start On Arrival is ticked. Recalls wait while RynthAi is in combat or buffing.\n" +
-                "Kill Client (/rc quit after N minutes without a kill) restarts on luminance, your killing blows and\n" +
-                "pet captures; kills by pets or fellows that pay you no luminance do NOT.\n" +
-                "Needs RynthILT and a RynthAi that has this setting; the other settings are per character in RynthILT.",
-                when: s => s.EnableVaultedDungeons.HasValue),
-            Spacer(),
-            Section("Nav Marker Display"),
-            Bool("Breadcrumbs", s => s.TrackBreadcrumbs ?? true, (s, v) => s.TrackBreadcrumbs = v,
-                BreadcrumbsTip + SameAsNavPanel, when: s => s.TrackBreadcrumbs.HasValue),
-            Bool("Route Overlay", s => s.ShowRouteOverlay ?? true, (s, v) => s.ShowRouteOverlay = v,
-                RouteOverlayTip + SameAsNavPanel, when: s => s.ShowRouteOverlay.HasValue),
-            Float("Ring Thickness", s => s.NavRingThickness, (s, v) => s.NavRingThickness = v, 1f, 16f, 1f),
-            Float("Line Thickness", s => s.NavLineThickness, (s, v) => s.NavLineThickness = v, 1f, 16f, 1f),
-            Float("Height Offset", s => s.NavHeightOffset, (s, v) => s.NavHeightOffset = v, -5f, 5f, 0.05f,
-                "Vertical offset for nav markers above the ground. Negative = lower."),
-            Float("Slope Sink", s => s.NavSlopeSink, (s, v) => s.NavSlopeSink = v, 0f, 8f, 0.1f,
-                "Extra downward offset on slopes only, per unit of terrain steepness. 0 = off; flat ground is unaffected. ~1.5 cancels the float for a default-radius ring."),
-            Bool("Show Terrain Passability", s => s.ShowTerrainPassability, (s, v) => s.ShowTerrainPassability = v,
-                "Highlight impassable terrain triangles in red."),
-            Combo("Waypoint Labels", NavLabelModes, s => Math.Clamp(s.NavLabelMode, 0, NavLabelModes.Length - 1), (s, v) => s.NavLabelMode = v,
-                "Text over the route's waypoints within 60 yd. Numbers: each point's number (as in the Nav panel).\nNumbers and names: also checkpoints and jumps, and what happens at a point\n(recall, chat, pause, portal, NPC, vendor) above it."),
-            Bool("Guide Line", s => s.NavGuideLine, (s, v) => s.NavGuideLine = v,
-                "A line from your character to the waypoint nav is heading for."),
-            Spacer(),
-            Section("Doors"),
-            Bool("Open Doors While Navigating", s => s.OpenDoors, (s, v) => s.OpenDoors = v,
-                "Automatically open doors encountered during navigation.", gates: true),
-            Float("Door Detection Range (yd)", s => s.OpenDoorRange, (s, v) => s.OpenDoorRange = v, 0.1f, 70f, 1f, when: s => s.OpenDoors),
-            Bool("Only Doors On My Path", s => s.OpenDoorsOnPathOnly, (s, v) => s.OpenDoorsOnPathOnly = v,
-                "Open only a closed door that is on the way: within the range along the route's next legs (or straight ahead when not on a route).\nOff: every closed door within the range is opened.", when: s => s.OpenDoors),
-            Bool("Auto-Unlock Doors", s => s.AutoUnlockDoors, (s, v) => s.AutoUnlockDoors = v,
-                "If a door is locked, try to use a lockpick from your Consumable Items list.", when: s => s.OpenDoors),
-            Spacer(),
-            Section("Getting Back On Route"),
-            Bool("Go To Closest Waypoint", s => s.NavResumeNearest, (s, v) => s.NavResumeNearest = v,
-                "On: starting the macro, loading a Circular or Linear route, and carrying on after a fight, loot, buff or door\n" +
-                "that moved you 10 yd or more all head for the closest waypoint on the route. A waypoint you have already\n" +
-                "walked past is skipped for the one after it, so nav doesn't turn back. Once routes only look ahead.\n" +
-                "Off: nav carries on to the waypoint it was heading for, and a loaded route starts at its first point."),
-            Spacer(),
-            Section("Dungeon Patrol"),
-            Combo("Coverage", DunPatrolCoverages, s => Math.Clamp(s.DunPatrolCoverage, 0, DunPatrolCoverages.Length - 1), (s, v) => s.DunPatrolCoverage = v,
-                "Which parts of a dungeon the Dungeon Patrol (/ra dunnav-patrol) walks.\n" +
-                "Whole dungeon: every room and corridor it can reach, except small dead ends (Skip Dead Ends Up To).\n" +
-                "Loops only: just the corridors that go round in a loop or join two junctions. Every dead-end branch is left\n" +
-                "out, however long: quicker laps, but in a hive most of the dungeon is never visited.\n" +
-                "Everything: every dead end too, closets and all.\n" +
-                "Sweep: the same parts as Whole dungeon, but walked only close enough that every spot is within Sight\n" +
-                "Distance of the route with no wall in between. For open halls and pillar rooms, where Whole dungeon walks\n" +
-                "every lane: monsters a few lanes over notice you anyway. Corridors and crypts change little.\n" +
-                "A dungeon that is one long corridor is walked end to end whatever this says."),
-            Float("Sight Distance (yd)", s => s.DunPatrolSightYd, (s, v) => s.DunPatrolSightYd = Math.Clamp(v, 5f, 60f), 5f, 60f, 1f,
-                "Sweep: how far away a monster notices you, so how far apart the patrol's lanes may be. Bigger means wider\n" +
-                "lanes and a shorter lap; too big and monsters out of sight around pillars get missed. Default 20.",
-                when: s => s.DunPatrolCoverage == 3),
-            Int("Skip Dead Ends Up To (cells)", s => s.DunPatrolSkipDeadEnds, (s, v) => s.DunPatrolSkipDeadEnds = v, 0, 30, 1,
-                "Dead-end areas this small are not walked into: a closet, a short corridor with a small room at its end,\n" +
-                "a little loop off a corridor. Counted in dungeon cells (the pieces a dungeon is built from: a stretch of\n" +
-                "corridor is one, a small room a few), the whole dead end together. In a longer dead end the patrol goes\n" +
-                "in and turns round where only this much is left ahead. A room at least as big as Walk Into Rooms From\n" +
-                "is never skipped. 0 = walk into every dead end. Default 10.",
-                when: s => s.DunPatrolCoverage != 2),
-            Bool("Avoid Lava/Acid Floors", s => s.DunPatrolAvoidFloors, (s, v) => s.DunPatrolAvoidFloors = v,
-                "On: lava and acid floors (cells whose floor texture is in HazardTextures.txt) are left out of the patrol;\n" +
-                "it turns round before them. Off: the patrol walks over them, for characters that don't mind the damage.\n" +
-                "Pools seen as objects, and cells you marked as hazards, are avoided either way. Default on."),
-            Float("Distance From Walls (yd)", s => s.DunPatrolWallDistance, (s, v) => s.DunPatrolWallDistance = Math.Clamp(v, 0.5f, 2f), 0.5f, 2f, 0.25f,
-                "How far every patrol waypoint keeps from walls and ledges, where there is room for it. More keeps the\n" +
-                "character off walls and corners in wide rooms and corridors; less lets the route hug the walls. In a\n" +
-                "corridor narrower than twice this, the waypoints go down its middle. Default 1."),
-            Float("Walk Into Rooms From (yd)", s => s.DunPatrolLookInSize, (s, v) => s.DunPatrolLookInSize = Math.Clamp(v, 3f, 40f), 3f, 40f, 1f,
-                "A room the patrol would only pass the edge of (in and out by the same doorway, or by two doorways close\n" +
-                "together) gets a walk to its middle and back, so monsters in it are seen, if it is at least this big\n" +
-                "(across its corners). Smaller rooms are only looked into from the doorway. Once per room per lap. Default 10."),
-            Note("Changing these rebuilds a running patrol from where you stand; the macro keeps running."),
-            Spacer(),
-            Section("Steering"),
-            Float("Stop & Turn Angle", s => s.NavStopTurnAngle, (s, v) => s.NavStopTurnAngle = v, 1f, 90f, 1f,
-                "Stop forward motion and turn in place when heading error exceeds this."),
-            Float("Resume Run Angle", s => s.NavResumeTurnAngle, (s, v) => s.NavResumeTurnAngle = v, 1f, 45f, 1f,
-                "Resume running once the turn-in-place error drops below this."),
-            Float("Dead Zone", s => s.NavDeadZone, (s, v) => s.NavDeadZone = v, 0.5f, 20f, 0.5f,
-                "Ignore heading corrections smaller than this."),
-            Float("Sweep Detect Mult", s => s.NavSweepMult, (s, v) => s.NavSweepMult = v, 0.5f, 10f, 0.1f,
-                "Closest-approach detection radius multiplier."),
-            Float("Lookahead (yd)", s => s.NavLookaheadYards, (s, v) => s.NavLookaheadYards = MathF.Max(0f, v), 0f, 30f, 0.5f,
-                "Within this distance of a waypoint, blend the aim point toward the next one to round corners. The nav point reach limits it: 2 yd per yard of reach over 1 yd (none up to a 2 yd reach). 0 = off."),
-            Float("Turn Rate (deg/s)", s => s.NavTurnRateDegPerSec, (s, v) => s.NavTurnRateDegPerSec = v, 30f, 720f, 15f,
-                "Max turn speed while navigating. Higher = snappier turns, lower = gentler."),
-            Float("Post-Portal Delay (s)", s => s.PostPortalDelaySec, (s, v) => s.PostPortalDelaySec = MathF.Max(0f, v), 0f, 30f, 0.25f,
-                "Seconds to settle after any portal/recall teleport before nav resumes."),
-            Spacer(when: s => s.MovementMode == 2),
-            Section("Tier 2 Tuning", when: s => s.MovementMode == 2),
-            Float("Speed", s => s.T2Speed, (s, v) => s.T2Speed = v, 0.1f, 5f, 0.1f, when: s => s.MovementMode == 2),
-            Float("Walk Within (yd)", s => s.T2WalkWithinYd, (s, v) => s.T2WalkWithinYd = v, 1f, 50f, 1f, when: s => s.MovementMode == 2),
-            Float("Stop Distance (yd)", s => s.T2DistanceTo, (s, v) => s.T2DistanceTo = v, 0.1f, 10f, 0.1f, when: s => s.MovementMode == 2),
-            Float("Reissue Timeout (ms)", s => s.T2ReissueMs, (s, v) => s.T2ReissueMs = v, 100f, 10000f, 100f, when: s => s.MovementMode == 2),
-            Float("Max Range (yd)", s => s.T2MaxRangeYd, (s, v) => s.T2MaxRangeYd = v, 50f, 2000f, 50f, when: s => s.MovementMode == 2),
-            Int("Max Landblock Dist", s => s.T2MaxLandblocks, (s, v) => s.T2MaxLandblocks = v, 1, 20, 1, when: s => s.MovementMode == 2),
-        }),
-
-        new("Buffing", Concat(
-            Bool("Enable Buffing", s => s.EnableBuffing, (s, v) => s.EnableBuffing = v),
-            Button("Buff Profiles", "Spells...", () => RynthAiCommands.ApplyRemoteCommand("spells", "show"),
-                "Open the RynthAi Spells window: browse the spell list by school, level and target,\nand build the buff profile buffing uses (pick it under Loaded Files > Buffs).\nAlso: /ra spells, /ra buffprofile <name>|none."),
-            Bool("Rebuff When Idle", s => s.RebuffWhenIdle, (s, v) => s.RebuffWhenIdle = v),
-            Int("Rebuff With (seconds left)", s => s.RebuffSecondsRemaining, (s, v) => s.RebuffSecondsRemaining = v, 30, 1800, 30,
-                "Recast a self buff when its remaining duration drops below this value.\nDefault 300 (5 minutes). Lower values rebuff more eagerly."),
-            Int("Also Refresh Under (seconds left)", s => s.RebuffTopOffSecondsRemaining, (s, v) => s.RebuffTopOffSecondsRemaining = v, 30, 3600, 60,
-                "When a buff is due, also recast every other buff with less than this much time left,\nso they land together. Buffs with more time are left alone. Default 1200 (20 minutes).\nAt or below 'Rebuff With', only the expiring buff is recast."),
-            Bool("Cast buffs even when an item gives them", s => s.CastBuffsOverItemBuffs, (s, v) => s.CastBuffsOverItemBuffs = v,
-                "Cast your own buff even when worn gear already gives that buff.\nFor servers with buff augments, where your own cast is stronger or lasts longer.\nOn by default: on retail it costs a few extra casts."),
-            Spacer(),
-            Section("Protections (untick to skip)"),
-            BuffToggles(ProtToggles),
-            Spacer(),
-            Section("Banes (untick to skip)"),
-            BuffToggles(BaneToggles),
-            Spacer(),
-            Section("Buff Difficulty (Min Buffed Skill)"),
-            Tiers(
-                new Func<RynthAiSettings, int>[] { s => s.BuffMinSkillLevelTier1, s => s.BuffMinSkillLevelTier2, s => s.BuffMinSkillLevelTier3, s => s.BuffMinSkillLevelTier4,
-                                                   s => s.BuffMinSkillLevelTier5, s => s.BuffMinSkillLevelTier6, s => s.BuffMinSkillLevelTier7, s => s.BuffMinSkillLevelTier8 },
-                new Action<RynthAiSettings, int>[] { (s, v) => s.BuffMinSkillLevelTier1 = v, (s, v) => s.BuffMinSkillLevelTier2 = v, (s, v) => s.BuffMinSkillLevelTier3 = v, (s, v) => s.BuffMinSkillLevelTier4 = v,
-                                                     (s, v) => s.BuffMinSkillLevelTier5 = v, (s, v) => s.BuffMinSkillLevelTier6 = v, (s, v) => s.BuffMinSkillLevelTier7 = v, (s, v) => s.BuffMinSkillLevelTier8 = v }))),
-
-        new("Crafting", new[]
-        {
-            Section("Missile Ammo Crafting"),
-            Bool("Enable Missile Crafting", s => s.EnableMissileCrafting, (s, v) => s.EnableMissileCrafting = v,
-                "Auto-manage missile ammo when the ammo slot is empty or low.", gates: true),
-            Note("(Disabled)", when: s => !s.EnableMissileCrafting),
-            Spacer(when: s => s.EnableMissileCrafting),
-            new SettingRow(SettingKind.CraftingStatus, "State:", VisibleWhen: s => s.EnableMissileCrafting && !string.IsNullOrEmpty(s.MissileCraftingState)),
-        }),
-
-        new("Looting", new[]
-        {
-            Bool("Enable Looting", s => s.EnableLooting, (s, v) => s.EnableLooting = v),
-            Bool("Boost Loot Priority", s => s.BoostLootPriority, (s, v) => s.BoostLootPriority = v),
-            Bool("Loot Only Rare Corpses", s => s.LootOnlyRareCorpses, (s, v) => s.LootOnlyRareCorpses = v),
-            Bool("Learn Unknown Spells", s => s.ReadUnknownScrolls, (s, v) => s.ReadUnknownScrolls = v,
-                "Loots scrolls of spells you don't know and can learn (magic school trained or\nspecialized, skill high enough), and reads them when it's safe. Scrolls already\nin your pack are read too. Needs Enable Looting for corpses."),
-            Bool("Stop Looting When Pack Full", s => s.StopLootingWhenPackFull, (s, v) => s.StopLootingWhenPackFull = v,
-                "Don't start on another corpse when no pack has a free slot (says so once in chat)."),
-            Bool("Jump When Looting", s => s.LootJumpEnabled, (s, v) => s.LootJumpEnabled = v, gates: true),
-            Int("Jump Height", s => s.LootJumpHeight, (s, v) => s.LootJumpHeight = v, 1, 100, 5, when: s => s.LootJumpEnabled),
-            Bool("Loot Items On Ground", s => s.EnableGroundLoot, (s, v) => s.EnableGroundLoot = v,
-                "Pick up loose items on the ground that match your loot profile, within Corpse Max range.\nCorpses always come first. Status and rescan: /ra groundloot."),
-            Spacer(),
-            Section("Corpse Ownership"),
-            Combo("Loot From", LootOwnershipModes, s => s.LootOwnership, (s, v) => s.LootOwnership = v),
-            Bool("Recover My Corpse", s => s.LootOwnCorpse, (s, v) => s.LootOwnCorpse = v,
-                "When your own corpse (\"Corpse of <you>\") is within loot range, open it and take every\nitem on it, whatever the loot profile and Loot From say. Needs Enable Looting.\n/ra owncorpse says where your last corpse is."),
-            Bool("Travel Back To My Corpse", s => s.TravelToOwnCorpse, (s, v) => s.TravelToOwnCorpse = v,
-                "After a death, walk back to where you died with RynthNav (outdoor deaths only),\nfighting on the way as usual, recover the corpse, then carry on. Needs the macro\nrunning and RynthNav loaded. /ra owncorpse stop cancels."),
-            Spacer(),
-            Section("Inventory Management"),
-            Bool("Enable Autostack", s => s.EnableAutostack, (s, v) => s.EnableAutostack = v),
-            Bool("Enable Autocram", s => s.EnableAutocram, (s, v) => s.EnableAutocram = v,
-                "Automatically moves items from your main pack into side packs.\nNote: recently used weapons stay in the main pack."),
-            Bool("Combine Salvage Bags", s => s.EnableCombineSalvage, (s, v) => s.EnableCombineSalvage = v,
-                "After the salvage queue empties, move same-name bags together so the server merges them."),
-            Bool("Combine Bags During Salvage", s => s.CombineBagsDuringSalvage, (s, v) => s.CombineBagsDuringSalvage = v,
-                "When salvaging an item, also add any under-full salvage bag of the same material to the salvage panel."),
-            Button("Floating HUDs", "Inventory HUDs...", () => RynthAiCommands.ApplyRemoteCommand("huds", "show"),
-                "Opens the floating pack item count HUD / Mini Remote setup (/ra huds).\nThe Item Count panel is separate (/rc itemcount; Inventory's Count button)."),
-            Bool("Salvage Without The Panel", s => s.SalvageWithoutPanel, (s, v) => s.SalvageWithoutPanel = v,
-                "Salvage (and combine bags) by sending the salvage request to the server directly:\nAC's salvage panel never opens. When a request changes nothing, that batch is tried once\nthrough the panel. Needs an engine with plugin API v82; otherwise the panel is used."),
-            Spacer(),
-            Section("Loot Timers (ms)"),
-            EditButton("Optimized defaults", "Use optimized defaults", LootTimerDefaults.Apply,
-                "Set the six loot timers RynthAi's corpse looting reads (everything here except Inter-Item\n" +
-                "Delay and Closing Delay) to the optimized defaults, measured from live looting on ACE\n" +
-                "(226 corpses): Content Settle 100, Empty Corpse Wait 300, Assess Window 300,\n" +
-                "Loot Retry Timeout 1000, Corpse Open Retry 1500, Corpse Timeout 12000."),
-            Int("Inter-Item Delay", s => s.LootInterItemDelayMs, (s, v) => s.LootInterItemDelayMs = v, 0, 5000, 25),
-            Int("Content Settle", s => s.LootContentSettleMs, (s, v) => s.LootContentSettleMs = v, 0, 5000, 25,
-                "Wait after an open for the container's items. Only used when the items\naren't already known; on ACE they always were. Optimized default: 100."),
-            Int("Empty Corpse Wait", s => s.LootEmptyCorpseMs, (s, v) => s.LootEmptyCorpseMs = v, 0, 5000, 25,
-                "Wait for a corpse's contents before probing it or calling it empty. Optimized default: 300."),
-            Int("Closing Delay", s => s.LootClosingDelayMs, (s, v) => s.LootClosingDelayMs = v, 0, 5000, 25),
-            Int("Assess Window", s => s.LootAssessWindowMs, (s, v) => s.LootAssessWindowMs = v, 0, 5000, 25,
-                "Hold items for their appraisal. Measured replies: 127 ms typical,\n256 ms at the 95th percentile, 350 ms at most. Optimized default: 300."),
-            Int("Loot Retry Timeout", s => s.LootRetryTimeoutMs, (s, v) => s.LootRetryTimeoutMs = v, 0, 10000, 100,
-                "Wait, once the character is still, before resending a pickup that hasn't\nlanded. Too short resends pickups the server is still doing. Optimized default: 1000."),
-            Int("Corpse Open Retry", s => s.LootOpenRetryMs, (s, v) => s.LootOpenRetryMs = v, 0, 10000, 100,
-                "Wait before sending another open to a corpse that hasn't opened. Optimized default: 1500."),
-            Int("Corpse Timeout", s => s.LootCorpseTimeoutMs, (s, v) => s.LootCorpseTimeoutMs = v, 0, 60000, 500,
-                "Give up on a claimed corpse after this long. The clock stops during combat\nand buffing. Optimized default: 12000."),
-            Spacer(),
-            Section("Salvage Timers (ms) - First / Fast"),
-            Int("Open (First)", s => s.SalvageOpenDelayFirstMs, (s, v) => s.SalvageOpenDelayFirstMs = v, 0, 5000, 50),
-            Int("Open (Fast)", s => s.SalvageOpenDelayFastMs, (s, v) => s.SalvageOpenDelayFastMs = v, 0, 2000, 25),
-            Int("Add Item (First)", s => s.SalvageAddDelayFirstMs, (s, v) => s.SalvageAddDelayFirstMs = v, 0, 5000, 50),
-            Int("Add Item (Fast)", s => s.SalvageAddDelayFastMs, (s, v) => s.SalvageAddDelayFastMs = v, 0, 2000, 25),
-            Int("Salvage Click", s => s.SalvageSalvageDelayMs, (s, v) => s.SalvageSalvageDelayMs = v, 0, 2000, 25),
-            Int("Result (First)", s => s.SalvageResultDelayFirstMs, (s, v) => s.SalvageResultDelayFirstMs = v, 0, 5000, 50),
-            Int("Result (Fast)", s => s.SalvageResultDelayFastMs, (s, v) => s.SalvageResultDelayFastMs = v, 0, 2000, 25),
-        }),
-
-        new("Vendoring", new[]
-        {
-            Section("AutoVendor"),
-            Bool("Enabled", s => s.AutoVendorEnabled, (s, v) => s.AutoVendorEnabled = v,
-                "Buy and sell by a loot profile when a vendor opens (and allow /ub autovendor).\nProfile: <Vendor Name>.utl, else default.utl, in the AutoVendor folder."),
-            Bool("Test Mode (only print what it would do)", s => s.AutoVendorTestMode, (s, v) => s.AutoVendorTestMode = v,
-                "Lists what would be bought and sold without trading. Leave this on until the lists look right."),
-            Bool("Buy", s => s.AutoVendorEnableBuying, (s, v) => s.AutoVendorEnableBuying = v),
-            Bool("Sell", s => s.AutoVendorEnableSelling, (s, v) => s.AutoVendorEnableSelling = v),
-            Bool("Only Sell From Main Pack", s => s.AutoVendorOnlyFromMainPack, (s, v) => s.AutoVendorOnlyFromMainPack = v),
-            Bool("Show Merchant Info", s => s.AutoVendorShowMerchantInfo, (s, v) => s.AutoVendorShowMerchantInfo = v,
-                "Print the vendor's buy/sell rates and max value when it opens."),
-            Bool("Think When Finished", s => s.AutoVendorThink, (s, v) => s.AutoVendorThink = v,
-                "Send 'AutoVendor finished: <vendor>' (and failures) as a /tell to yourself, for metas."),
-            Spacer(),
-            Section("/ub vendor open"),
-            Int("Tries", s => s.AutoVendorTries, (s, v) => s.AutoVendorTries = v, 1, 20, 1),
-            Int("Time Between Tries (ms)", s => s.AutoVendorTriesTime, (s, v) => s.AutoVendorTriesTime = v, 500, 30000, 250),
-            Spacer(),
-            Note("Never sold: equipped, attuned, bonded, retained, tinkered, imbued, inscribed, rare, zero value, packs, or anything a Keep rule could match."),
-        }),
-
-        new("Diagnostics", new[]
-        {
-            Section("Logging & Debugging"),
-            Bool("Debug to chat", s => s.DiagDebugToChat, (s, v) => s.DiagDebugToChat = v,
-                "Echo trace lines and errors from the categories ticked below into the chat window.\nAlso: /ra debug on|off."),
-            Bool("Daily RynthAi log file", s => s.DiagFileLogAll, (s, v) => s.DiagFileLogAll = v,
-                "Mirror every RynthAi log line to rynthai_<date>.txt in the log folder (kept 7 days).\nAlso: /ra logs file on|off."),
-            Button("Log Folder", "Open", () => RynthAiCommands.ApplyRemoteCommand("logs", "open"),
-                "Open RynthAi's Logs\\Diagnostics folder in Explorer (/ra logs open)."),
-            Button("Old Log Files", "Prune", () => RynthAiCommands.ApplyRemoteCommand("logs", "prune"),
-                "Delete diagnostics files past the retention limit now (/ra logs prune)."),
-            Spacer(),
-            Section("Trace Per Category"),
-            new SettingRow(SettingKind.TraceCategories, "Categories",
-                "Ticked categories write their trace lines to Trace\\<Category>_<date>.txt (/ra trace <category> on|off)."),
-            Note("+log = the category is at Info: its trace lines also go to the normal log. The launcher's Logging page sets Off, Trace or Info."),
-            Note("Exceptions always go to exceptions_<date>.txt with full stack traces (throttled). Settings here are for this PC, not the profile."),
-            Spacer(),
-            Section("Server"),
-            new SettingRow(SettingKind.ServerPick, "Server",
-                "Which server this character counts as. Auto detects it (the connect host, the world name the server announces, RynthILT).\n"
-                + "Picking a server forces it on and every other server off, for this character; every plugin follows at once.\n"
-                + "Also: /rc server pick <id>|auto, and /rc server for the list."),
-            Note("The list is every server the engine knows: the built-in ones and those declared by the loaded server plugins. \"Settings from\" is the plugin the others ask for that server's settings."),
-        }),
-    };
-}
+/// <summary>A Settings tab. <paramref name="Group"/>: a heading the sidebar draws above this tab (the tabs below it, to the next one, are that group).</summary>
+internal sealed record SettingsTab(string Name, SettingRow[] Rows, string? Group = null);

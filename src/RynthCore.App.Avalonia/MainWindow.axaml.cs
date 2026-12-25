@@ -49,6 +49,18 @@ internal partial class MainWindow : Window
     private readonly ObservableCollection<string> _sessionItems = [];
     private readonly ObservableCollection<string> _pluginDllPaths = [];
     private readonly HashSet<int> _launchedSessionPids = [];
+    // rynth-headless.exe processes (InjectionMode.Headless): those this launcher started (until
+    // DetectQuickExits drops them), and those the last FindClientProcesses saw. They count as
+    // clients for sessions, account keys and auto-launch; acclient-only steps skip them.
+    private readonly HashSet<int> _launchedHeadlessPids = [];
+    private readonly HashSet<int> _headlessClientPids = [];
+    // Project Mattekar front doors (Mattekar.exe, InjectionMode.Mattekar): those this launcher started, and those the
+    // last FindClientProcesses found with a launch record of ours (an earlier launcher started them). Clients like
+    // rynth-headless: they count for sessions, account keys and auto-launch; acclient-only steps, the stuck-client
+    // reaper included, never see them (AcClientsOnly).
+    private readonly HashSet<int> _launchedMattekarPids = [];
+    private readonly HashSet<int> _mattekarClientPids = [];
+    private readonly Dictionary<string, DateTime> _headlessRefusalNoticeTimesUtc = new(StringComparer.OrdinalIgnoreCase);
     // Per-PID metadata for crash detection: which account this client belongs
     // to and when we launched it. Used by the auto-relaunch circuit breaker
     // to distinguish "exited normally after a long session" from "quick exit".
@@ -84,6 +96,12 @@ internal partial class MainWindow : Window
     // Last observed window rect per PID — set on first post-login observation,
     // used to detect an actual move before we commit anything to appsettings.
     private readonly Dictionary<int, (int x, int y, int w, int h)> _baselineWindowRects = [];
+    // When each client was first seen logged in: the restore waits from then for AC to reach the saved size (AcWindowPlacementRule).
+    private readonly Dictionary<int, DateTime> _windowLoginSeenUtc = [];
+    // The window size each client was last seen at and since when (the restore waits for it to hold: RestoreSettle).
+    private readonly Dictionary<int, (int w, int h, DateTime since)> _windowSizeSinceUtc = [];
+    // Per client, a new window rect and since when it has held; saved only once it held for StableFor (AcWindowPlacementRule).
+    private readonly Dictionary<int, AcWindowPlacementRule.Pending?> _windowSavePending = [];
     // Serializes prefs-swap launches so two accounts don't race on the live
     // UserPreferences.ini. Non-prefs launches don't acquire this and stay
     // parallel.
@@ -106,6 +124,8 @@ internal partial class MainWindow : Window
     private readonly Dictionary<string, DateTime> _autoLaunchAttemptTimesUtc = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTime> _autoLaunchServerDownNoticeTimesUtc = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTime> _autoLaunchNeedsPasswordNoticeTimesUtc = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, DateTime> _autoLaunchNoServerNoticeTimesUtc = new(StringComparer.OrdinalIgnoreCase);
+    private DateTime _extraArgumentsNoticeUtc = DateTime.MinValue;
     private readonly Dictionary<string, ServerAvailabilityState> _serverStatuses = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<PluginDefinition> _plugins =
     [
@@ -157,6 +177,7 @@ internal partial class MainWindow : Window
         _serverStatusTimer.Tick += async (_, _) => await RefreshServerStatusesAsync();
         _serverStatusTimer.Start();
         Closing += (_, _) => SaveWindowLayout();
+        Closed += (_, _) => _headlessWindow?.Close();
         ShowVersion();
         AppendActivity("Avalonia launcher preview ready.");
         // One-line host/runtime sidecar check (full detail in Desktop RynthCore-Launcher.log).
@@ -165,36 +186,80 @@ internal partial class MainWindow : Window
         _updateTimer.Tick += async (_, _) => await CheckForUpdatesAsync();
         _updateTimer.Start();
         _ = CheckForUpdatesAsync();
-        // Keep Updates + Launch Targets reachable: a bad * row under this scroll used to
-        // leave Offset stuck with those cards clipped above the viewport.
-        MainTabs.SelectionChanged += (_, _) =>
-        {
-            if (MainTabs.SelectedIndex == 0)
-                ResetLauncherScrollToTop();
-        };
+        WireLauncherScroll();
         Opened += async (_, _) =>
         {
-            ResetLauncherScrollToTop();
             await AskAboutUsageStatsOnceAsync();
             await CleanUpDecalBridgeIfUnusedAsync(atStartup: true);
             await CheckFolderAccessAtStartupAsync();   // MainWindow.FolderAccess.cs: can the game client save?
         };
     }
 
-    /// <summary>
-    /// Scroll the Launcher tab back to the top so Updates and Launch Targets stay reachable.
-    /// </summary>
-    private void ResetLauncherScrollToTop()
+    // ── The Launcher tab keeps the player's scroll position ───────────────────
+    // Player report R-20261021-183803-97c0: scrolled down, the tab jumped back to the top. It was
+    // reset on every SelectionChanged that reached the tab control, and that event bubbles: every
+    // ComboBox and ListBox inside the tabs raised it there too, and the launch targets' character
+    // dropdowns are refilled every 2 s (RefreshLaunchTargetCharacterSelections), the server list
+    // every 15 s, the lists whenever a profile changes. Now only the tab control's own selection
+    // counts, and selecting the tab puts the player back where they were.
+    // The reset worked around an earlier layout bug (a * row in the profile cards under this
+    // scroll left Updates and Launch Targets clipped above the viewport). That is fixed in the
+    // layout itself (all-Auto rows, MaxHeight on the lists, MainWindow.axaml), the ScrollViewer
+    // clamps a restored offset to the content's current height, and the Plugins tab's update
+    // button still opens this tab at the top, where the update card is.
+    private global::Avalonia.Vector _launcherScrollOffset;
+    private bool _launcherScrollRestorePending;
+
+    private void WireLauncherScroll()
     {
-        try { LauncherScroll.Offset = new global::Avalonia.Vector(0, 0); }
-        catch { /* designer / pre-init */ }
+        // ScrollChanged bubbles too (the Launch Targets list and the profile lists scroll inside).
+        LauncherScroll.ScrollChanged += (_, e) =>
+        {
+            if (ReferenceEquals(e.Source, LauncherScroll) && MainTabs.SelectedIndex == 0 && !_launcherScrollRestorePending)
+                _launcherScrollOffset = LauncherScroll.Offset;
+        };
+        MainTabs.SelectionChanged += (_, e) =>
+        {
+            if (ReferenceEquals(e.Source, MainTabs) && MainTabs.SelectedIndex == 0)
+                KeepLauncherScroll();
+        };
+    }
+
+    /// <summary>
+    /// Puts the Launcher tab back where the player had it once layout has run: called when the tab
+    /// is selected again and before its content is refilled (lists, launch targets, update card).
+    /// Runs before input, so it never undoes the player's own scrolling.
+    /// </summary>
+    private void KeepLauncherScroll()
+    {
+        if (_launcherScrollRestorePending)
+            return;
+        _launcherScrollRestorePending = true;
+        Dispatcher.UIThread.Post(() =>
+        {
+            _launcherScrollRestorePending = false;
+            try
+            {
+                if (MainTabs.SelectedIndex == 0 && LauncherScroll.Offset != _launcherScrollOffset)
+                    LauncherScroll.Offset = _launcherScrollOffset;   // clamped to the content by the ScrollViewer
+            }
+            catch { /* window closing */ }
+        }, DispatcherPriority.Loaded);
+    }
+
+    /// <summary>The Plugins tab's "show the update card": the Launcher tab, at the top.</summary>
+    private void ShowLauncherTabAtTop()
+    {
+        _launcherScrollOffset = default;
+        MainTabs.SelectedIndex = 0;
+        KeepLauncherScroll();   // also when the tab was already showing
     }
 
     private void WireEvents()
     {
         AddServerButton.Click += async (_, _) => await AddServerAsync();
         EditServerButton.Click += async (_, _) => await EditServerAsync();
-        DeleteServerButton.Click += (_, _) => DeleteServer();
+        DeleteServerButton.Click += async (_, _) => await DeleteServerAsync();
 
         AddAccountButton.Click += async (_, _) => await AddAccountAsync();
         EditAccountButton.Click += async (_, _) => await EditAccountAsync();
@@ -202,12 +267,21 @@ internal partial class MainWindow : Window
 
         SelectAllTargetsButton.Click += (_, _) => SetAllLaunchTargets(true);
         ClearTargetsButton.Click += (_, _) => SetAllLaunchTargets(false);
+        ShowAllTargetsButton.Click += (_, _) =>
+        {
+            _settings.LaunchTargetsShowAll = !_settings.LaunchTargetsShowAll;
+            ApplyLaunchTargetsShowAll();
+            SaveSettings();
+        };
         MarkSelectedTargetButton.Click += (_, _) => AddPrimaryAccountToLaunchTargets();
         LaunchPrimaryButton.Click += async (_, _) => await LaunchPrimaryAsync();
         LaunchCheckedTargetsButton.Click += async (_, _) => await LaunchCheckedTargetsAsync();
         HeaderLaunchButton.Click += async (_, _) => await LaunchCheckedTargetsAsync();
         AutoLaunchHeaderCheckBox.IsCheckedChanged += (_, _) => SaveAutoLaunchPreference();
         SavePathsButton.Click += (_, _) => SaveRuntimePaths();
+        StopHeadlessButton.Click += (_, _) => StopHeadlessClients();
+        ShowHeadlessWindowButton.Click += (_, _) => ShowHeadlessWindow();
+        SessionsHeadlessButton.Click += (_, _) => ShowHeadlessWindow();
         SaveBehaviorButton.Click += (_, _) => SaveLaunchBehavior();
         InjectRunningAcButton.Click += async (_, _) => await InjectRunningAcAsync();
         RefreshSessionsButton.Click += (_, _) => RefreshSessionState();
@@ -215,16 +289,24 @@ internal partial class MainWindow : Window
         CheckDecalBridgeButton.Click += async (_, _) => await CheckDecalBridgeAsync();
         RepairDecalButton.Click += async (_, _) => await RepairDecalAsync();
         FixFolderPermissionsButton.Click += async (_, _) => await FixFolderPermissionsAsync();
+        ImportVTankFilesButton.Click += async (_, _) => await ImportVTankFilesAsync();
         AddPluginDllButton.Click += async (_, _) => await AddPluginDllAsync();
         CheckUpdatesButton.Click += async (_, _) => await CheckForUpdatesAsync();
+        RollbackButton.Click += async (_, _) => await RollBackAsync();
         UpdateCardActionButton.Click += async (_, _) => await OnUpdateCardActionAsync();
         CancelDownloadButton.Click += (_, _) => CancelDownload();
         UpdateCardNewPluginsButton.Click += (_, _) => ShowAvailablePlugins();
-        ShowUpdateCardButton.Click += (_, _) => MainTabs.SelectedIndex = 0;
+        ShowUpdateCardButton.Click += (_, _) => ShowLauncherTabAtTop();
         AutoUpdatePluginsCheckBox.IsChecked = _settings.AutoUpdatePlugins;
         AutoUpdatePluginsCheckBox.IsCheckedChanged += (_, _) =>
         {
             _settings.AutoUpdatePlugins = AutoUpdatePluginsCheckBox.IsChecked == true;
+            SaveSettings();
+        };
+        AutoUpdateNavDataCheckBox.IsChecked = _settings.AutoUpdateNavData;
+        AutoUpdateNavDataCheckBox.IsCheckedChanged += (_, _) =>
+        {
+            _settings.AutoUpdateNavData = AutoUpdateNavDataCheckBox.IsChecked == true;
             SaveSettings();
         };
         UsageStatsWhatText.Text = UsageStatsDialog.WhatIsSent;
@@ -336,16 +418,29 @@ internal partial class MainWindow : Window
             ? _settings.EnginePath
             : _injector.TryResolveEnginePath(null) ?? string.Empty;
         LaunchArgumentsTextBox.Text = _settings.LaunchArguments;
+        HeadlessExePathTextBox.Text = _settings.HeadlessExePath;
+        HeadlessPluginPathsTextBox.Text = string.Join(Environment.NewLine, _settings.HeadlessPluginPaths ?? []);
+        // A whole-line override saved by an older launcher (with -a/-v/-h) would now ride along
+        // on every account: launches refuse it, so say so up front.
+        if (AcLaunchArgumentBuilder.ExtraArgumentsProblem(_settings.LaunchArguments, out _) is string extraProblem)
+        {
+            try { AppendActivity($"Runtime > Extra Launch Arguments: {extraProblem} Launches are blocked until it is fixed."); } catch { }
+        }
 
         AllowMultipleClientsCheckBox.IsChecked = _settings.AllowMultipleClients;
         SkipIntroVideosCheckBox.IsChecked = _settings.SkipIntroVideos;
         SkipLoginLogosCheckBox.IsChecked = _settings.SkipLoginLogos;
+        EnableDxvkCheckBox.IsChecked = _settings.EnableDxvk;
+        RefreshDxvkCacheStatus();
+        EnableDxvkCheckBox.IsCheckedChanged += OnEnableDxvkChanged;
+        FetchDxvkButton.Click += async (_, _) => await FetchDxvkAsync();
         AutoLaunchHeaderCheckBox.IsChecked = _settings.AutoLaunch;
         AutoInjectAfterLaunchCheckBox.IsChecked = _settings.AutoInjectAfterLaunch;
         WatchForAcStartCheckBox.IsChecked = _settings.WatchForAcStart;
         InjectAllRunningAcCheckBox.IsChecked = _settings.InjectAllRunningClients;
         SetLoggingLevelSelection(_settings.LoggingLevel);
         OverrideWindowTitleCheckBox.IsChecked = _settings.OverrideWindowTitle;
+        FixPaletteLeakCheckBox.IsChecked = _settings.FixPaletteLeak;
         LaunchStaggerMsBox.Value = _settings.LaunchStaggerMs;
         CrashRelaunchLimitBox.Value = _settings.CrashRelaunchLimitInWindow;
         CrashRelaunchWindowBox.Value = _settings.CrashRelaunchWindowMinutes;
@@ -355,8 +450,9 @@ internal partial class MainWindow : Window
         // Engine flags live in %APPDATA%\RynthCore\engine.json, not the
         // launcher's own settings. The engine reads them on init; the launcher
         // just provides a UI window into the same file.
-        EnableDcompOverlayCheckBox.IsChecked = EngineJsonStore.GetBool("EnableDcompOverlay") ?? false;
-        EnableDcompOverlayCheckBox.IsCheckedChanged += OnEnableDcompOverlayChanged;
+        // (No "Use DComp overlay" box any more: the DComp overlay is an Avalonia app, and the
+        // shipped CoreCLR engine runs without Avalonia (EngineSettings.EnableAvaloniaOverlay is
+        // always false there), so EnableDcompOverlay changed nothing. A saved key is left alone.)
         // The engine treats a missing key as true.
         EnableImGuiBackendCheckBox.IsChecked = EngineJsonStore.GetBool("EnableImGuiBackend") ?? true;
         EnableImGuiBackendCheckBox.IsCheckedChanged += OnEnableImGuiBackendChanged;
@@ -373,20 +469,6 @@ internal partial class MainWindow : Window
         catch (Exception ex)
         {
             AppendActivity($"Failed to save EnableImGuiBackend to engine.json: {ex.Message}");
-        }
-    }
-
-    private void OnEnableDcompOverlayChanged(object? sender, global::Avalonia.Interactivity.RoutedEventArgs e)
-    {
-        bool value = EnableDcompOverlayCheckBox.IsChecked == true;
-        try
-        {
-            EngineJsonStore.SetBool("EnableDcompOverlay", value);
-            AppendActivity($"Engine setting saved: EnableDcompOverlay={value}. Takes effect on next AC client launch.");
-        }
-        catch (Exception ex)
-        {
-            AppendActivity($"Failed to save EnableDcompOverlay to engine.json: {ex.Message}");
         }
     }
 
@@ -674,6 +756,7 @@ internal partial class MainWindow : Window
 
     private void RefreshLists()
     {
+        KeepLauncherScroll();
         _suppressPrimarySelectionChanged = true;
         try
         {
@@ -693,9 +776,19 @@ internal partial class MainWindow : Window
 
     private void RefreshSummary()
     {
-        LaunchServerProfile? server = GetSelectedServer();
         LaunchAccountProfile? account = GetSelectedAccount();
+        // The preview shows what a launch does: the account on its own server, not on the one
+        // selected in the server list (the launch never uses that one for it).
+        LaunchServerProfile? server = account != null ? ResolveServerForAccount(account) : null;
         int checkedTargets = _settings.CheckedLaunchAccountProfileIds?.Count ?? 0;
+        if (account != null && server == null)
+        {
+            string noServer = $"{account.DisplayName}: {AccountServerRules.NoServerMessage(account, _settings.ServerProfiles.Count > 0)}";
+            SummaryText.Text = noServer;
+            LaunchProfileStatusText.Text = noServer;
+            LaunchPreviewText.Text = noServer;
+            return;
+        }
         if (server == null || account == null)
         {
             SummaryText.Text = checkedTargets == 0
@@ -774,13 +867,24 @@ internal partial class MainWindow : Window
         await RefreshServerStatusesAsync();
     }
 
-    private void DeleteServer()
+    private async Task DeleteServerAsync()
     {
         int index = ServerProfilesList.SelectedIndex;
         if (index < 0 || index >= _settings.ServerProfiles.Count)
             return;
 
-        string removedServerId = _settings.ServerProfiles[index].Id;
+        // Refused while accounts log on to it: they are never moved to another server (their
+        // passwords belong to this one). AccountServerRules says why refusing beats clearing.
+        LaunchServerProfile toRemove = _settings.ServerProfiles[index];
+        if (AccountServerRules.DeleteBlocker(toRemove, _settings.AccountProfiles) is string blocker)
+        {
+            AppendActivity($"Server not deleted: {toRemove.DisplayName} still has " +
+                $"{AccountServerRules.AccountsOn(toRemove, _settings.AccountProfiles).Count} account(s). Move or delete them first.");
+            await DecalBridgeDialog.InfoAsync(this, "Server still in use", blocker);
+            return;
+        }
+
+        string removedServerId = toRemove.Id;
         bool removedSelected = string.Equals(removedServerId, _settings.SelectedServerProfileId, StringComparison.OrdinalIgnoreCase);
         _settings.ServerProfiles.RemoveAt(index);
         if (removedSelected)
@@ -790,7 +894,7 @@ internal partial class MainWindow : Window
         RefreshLists();
         ServerProfilesList.SelectedIndex = Math.Min(index, _settings.ServerProfiles.Count - 1);
         RefreshSummary();
-        AppendActivity($"Server removed: {index + 1}");
+        AppendActivity($"Server removed: {toRemove.DisplayName}");
     }
 
     private async System.Threading.Tasks.Task AddAccountAsync()
@@ -971,8 +1075,25 @@ internal partial class MainWindow : Window
         return sb.ToString();
     }
 
+    /// <summary>The Launch Targets box's height when Show all is off (about ten rows).</summary>
+    private const double LaunchTargetsBoxHeight = 240;
+
+    /// <summary>
+    /// Show all: the box grows to fit every target and the Launcher tab's own scroll takes over;
+    /// off, it is the short box that scrolls inside (a 2026-12-18 ask: 15+ targets meant scrolling
+    /// all the time). The button says what a click does, with the count when targets are hidden.
+    /// </summary>
+    private void ApplyLaunchTargetsShowAll()
+    {
+        bool all = _settings.LaunchTargetsShowAll;
+        LaunchTargetsScroll.MaxHeight = all ? double.PositiveInfinity : LaunchTargetsBoxHeight;
+        int count = LaunchTargetsPanel.Children.Count;
+        ShowAllTargetsButton.Content = all ? "Show less" : count > 0 ? $"Show all ({count})" : "Show all";
+    }
+
     private void RefreshLaunchTargets()
     {
+        KeepLauncherScroll();
         LaunchTargetsPanel.Children.Clear();
         _launchTargetStatusTexts.Clear();
         _launchTargetChecks.Clear();
@@ -986,13 +1107,10 @@ internal partial class MainWindow : Window
         {
             LaunchAccountProfile account = _settings.AccountProfiles[accountIndex];
 
-            // Try to find the associated server, or fallback to the first one if not set or invalid
-            LaunchServerProfile? server = _settings.ServerProfiles.FirstOrDefault(s => s.Id == account.ServerId);
-            if (server == null && _settings.ServerProfiles.Count > 0)
-            {
-                server = _settings.ServerProfiles.FirstOrDefault();
-                account.ServerId = server?.Id ?? string.Empty;
-            }
+            // The account's own server only. An account whose server is missing used to be bound
+            // to the first server here (and saved), which sent its password to that server on
+            // the next launch; now it shows "No Server" and can't launch (AccountServerRules).
+            LaunchServerProfile? server = ResolveServerForAccount(account);
 
             var container = new Grid
             {
@@ -1100,6 +1218,7 @@ internal partial class MainWindow : Window
         if (characterNamesChanged)
             SaveSettings();
 
+        ApplyLaunchTargetsShowAll();
         UpdateLaunchTargetStatuses();
     }
 
@@ -1118,7 +1237,7 @@ internal partial class MainWindow : Window
 
         button.Click += async (_, _) =>
         {
-            LaunchServerProfile? server = _settings.ServerProfiles.FirstOrDefault(s => s.Id == account.ServerId);
+            LaunchServerProfile? server = ResolveServerForAccount(account);
             var dialog = new LoginCommandsDialog(account, server);
             await dialog.ShowDialog(this);
             if (dialog.ChangesSaved)
@@ -1166,20 +1285,50 @@ internal partial class MainWindow : Window
             "set the account back to RynthCore or Decal: once no account uses it, the launcher takes the " +
             "bridge out of Decal's list again (uninstalling RynthCore does too).");
 
+        var headlessItem = new ComboBoxItem { Content = "Headless (experimental)", Tag = InjectionMode.Headless };
+        global::Avalonia.Controls.ToolTip.SetTip(headlessItem,
+            "EXPERIMENTAL. No game window: the launcher starts rynth-headless.exe, RynthCore's own headless " +
+            "client, for this account. ACE servers only (not GDLE). " +
+            "Plugins: the 64-bit ones listed under Runtime > Headless client; with that list empty, the RynthAi " +
+            "that comes with RynthCore. The plugins in the Plugins tab and Decal don't run in it, and nothing is drawn: " +
+            "give RynthAi its orders with the account's on-login commands (for example /ra start). " +
+            "It logs in, runs the plugins and shows in the launcher like any other client; closing it from the launcher logs the character out first.");
+
         dropdown.Items.Add(rynthItem);
         dropdown.Items.Add(decalItem);
         dropdown.Items.Add(bridgeItem);
+        var mattekarItem = new ComboBoxItem { Content = "Project Mattekar (experimental)", Tag = InjectionMode.Mattekar };
+        global::Avalonia.Controls.ToolTip.SetTip(mattekarItem,
+            "EXPERIMENTAL. Starts Project Mattekar instead of acclient.exe, logged in to this account, and straight into " +
+            "the account's character when one is set (otherwise it stops at character select). Rynth runs in it through " +
+            "RynthHost, which the launcher starts first: turn on \"Load RynthCore plugins\" in Mattekar's lobby once. " +
+            "No Decal and no RynthCore engine in it, and the Extra Launch Arguments aren't passed. " +
+            "Needs Project Mattekar installed for this Windows user.");
+
+        dropdown.Items.Add(headlessItem);
+        dropdown.Items.Add(mattekarItem);
+        var plainItem = new ComboBoxItem { Content = "None (plain client)", Tag = InjectionMode.PlainClient };
+        global::Avalonia.Controls.ToolTip.SetTip(plainItem,
+            "Starts the base AC client with nothing injected: no RynthCore and no Decal. It uses the same AC client path " +
+            "and login arguments as RynthCore mode, and starts the same whether or not Auto-inject after launch is on. " +
+            "RynthCore plugins, hotkeys and panels won't be there. " +
+            "It shows as running in the launcher, so the account can't be launched twice.");
+        dropdown.Items.Add(plainItem);
 
         // If the account is set to a Decal mode but Decal isn't installed, fall back to
         // RynthCore in the UI so the user can't accidentally launch into a
         // disabled mode. We don't mutate the saved profile until they click.
-        InjectionMode effectiveMode = (account.InjectionMode != InjectionMode.RynthCore && !decalAvailable)
+        // Headless needs no Decal, so it stays as it is.
+        InjectionMode effectiveMode = ((account.InjectionMode is InjectionMode.Decal or InjectionMode.DecalBridge) && !decalAvailable)
             ? InjectionMode.RynthCore
             : account.InjectionMode;
         dropdown.SelectedItem = effectiveMode switch
         {
             InjectionMode.Decal => decalItem,
             InjectionMode.DecalBridge => bridgeItem,
+            InjectionMode.Headless => headlessItem,
+            InjectionMode.Mattekar => mattekarItem,
+            InjectionMode.PlainClient => plainItem,
             _ => rynthItem,
         };
 
@@ -1195,6 +1344,15 @@ internal partial class MainWindow : Window
                 AppendActivity(mode == InjectionMode.DecalBridge
                     ? $"{account.DisplayName}: injection method set to Decal + RynthCore (experimental). " +
                       "Adding the RynthCore Decal bridge to Decal's filter list for all users (once; Windows may ask for administrator permission)."
+                    : mode == InjectionMode.Headless
+                    ? $"{account.DisplayName}: injection method set to Headless (experimental): launches start rynth-headless.exe " +
+                      "with the plugins under Runtime > Headless client (none listed = the RynthAi that comes with RynthCore). ACE servers only, no game window."
+                    : mode == InjectionMode.Mattekar
+                    ? $"{account.DisplayName}: injection method set to Project Mattekar (experimental): launches start Mattekar logged in to this account" +
+                      (string.IsNullOrWhiteSpace(account.CharacterName) ? " (no character set: it stops at character select)." : $", entering {account.CharacterName}.") +
+                      (MattekarLaunch.FindFrontDoor() == null ? " " + MattekarLaunch.NotInstalledMessage : string.Empty)
+                    : mode == InjectionMode.PlainClient
+                    ? $"{account.DisplayName}: injection method set to None (plain client): launches start acclient.exe with nothing injected (no RynthCore, no Decal)."
                     : $"{account.DisplayName}: injection method set to {mode}.");
                 if (mode == InjectionMode.DecalBridge)
                     _ = EnableDecalBridgeAsync();
@@ -1524,11 +1682,15 @@ internal partial class MainWindow : Window
             return;
         }
 
-        // Ensure the account is associated with the currently selected server if it doesn't have one
+        // An account that never had a server (added before any server existed) takes the one
+        // selected beside it, at the player's click and said in Activity. An account that names
+        // a server, even a deleted one, is never changed here (AccountServerRules).
         LaunchServerProfile? selectedServer = GetSelectedServer();
-        if (selectedServer != null && string.IsNullOrEmpty(account.ServerId))
+        if (selectedServer != null && string.IsNullOrWhiteSpace(account.ServerId))
         {
             account.ServerId = selectedServer.Id;
+            SaveSettings();
+            AppendActivity($"{account.DisplayName} had no server; it now logs on to {selectedServer.DisplayName}.");
         }
 
         _settings.CheckedLaunchAccountProfileIds ??= [];
@@ -1550,10 +1712,99 @@ internal partial class MainWindow : Window
         _settings.AcClientPath = AcClientPathTextBox.Text?.Trim() ?? string.Empty;
         _settings.EnginePath = EnginePathTextBox.Text?.Trim() ?? string.Empty;
         _settings.LaunchArguments = LaunchArgumentsTextBox.Text?.Trim() ?? string.Empty;
+        _settings.HeadlessExePath = HeadlessExePathTextBox.Text?.Trim() ?? string.Empty;
+        _settings.HeadlessPluginPaths = ReadHeadlessPluginPathsBox();
         SaveSettings();
         RefreshSummary();
         if (appendActivity)
+        {
             AppendActivity("Runtime paths saved.");
+            if (AcLaunchArgumentBuilder.ExtraArgumentsProblem(_settings.LaunchArguments, out _) is string extraProblem)
+                AppendActivity($"Launches are blocked until this is fixed: {extraProblem}");
+        }
+    }
+
+    private bool _dxvkUiUpdating;
+
+    private void RefreshDxvkCacheStatus()
+    {
+        if (DxvkCacheStatusText == null)
+            return;
+        DxvkCacheStatusText.Text = DxvkPackageService.Default.DescribeCache().Text;
+    }
+
+    /// <summary>Enable ticked or cleared. Ticking with no verified cached copy is the one place besides the
+    /// Fetch button that downloads (an explicit user action, pinned release only); a launch never does.</summary>
+    private async void OnEnableDxvkChanged(object? sender, global::Avalonia.Interactivity.RoutedEventArgs e)
+    {
+        if (_dxvkUiUpdating)
+            return;
+        bool enable = EnableDxvkCheckBox.IsChecked == true;
+        string acPath = AcClientPathTextBox.Text?.Trim() ?? _settings.AcClientPath;
+        try
+        {
+            if (enable && !DxvkPackageService.Default.IsCacheValid)
+            {
+                AppendActivity($"DXVK enabled - no verified copy yet, fetching the pinned DXVK {DxvkPackageService.Pinned.Version} from github.com...");
+                DxvkFetchResult fetched = await RunDxvkFetchAsync();
+                if (!fetched.Success)
+                {
+                    // Nothing was installed: don't leave the box ticked on a setting that cannot work.
+                    _dxvkUiUpdating = true;
+                    EnableDxvkCheckBox.IsChecked = false;
+                    _dxvkUiUpdating = false;
+                    _settings.EnableDxvk = false;
+                    SaveSettings();
+                    return;
+                }
+            }
+
+            _settings.EnableDxvk = enable;
+            SaveSettings();
+            DxvkPackageService.Default.ApplyToClient(acPath, enable, AppendActivity);
+            RefreshDxvkCacheStatus();
+            AppendActivity(enable
+                ? "DXVK on - relaunch AC clients to load the drop-in d3d9.dll."
+                : "DXVK off - relaunch AC clients to return to the system d3d9.");
+        }
+        catch (Exception ex)
+        {
+            AppendActivity($"DXVK: {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    private async Task FetchDxvkAsync()
+    {
+        try
+        {
+            AppendActivity($"Fetching the pinned DXVK {DxvkPackageService.Pinned.Version} from github.com...");
+            DxvkFetchResult result = await RunDxvkFetchAsync();
+            if (result.Success && EnableDxvkCheckBox.IsChecked == true)
+            {
+                string acPath = AcClientPathTextBox.Text?.Trim() ?? _settings.AcClientPath;
+                DxvkPackageService.Default.ApplyToClient(acPath, enable: true, AppendActivity);
+                AppendActivity("DXVK applied to the current AC client path (relaunch clients).");
+            }
+        }
+        catch (Exception ex)
+        {
+            AppendActivity($"DXVK fetch failed: {ex.Message}");
+        }
+    }
+
+    private async Task<DxvkFetchResult> RunDxvkFetchAsync()
+    {
+        FetchDxvkButton.IsEnabled = false;
+        try
+        {
+            DxvkFetchResult result = await DxvkPackageService.Default.FetchAsync(new Progress<string>(AppendActivity));
+            RefreshDxvkCacheStatus();
+            return result;
+        }
+        finally
+        {
+            FetchDxvkButton.IsEnabled = true;
+        }
     }
 
     private void SaveLaunchBehavior(bool appendActivity = true)
@@ -1561,12 +1812,14 @@ internal partial class MainWindow : Window
         _settings.AllowMultipleClients = AllowMultipleClientsCheckBox.IsChecked == true;
         _settings.SkipIntroVideos = SkipIntroVideosCheckBox.IsChecked == true;
         _settings.SkipLoginLogos = SkipLoginLogosCheckBox.IsChecked == true;
+        _settings.EnableDxvk = EnableDxvkCheckBox.IsChecked == true;
         _settings.AutoLaunch = AutoLaunchHeaderCheckBox.IsChecked == true;
         _settings.AutoInjectAfterLaunch = AutoInjectAfterLaunchCheckBox.IsChecked == true;
         _settings.WatchForAcStart = WatchForAcStartCheckBox.IsChecked == true;
         _settings.InjectAllRunningClients = InjectAllRunningAcCheckBox.IsChecked == true;
         _settings.LoggingLevel = GetSelectedLoggingLevel();
         _settings.OverrideWindowTitle = OverrideWindowTitleCheckBox.IsChecked == true;
+        _settings.FixPaletteLeak = FixPaletteLeakCheckBox.IsChecked == true;
         if (LaunchStaggerMsBox.Value is decimal staggerMs)
             _settings.LaunchStaggerMs = (int)staggerMs;
         if (CrashRelaunchLimitBox.Value is decimal crashLimit)
@@ -1644,91 +1897,171 @@ internal partial class MainWindow : Window
         if (_operationBusy)
             return;
 
+        // Headless accounts start rynth-headless.exe (LaunchOneHeadlessAsync), not acclient.exe:
+        // the client checks below (client and engine paths, Extra Launch Arguments, the engine
+        // plugin, Decal, the Decal bridge) are about the other accounts only. When they fail in
+        // a batch with Headless accounts, the Headless accounts still launch.
+        // Project Mattekar accounts (LaunchOneMattekarAsync) are spared the same way.
+        List<LaunchAccountProfile> headlessAccounts = accountsToLaunch.Where(a => a.InjectionMode == InjectionMode.Headless).ToList();
+        List<LaunchAccountProfile> mattekarAccounts = accountsToLaunch.Where(a => a.InjectionMode == InjectionMode.Mattekar).ToList();
+        List<LaunchAccountProfile> clientAccounts = accountsToLaunch.Where(a => RunsAcClient(a.InjectionMode)).ToList();
+
         string acPath = AcClientPathTextBox.Text?.Trim() ?? string.Empty;
-        if (string.IsNullOrWhiteSpace(acPath) || !File.Exists(acPath))
-        {
-            AppendActivity("Launch blocked: AC client path is missing or invalid.");
-            return;
-        }
-
-        string enginePath = EnginePathTextBox.Text?.Trim() ?? string.Empty;
-        if (string.IsNullOrWhiteSpace(enginePath))
-            enginePath = _injector.TryResolveEnginePath(null) ?? string.Empty;
-
-        if (string.IsNullOrWhiteSpace(enginePath))
-        {
-            AppendActivity("Launch blocked: engine path is missing and no default engine DLL could be resolved.");
-            return;
-        }
-
-        string overrideArguments = isAutomaticLaunch ? string.Empty : LaunchArgumentsTextBox.Text?.Trim() ?? string.Empty;
-        if (!string.IsNullOrWhiteSpace(overrideArguments) && accountsToLaunch.Count > 1)
-        {
-            AppendActivity("Launch blocked: manual launch arguments can only be used with one account at a time.");
-            return;
-        }
-
+        string enginePath = string.Empty;
+        string extraArguments = string.Empty;
         bool shouldInject = AutoInjectAfterLaunchCheckBox.IsChecked == true;
+        string? decalInjectPath = null;
 
-        // Engine plugin must be selected when at least one chosen account is
-        // RynthCore-mode AND auto-inject is on. Decal-mode accounts don't need
-        // it because they don't load the engine.
-        bool anyRynthCoreMode = accountsToLaunch.Any(a => a.InjectionMode is InjectionMode.RynthCore or InjectionMode.DecalBridge);
-        if (shouldInject && anyRynthCoreMode && !GetSelectedPluginIds().Contains("rynthcore-engine", StringComparer.OrdinalIgnoreCase))
+        if (clientAccounts.Count > 0)
         {
-            AppendActivity("Launch blocked: RynthCore Engine must stay selected in Runtime Loadout when auto-inject is enabled for any RynthCore-mode account.");
-            return;
-        }
+            string? clientBlock = null;   // why the acclient accounts can't launch
+            bool logClientBlock = true;
 
-        // Pre-resolve Decal Inject.dll once if any account needs it.
-        bool anyDecalMode = accountsToLaunch.Any(a => a.InjectionMode is InjectionMode.Decal or InjectionMode.DecalBridge);
-        string? decalInjectPath = anyDecalMode && shouldInject
-            ? DecalLocator.TryGetInjectDllPath()
-            : null;
-        if (shouldInject && anyDecalMode && decalInjectPath == null)
-        {
-            AppendActivity("Launch blocked: one or more accounts are set to Decal mode but Decal is not installed (HKLM\\SOFTWARE\\Decal\\Agent\\AgentPath\\Inject.dll missing).");
-            return;
-        }
+            if (string.IsNullOrWhiteSpace(acPath) || !File.Exists(acPath))
+                clientBlock = "AC client path is missing or invalid.";
 
-        // "Decal + RynthCore" accounts: make sure the Decal bridge is registered for this
-        // Windows user (idempotent; opt-in - only these accounts ever trigger it).
-        // Registered where THIS PC's AC client reads Decal's filter list, then checked: a
-        // client that wouldn't load the bridge runs the old coexistence path (no overlay, then
-        // a crash), so such a launch is blocked with the reason.
-        if (shouldInject && accountsToLaunch.Any(a => a.InjectionMode == InjectionMode.DecalBridge))
-        {
-            string decalAcPath = DecalLocator.TryGetDecalAcClientPath() ?? acPath;
-            if (!await EnsureDecalBridgeAsync(decalAcPath, interactive: !isAutomaticLaunch))
+            // A plain client needs no engine, so only the other modes ask for its path.
+            if (clientBlock == null && clientAccounts.Any(a => a.InjectionMode != InjectionMode.PlainClient))
             {
-                AppendActivity("Launch blocked: a Decal + RynthCore client would not load the Decal bridge on this PC (see the lines above, or Recovery Actions > Check Decal bridge). " +
-                    "Pick RynthCore or Decal for those accounts until it passes.");
-                return;
+                enginePath = EnginePathTextBox.Text?.Trim() ?? string.Empty;
+                if (string.IsNullOrWhiteSpace(enginePath))
+                    enginePath = _injector.TryResolveEnginePath(null) ?? string.Empty;
+                if (string.IsNullOrWhiteSpace(enginePath))
+                    clientBlock = "engine path is missing and no default engine DLL could be resolved.";
+            }
+
+            // Extra Launch Arguments go after each account's own arguments, for manual and automatic
+            // launches alike. They used to replace the whole line instead (and only manually, one
+            // account at a time); ExtraArgumentsProblem refuses what an old override would carry.
+            if (clientBlock == null &&
+                AcLaunchArgumentBuilder.ExtraArgumentsProblem(LaunchArgumentsTextBox.Text, out extraArguments) is string extraProblem)
+            {
+                clientBlock = extraProblem;
+                DateTime nowUtc = DateTime.UtcNow;
+                logClientBlock = !isAutomaticLaunch || nowUtc - _extraArgumentsNoticeUtc >= AutoLaunchNeedsPasswordLogCooldown;
+                if (logClientBlock)
+                    _extraArgumentsNoticeUtc = nowUtc;
+            }
+
+            // Engine plugin must be selected when at least one chosen account is
+            // RynthCore-mode AND auto-inject is on. Decal-mode accounts don't need
+            // it because they don't load the engine.
+            bool anyRynthCoreMode = clientAccounts.Any(a => a.InjectionMode is InjectionMode.RynthCore or InjectionMode.DecalBridge);
+            if (clientBlock == null && shouldInject && anyRynthCoreMode &&
+                !GetSelectedPluginIds().Contains("rynthcore-engine", StringComparer.OrdinalIgnoreCase))
+            {
+                clientBlock = "RynthCore Engine must stay selected in Runtime Loadout when auto-inject is enabled for any RynthCore-mode account.";
+            }
+
+            // Pre-resolve Decal Inject.dll once if any account needs it.
+            bool anyDecalMode = clientAccounts.Any(a => a.InjectionMode is InjectionMode.Decal or InjectionMode.DecalBridge);
+            if (clientBlock == null && shouldInject && anyDecalMode)
+            {
+                decalInjectPath = DecalLocator.TryGetInjectDllPath();
+                if (decalInjectPath == null)
+                    clientBlock = "one or more accounts are set to Decal mode but Decal is not installed (HKLM\\SOFTWARE\\Decal\\Agent\\AgentPath\\Inject.dll missing).";
+            }
+
+            // "Decal + RynthCore" accounts: make sure the Decal bridge is registered for this
+            // Windows user (idempotent; opt-in - only these accounts ever trigger it).
+            // Registered where THIS PC's AC client reads Decal's filter list, then checked: a
+            // client that wouldn't load the bridge runs the old coexistence path (no overlay, then
+            // a crash), so such a launch is blocked with the reason.
+            if (clientBlock == null && shouldInject && clientAccounts.Any(a => a.InjectionMode == InjectionMode.DecalBridge))
+            {
+                string decalAcPath = DecalLocator.TryGetDecalAcClientPath() ?? acPath;
+                if (!await EnsureDecalBridgeAsync(decalAcPath, interactive: !isAutomaticLaunch))
+                {
+                    clientBlock = "a Decal + RynthCore client would not load the Decal bridge on this PC (see the lines above, or Recovery Actions > Check Decal bridge). " +
+                                  "Pick RynthCore or Decal for those accounts until it passes.";
+                }
+            }
+
+            if (clientBlock != null)
+            {
+                if (logClientBlock)
+                {
+                    AppendActivity(headlessAccounts.Count + mattekarAccounts.Count > 0
+                        ? $"Launch blocked for the acclient accounts: {clientBlock} The Headless and Mattekar accounts launch anyway."
+                        : $"Launch blocked: {clientBlock}");
+                }
+                clientAccounts.Clear();
             }
         }
+
+        // rynth-headless.exe must be there (Runtime > Headless client; default <launcher>\Headless).
+        string headlessExePath = string.Empty;
+        List<string> headlessPlugins = [];
+        if (headlessAccounts.Count > 0)
+        {
+            headlessExePath = HeadlessLaunch.ResolveExePath(HeadlessExePathTextBox.Text, AppContext.BaseDirectory);
+            // An empty box = the 64-bit plugins the installer ships in Headless\plugins (RynthAi).
+            headlessPlugins = HeadlessLaunch.ResolvePluginPaths(ReadHeadlessPluginPathsBox(), AppContext.BaseDirectory);
+            if (!File.Exists(headlessExePath))
+            {
+                foreach (LaunchAccountProfile account in headlessAccounts)
+                {
+                    NoteHeadlessRefusal(account, isAutomaticLaunch,
+                        $"{HeadlessLaunch.ExeName} not found at {headlessExePath}. Set its path under Runtime > Headless client.");
+                }
+                headlessAccounts.Clear();
+            }
+
+            // Refused before the First Login dialog could ask for a password it then can't use.
+            headlessAccounts.RemoveAll(account =>
+            {
+                LaunchServerProfile? server = ResolveServerForAccount(account);
+                if (server?.Emulator != AcEmulatorKind.Gdle)
+                    return false;
+                NoteHeadlessRefusal(account, isAutomaticLaunch,
+                    $"Headless runs on ACE servers only, and {server.DisplayName} is a GDLE server. Pick RynthCore or Decal for this account.");
+                return true;
+            });
+        }
+
+        // Project Mattekar must be installed, and each account's login complete (MattekarLaunch.Problem).
+        string mattekarFrontDoor = string.Empty;
+        if (mattekarAccounts.Count > 0)
+        {
+            mattekarFrontDoor = MattekarLaunch.FindFrontDoor() ?? string.Empty;
+            mattekarAccounts.RemoveAll(account =>
+            {
+                LaunchServerProfile? server = ResolveServerForAccount(account);
+                string? problem = mattekarFrontDoor.Length == 0 ? MattekarLaunch.NotInstalledMessage
+                    : server == null ? AccountServerRules.NoServerMessage(account, _settings.ServerProfiles.Count > 0)
+                    : AcLaunchArgumentBuilder.NeedsPassword(account) ? null   // the First Login dialog below asks for it
+                    : MattekarLaunch.Problem(server, account);
+                if (problem == null)
+                    return false;
+                NoteModeRefusal(account, isAutomaticLaunch, problem, "Mattekar");
+                return true;
+            });
+        }
+
+        if (clientAccounts.Count + headlessAccounts.Count + mattekarAccounts.Count == 0)
+            return;
+        if (clientAccounts.Count + headlessAccounts.Count + mattekarAccounts.Count < accountsToLaunch.Count)
+            accountsToLaunch = accountsToLaunch.Where(a => clientAccounts.Contains(a) || headlessAccounts.Contains(a) || mattekarAccounts.Contains(a)).ToList();
 
         // No usable password: the client would refuse to start ("You can only run the game from
         // the launcher program") and exit within seconds. A manual launch asks for it (and the
         // account) in the First Login dialog; an automatic one skips the account.
-        if (string.IsNullOrWhiteSpace(overrideArguments))
+        var ready = new List<LaunchAccountProfile>(accountsToLaunch.Count);
+        foreach (LaunchAccountProfile account in accountsToLaunch)
         {
-            var ready = new List<LaunchAccountProfile>(accountsToLaunch.Count);
-            foreach (LaunchAccountProfile account in accountsToLaunch)
-            {
-                if (!AcLaunchArgumentBuilder.NeedsPassword(account))
-                    ready.Add(account);
-                else if (isAutomaticLaunch)
-                    AppendActivity($"Auto launch skipped for {account.DisplayName}: {AcLaunchArgumentBuilder.MissingPasswordMessage(account.AccountName)}");
-                else if (await PromptFirstLoginAsync(account))
-                    ready.Add(account);
-                else
-                    AppendActivity($"Launch cancelled for {account.DisplayName}: no password entered.");
-            }
-
-            if (ready.Count == 0)
-                return;
-            accountsToLaunch = ready;
+            if (!AcLaunchArgumentBuilder.NeedsPassword(account))
+                ready.Add(account);
+            else if (isAutomaticLaunch)
+                AppendActivity($"Auto launch skipped for {account.DisplayName}: {AcLaunchArgumentBuilder.MissingPasswordMessage(account.AccountName)}");
+            else if (await PromptFirstLoginAsync(account))
+                ready.Add(account);
+            else
+                AppendActivity($"Launch cancelled for {account.DisplayName}: no password entered.");
         }
+
+        if (ready.Count == 0)
+            return;
+        accountsToLaunch = ready;
 
         SaveRuntimePaths(appendActivity: !isAutomaticLaunch);
         SaveLaunchBehavior(appendActivity: !isAutomaticLaunch);
@@ -1743,7 +2076,11 @@ internal partial class MainWindow : Window
         try
         {
             SetOperationState(true);
-            _launchSettings.Apply(acPath, _settings.AllowMultipleClients, _settings.SkipIntroVideos, AppendActivity);
+            // acclient's own settings (multiple clients, intro videos, the opt-in DXVK d3d9.dll);
+            // nothing a Headless or Mattekar launch reads.
+            if (accountsToLaunch.Any(a => RunsAcClient(a.InjectionMode)))
+                _launchSettings.Apply(acPath, _settings.AllowMultipleClients, _settings.SkipIntroVideos,
+                    _settings.EnableDxvk, AppendActivity);
             AppendActivity($"Preparing {launchLabel}.");
             HashSet<string> activeAccountKeys = GetActiveAccountKeys();
 
@@ -1769,11 +2106,30 @@ internal partial class MainWindow : Window
             var prepared = new List<(LaunchAccountProfile Account, string Args, string Summary, LaunchContextRecord Context)>();
             foreach (LaunchAccountProfile account in accountsToLaunch)
             {
-                if (!TryGetLaunchArgumentsForAccount(
+                bool headless = account.InjectionMode == InjectionMode.Headless;
+                string launchArguments = string.Empty;
+                string launchSummary;
+                if (headless)
+                {
+                    // No acclient command line (it would carry the password): rynth-headless reads
+                    // the password itself, by profile id (HeadlessLaunch).
+                    if (HeadlessLaunchProblem(account) is string headlessProblem)
+                    {
+                        NoteHeadlessRefusal(account, isAutomaticLaunch, headlessProblem);
+                        continue;
+                    }
+                    launchSummary = _launchArgumentBuilder.Describe(ResolveServerForAccount(account)!, account) + " (headless)";
+                }
+                else if (account.InjectionMode == InjectionMode.Mattekar)
+                {
+                    // Its arguments carry the password: built at launch (LaunchOneMattekarAsync), not here.
+                    launchSummary = _launchArgumentBuilder.Describe(ResolveServerForAccount(account)!, account) + " (Mattekar)";
+                }
+                else if (!TryGetLaunchArgumentsForAccount(
                     account,
-                    allowArgumentOverride: !isAutomaticLaunch,
-                    out string launchArguments,
-                    out string launchSummary,
+                    extraArguments,
+                    out launchArguments,
+                    out launchSummary,
                     out string error))
                 {
                     AppendActivity($"Launch blocked for {account.DisplayName}: {error}");
@@ -1792,7 +2148,9 @@ internal partial class MainWindow : Window
                 LaunchContextRecord launchContext = BuildLaunchContext(account, contextServer);
                 // Best-effort legacy write — last writer wins. The PID-specific
                 // writes inside the launch task are the authoritative path.
-                LaunchContextStore.WriteLegacy(launchContext);
+                // (Not for Headless, Mattekar or a plain client: only an engine inside acclient reads it.)
+                if (RunsAcClient(account.InjectionMode) && account.InjectionMode != InjectionMode.PlainClient)
+                    LaunchContextStore.WriteLegacy(launchContext);
 
                 if (!string.IsNullOrWhiteSpace(accountKey))
                     activeAccountKeys.Add(accountKey);
@@ -1812,7 +2170,23 @@ internal partial class MainWindow : Window
 
                 var p = prepared[i];
                 Task launchTask;
-                if (!shouldInject)
+                if (p.Account.InjectionMode == InjectionMode.Headless)
+                {
+                    // rynth-headless.exe whether or not auto-inject is on (there is nothing to inject).
+                    launchTask = LaunchOneHeadlessAsync(p.Account, ResolveServerForAccount(p.Account), headlessExePath,
+                        HeadlessLaunch.AcFolderFor(acPath), headlessPlugins, p.Summary, p.Context);
+                }
+                else if (p.Account.InjectionMode == InjectionMode.Mattekar)
+                {
+                    // Mattekar's front door whether or not auto-inject is on (nothing is injected).
+                    launchTask = LaunchOneMattekarAsync(p.Account, ResolveServerForAccount(p.Account), mattekarFrontDoor, p.Summary, p.Context);
+                }
+                else if (p.Account.InjectionMode == InjectionMode.PlainClient)
+                {
+                    // acclient.exe with nothing injected, whatever the auto-inject checkbox says.
+                    launchTask = LaunchOneNoInjectAsync(p.Account, acPath, p.Args, p.Summary, p.Context);
+                }
+                else if (!shouldInject)
                 {
                     launchTask = LaunchOneNoInjectAsync(p.Account, acPath, p.Args, p.Summary, p.Context);
                 }
@@ -2091,6 +2465,516 @@ internal partial class MainWindow : Window
         }
     }
 
+    // ── Headless accounts (InjectionMode.Headless) ─────────────────────────
+    // One rynth-headless.exe per account, with a run config the launcher writes
+    // (HeadlessLaunch). No acclient, so none of its steps apply: no prefs swap,
+    // window title or placement, graphics readiness, injection or heartbeat log.
+    // The process writes its own session_<pid>.json (--launcher), so the session
+    // poll sees it like any client once FindClientProcesses lists it.
+
+    /// <summary>
+    /// Starts rynth-headless.exe for <paramref name="account"/>: writes the run config
+    /// (%APPDATA%\RynthCore\headless\launch_&lt;profile id&gt;.json, no password in it), starts
+    /// the process without a window, writes its launch context and pending session record, and
+    /// tracks the pid like the other launch paths (exit watch, quick-exit crash accounting).
+    /// </summary>
+    private async Task LaunchOneHeadlessAsync(
+        LaunchAccountProfile account,
+        LaunchServerProfile? server,
+        string exePath,
+        string? acFolder,
+        IReadOnlyList<string> plugins,
+        string launchSummary,
+        LaunchContextRecord launchContext)
+    {
+        string accountKey = BuildAccountKey(launchContext.AccountName, launchContext.ServerName);
+        LauncherDiag.Info($"LaunchOneHeadless ENTRY account='{launchContext.AccountName}' exe='{exePath}' plugins={plugins.Count} sessionPids={_launchedSessionPids.Count} pidInfo={_launchedPidInfo.Count}");
+        if (server == null)
+        {
+            AppendActivity($"Launch blocked for {account.DisplayName}: {AccountServerRules.NoServerMessage(account, _settings.ServerProfiles.Count > 0)}");
+            return;
+        }
+
+        var spec = new HeadlessRunSpec
+        {
+            Host = server.Host,
+            Port = server.Port,
+            ServerName = server.Name,
+            SuiteDir = _settings.HeadlessSuiteDir,
+            StatusDir = _settings.HeadlessStatusDir,
+            Plugins = plugins.ToList(),
+            Sessions =
+            {
+                new HeadlessSessionSpec
+                {
+                    LauncherProfileId = account.Id,
+                    Account = account.AccountName,
+                    // "" = no auto-login for acclient; rynth-headless has no character screen to stop at, so it picks.
+                    Character = string.IsNullOrWhiteSpace(launchContext.TargetCharacter) ? null : launchContext.TargetCharacter,
+                    Commands = launchContext.OnLoginCommands?.ToList() ?? [],
+                    StaySeconds = 0,
+                    Reconnect = true,
+                },
+            },
+        };
+        string configPath = HeadlessLaunch.ConfigPath(AppSettingsStore.SettingsDirectoryPath, account.Id);
+
+        int? pid = null;
+        Exception? launchEx = null;
+        await Task.Run(() =>
+        {
+            try
+            {
+                HeadlessLaunch.WriteConfig(configPath, HeadlessLaunch.BuildConfigJson(spec));
+                var psi = new ProcessStartInfo(exePath)
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    WorkingDirectory = Path.GetDirectoryName(exePath) ?? string.Empty
+                };
+                foreach (string arg in HeadlessLaunch.BuildArguments(configPath, acFolder))
+                    psi.ArgumentList.Add(arg);
+                using Process? proc = Process.Start(psi);
+                if (proc != null)
+                {
+                    // As the injected paths do from their suspended-launch callback. The process
+                    // overwrites the session record with its own as soon as it is connecting.
+                    LaunchContextStore.WriteForProcess(proc.Id, launchContext);
+                    WritePendingSessionState(proc.Id, launchContext);
+                    pid = proc.Id;
+                }
+            }
+            catch (Exception ex)
+            {
+                launchEx = ex;
+            }
+        });
+
+        if (launchEx != null || pid is not int trackedPid)
+        {
+            RecordCrash(accountKey);
+            string why = launchEx?.Message ?? "the process did not start";
+            AppendActivity($"Headless launch failed for {launchSummary}: {why}");
+            LauncherDiag.Info($"LaunchOneHeadless failed account='{launchContext.AccountName}': {why}");
+            return;
+        }
+
+        _launchedSessionPids.Add(trackedPid);
+        _launchedHeadlessPids.Add(trackedPid);
+        _launchedPidInfo[trackedPid] = (accountKey, DateTime.UtcNow);
+        RegisterPidExitWatch(trackedPid);
+        AppendActivity($"Headless launch complete for {launchSummary} (PID {trackedPid}).");
+        LauncherDiag.Info($"LaunchOneHeadless EXIT account='{launchContext.AccountName}' pid={trackedPid} config='{configPath}'");
+    }
+
+    // ── Project Mattekar accounts (InjectionMode.Mattekar) ─────────────────
+    // Mattekar's front door with the account's login arguments (MattekarLaunch). No acclient,
+    // so none of its steps apply, and nothing is injected: Rynth reaches it through RynthHost.
+    // Mattekar writes no session record; the pending one written here stands for it.
+
+    /// <summary>
+    /// Starts Project Mattekar for <paramref name="account"/>: RynthHost first (--ensure, when it is installed
+    /// beside the launcher), then Mattekar's front door with the account's login and character (-user). Writes
+    /// the launch context and a pending session record for the pid and tracks it like the other launch paths
+    /// (exit watch, quick-exit crash accounting).
+    /// </summary>
+    private async Task LaunchOneMattekarAsync(
+        LaunchAccountProfile account,
+        LaunchServerProfile? server,
+        string frontDoor,
+        string launchSummary,
+        LaunchContextRecord launchContext)
+    {
+        string accountKey = BuildAccountKey(launchContext.AccountName, launchContext.ServerName);
+        LauncherDiag.Info($"LaunchOneMattekar ENTRY account='{launchContext.AccountName}' exe='{frontDoor}' character='{launchContext.TargetCharacter}'");
+        if (server == null)
+        {
+            AppendActivity($"Launch blocked for {account.DisplayName}: {AccountServerRules.NoServerMessage(account, _settings.ServerProfiles.Count > 0)}");
+            return;
+        }
+        if (!account.TryGetPasswordForLaunch(out string password, out string passwordProblem) || password.Length == 0)
+        {
+            AppendActivity($"Launch blocked for {account.DisplayName} (Mattekar): " +
+                (passwordProblem.Length > 0 ? passwordProblem : AcLaunchArgumentBuilder.MissingPasswordMessage(account.AccountName)));
+            return;
+        }
+
+        string character = launchContext.TargetCharacter?.Trim() ?? string.Empty;
+        List<string> arguments = MattekarLaunch.Arguments(server, account, password, character);
+        password = string.Empty;
+        string? rynthHost = MattekarLaunch.RynthHostPath(AppContext.BaseDirectory, File.Exists);
+        string? hostProblem = null;
+        int? pid = null;
+        Exception? launchEx = null;
+        await Task.Run(() =>
+        {
+            // RynthHost shared by every Mattekar client; --ensure starts it only when it isn't running.
+            if (rynthHost != null)
+            {
+                try
+                {
+                    var host = new ProcessStartInfo(rynthHost)
+                    {
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        WorkingDirectory = Path.GetDirectoryName(rynthHost) ?? string.Empty
+                    };
+                    host.ArgumentList.Add("--ensure");
+                    using Process? started = Process.Start(host);
+                }
+                catch (Exception ex)
+                {
+                    hostProblem = ex.Message;
+                }
+            }
+
+            try
+            {
+                var psi = new ProcessStartInfo(frontDoor)
+                {
+                    UseShellExecute = false,
+                    WorkingDirectory = Path.GetDirectoryName(frontDoor) ?? string.Empty
+                };
+                foreach (string arg in arguments)
+                    psi.ArgumentList.Add(arg);
+                using Process? proc = Process.Start(psi);
+                if (proc != null)
+                {
+                    LaunchContextStore.WriteForProcess(proc.Id, launchContext);
+                    WritePendingSessionState(proc.Id, launchContext);
+                    pid = proc.Id;
+                }
+            }
+            catch (Exception ex)
+            {
+                launchEx = ex;
+            }
+        });
+        arguments.Clear();
+
+        if (rynthHost == null)
+            AppendActivity($"{account.DisplayName} (Mattekar): RynthHost isn't installed beside the launcher, so Rynth won't run in it. Reinstall RynthCore to get it.");
+        else if (hostProblem != null)
+            AppendActivity($"{account.DisplayName} (Mattekar): RynthHost didn't start ({hostProblem}); Rynth won't run in this client.");
+
+        if (launchEx != null || pid is not int trackedPid)
+        {
+            RecordCrash(accountKey);
+            string why = launchEx?.Message ?? "the process did not start";
+            AppendActivity($"Mattekar launch failed for {launchSummary}: {why}");
+            LauncherDiag.Info($"LaunchOneMattekar failed account='{launchContext.AccountName}': {why}");
+            return;
+        }
+
+        _launchedSessionPids.Add(trackedPid);
+        _launchedMattekarPids.Add(trackedPid);
+        _launchedPidInfo[trackedPid] = (accountKey, DateTime.UtcNow);
+        RegisterPidExitWatch(trackedPid);
+        AppendActivity($"Mattekar launch complete for {launchSummary} (PID {trackedPid}): " +
+            (character.Length > 0 ? $"it enters {character} by itself." : "no character set, so it stops at character select."));
+        LauncherDiag.Info($"LaunchOneMattekar EXIT account='{launchContext.AccountName}' pid={trackedPid}");
+    }
+
+    /// <summary>
+    /// Logs why <paramref name="account"/> can't launch in <paramref name="mode"/> (Headless, Mattekar);
+    /// automatic launches at most every few minutes.
+    /// </summary>
+    private void NoteModeRefusal(LaunchAccountProfile account, bool isAutomaticLaunch, string problem, string mode)
+    {
+        DateTime nowUtc = DateTime.UtcNow;
+        string key = mode + ":" + account.Id;
+        if (isAutomaticLaunch &&
+            _headlessRefusalNoticeTimesUtc.TryGetValue(key, out DateTime lastUtc) &&
+            nowUtc - lastUtc < AutoLaunchNeedsPasswordLogCooldown)
+        {
+            return;
+        }
+        _headlessRefusalNoticeTimesUtc[key] = nowUtc;
+        AppendActivity($"{(isAutomaticLaunch ? "Auto launch skipped" : "Launch blocked")} for {account.DisplayName} ({mode}): {problem}");
+    }
+
+    /// <summary>The account's mode starts acclient.exe (RynthCore, Decal, Decal + RynthCore, a plain client), not another client.</summary>
+    private static bool RunsAcClient(InjectionMode mode) => mode is not (InjectionMode.Headless or InjectionMode.Mattekar);
+
+    /// <summary>Why <paramref name="account"/> can't run headless now (null = it can).</summary>
+    private string? HeadlessLaunchProblem(LaunchAccountProfile account)
+    {
+        LaunchServerProfile? server = ResolveServerForAccount(account);
+        if (server == null)
+            return AccountServerRules.NoServerMessage(account, _settings.ServerProfiles.Count > 0);
+        if (server.Emulator == AcEmulatorKind.Gdle)
+            return $"Headless runs on ACE servers only, and {server.DisplayName} is a GDLE server. Pick RynthCore or Decal for this account.";
+        if (string.IsNullOrWhiteSpace(server.Host) || server.Port <= 0)
+            return $"the server profile {server.DisplayName} needs a host and a port.";
+        if (AcLaunchArgumentBuilder.AccountNameProblem(account.AccountName, AcEmulatorKind.Ace) is string nameProblem)
+            return nameProblem;
+        // rynth-headless decrypts the saved password itself; check now that this Windows user can.
+        if (account.PasswordNeedsReentry ||
+            (!string.IsNullOrEmpty(account.PasswordProtected) && !AccountPasswordProtection.CanUnprotect(account.PasswordProtected)))
+        {
+            account.PasswordNeedsReentry = true;
+            return LaunchAccountProfile.PasswordNeedsReentryMessage(account.AccountName);
+        }
+        return null;
+    }
+
+    /// <summary>Logs why a Headless launch of <paramref name="account"/> was refused; automatic launches at most every few minutes.</summary>
+    private void NoteHeadlessRefusal(LaunchAccountProfile account, bool isAutomaticLaunch, string problem)
+    {
+        DateTime nowUtc = DateTime.UtcNow;
+        if (isAutomaticLaunch &&
+            _headlessRefusalNoticeTimesUtc.TryGetValue(account.Id, out DateTime lastUtc) &&
+            nowUtc - lastUtc < AutoLaunchNeedsPasswordLogCooldown)
+        {
+            return;
+        }
+        _headlessRefusalNoticeTimesUtc[account.Id] = nowUtc;
+        AppendActivity($"{(isAutomaticLaunch ? "Auto launch skipped" : "Launch blocked")} for {account.DisplayName} (Headless): {problem}");
+    }
+
+    /// <summary>The Runtime tab's headless plugin box: one DLL path per line, blank lines and surrounding quotes dropped.</summary>
+    private List<string> ReadHeadlessPluginPathsBox() =>
+        (HeadlessPluginPathsTextBox.Text ?? string.Empty)
+            .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+            .Select(line => line.Trim().Trim('"').Trim())
+            .Where(line => line.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+    /// <summary>
+    /// acclient.exe and rynth-headless.exe processes: every client the launcher tracks sessions,
+    /// account keys and auto-launch against. Also refreshes <see cref="_headlessClientPids"/>.
+    /// Steps that only apply to acclient (window, injection, heartbeat log) filter with
+    /// <see cref="IsHeadlessPid"/> / <see cref="AcClientsOnly"/>. The caller disposes the array.
+    /// </summary>
+    private Process[] FindClientProcesses()
+    {
+        Process[] acClients = _injector.FindTargetProcesses();
+        Process[] headless;
+        try { headless = Process.GetProcessesByName(HeadlessLaunch.ProcessName); }
+        catch { headless = []; }
+
+        _headlessClientPids.Clear();
+        foreach (Process p in headless)
+        {
+            try { _headlessClientPids.Add(p.Id); } catch { }
+        }
+
+        // Mattekar front doors this launcher started, or an earlier one did (its launch record is there); not
+        // one the player opened themselves, which has none.
+        var mattekar = new List<Process>();
+        _mattekarClientPids.Clear();
+        Process[] frontDoors;
+        try { frontDoors = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(MattekarLaunch.FrontDoorName)); }
+        catch { frontDoors = []; }
+        foreach (Process p in frontDoors)
+        {
+            bool ours = false;
+            try { ours = _launchedMattekarPids.Contains(p.Id) || LaunchContextStore.TryReadForProcess(p.Id) != null; } catch { }
+            if (ours)
+            {
+                mattekar.Add(p);
+                try { _mattekarClientPids.Add(p.Id); } catch { }
+            }
+            else
+                p.Dispose();
+        }
+        return headless.Length == 0 && mattekar.Count == 0 ? acClients : [.. acClients, .. headless, .. mattekar];
+    }
+
+    /// <summary>True for a rynth-headless process (seen in the last enumeration, or launched as one here).</summary>
+    private bool IsHeadlessPid(int pid) => _headlessClientPids.Contains(pid) || _launchedHeadlessPids.Contains(pid);
+
+    /// <summary>True for a Project Mattekar client of ours (seen in the last enumeration, or launched as one here).</summary>
+    private bool IsMattekarPid(int pid) => _mattekarClientPids.Contains(pid) || _launchedMattekarPids.Contains(pid);
+
+    /// <summary>A client that isn't acclient.exe (rynth-headless, Mattekar): none of acclient's steps apply.</summary>
+    private bool IsOtherClientPid(int pid) => IsHeadlessPid(pid) || IsMattekarPid(pid);
+
+    /// <summary>
+    /// A rynth-headless.exe (from the last FindClientProcesses) already running this account's launch
+    /// config. One a previous launcher started isn't in <see cref="_launchedHeadlessPids"/>, and its
+    /// session records carry the headless client's own per-character ids, so HasTrackedPresence misses
+    /// it: auto launch then started a second one for the same account, which died at once on the
+    /// first one's open log (2026-10-30/31), and could otherwise have logged the account in twice.
+    /// </summary>
+    private bool HeadlessAlreadyRunning(LaunchAccountProfile account)
+    {
+        if (_headlessClientPids.Count == 0) return false;
+        string config = HeadlessLaunch.ConfigPath(AppSettingsStore.SettingsDirectoryPath, account.Id);
+        foreach (int pid in _headlessClientPids)
+        {
+            string? cmd = CrashDumpWriters.TryGetCommandLine(pid);
+            if (cmd != null && cmd.Contains(config, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Runtime > Headless client > Log out headless clients: a headless client has no window to close,
+    /// so every running rynth-headless gets the stop request (<see cref="EndClientProcess"/>: log out,
+    /// exit, killed after the grace time).
+    /// </summary>
+    private void StopHeadlessClients()
+    {
+        Process[] clients = FindClientProcesses();
+        int asked = 0;
+        try
+        {
+            foreach (Process p in clients)
+            {
+                int pid;
+                try { pid = p.Id; } catch { continue; }
+                if (!_headlessClientPids.Contains(pid))
+                    continue;
+                try
+                {
+                    EndClientProcess(p, pid);
+                    asked++;
+                }
+                catch (Exception ex)
+                {
+                    AppendActivity($"PID {pid} (headless): could not stop it: {ex.Message}");
+                }
+            }
+        }
+        finally
+        {
+            foreach (Process p in clients) p.Dispose();
+        }
+        AppendActivity(asked == 0
+            ? "No headless client is running."
+            : $"Asked {asked} headless client(s) to log out." +
+              (_settings.AutoLaunch ? " AutoLaunch is on: checked accounts are started again." : ""));
+    }
+
+    // ── The Headless window (HeadlessWindow): what headless characters are doing ──
+    private HeadlessWindow? _headlessWindow;
+
+    /// <summary>Runtime > Headless client > Show headless clients, and the button under Live Sessions.</summary>
+    private void ShowHeadlessWindow()
+    {
+        if (_headlessWindow != null)
+        {
+            if (_headlessWindow.WindowState == WindowState.Minimized)
+                _headlessWindow.WindowState = WindowState.Normal;
+            _headlessWindow.Activate();
+            return;
+        }
+        var host = new HeadlessWindowHost
+        {
+            Settings = _settings,
+            SaveSettings = SaveSettings,
+            // The folders rynth-headless uses: the launcher's settings, else the CLI's defaults (HeadlessDefaults.cs).
+            StatusDir = () => string.IsNullOrWhiteSpace(_settings.HeadlessStatusDir)
+                ? Path.Combine(RynthInstallPaths.CoreLogsDir, "status")
+                : Environment.ExpandEnvironmentVariables(_settings.HeadlessStatusDir.Trim().Trim('"')),
+            ConfiguredSuiteDir = () => _settings.HeadlessSuiteDir ?? string.Empty,
+            LaunchConfigDir = Path.Combine(AppSettingsStore.SettingsDirectoryPath, HeadlessLaunch.ConfigFolderName),
+            LogOutProcess = LogOutHeadlessProcess,
+            AutoLaunch = () => _settings.AutoLaunch,
+        };
+        _headlessWindow = new HeadlessWindow(host);
+        _headlessWindow.Closed += (_, _) => _headlessWindow = null;
+        _headlessWindow.Show();
+    }
+
+    /// <summary>
+    /// The Headless window's "Log out": the stop request of one rynth-headless process
+    /// (<see cref="EndClientProcess"/>: log out, exit, killed after the grace time). The stop event is
+    /// per process; the launcher starts one process per Headless account, so that is one character.
+    /// Only a pid the enumeration just saw as rynth-headless is touched.
+    /// </summary>
+    private string LogOutHeadlessProcess(int pid)
+    {
+        Process[] clients = FindClientProcesses();
+        try
+        {
+            if (!_headlessClientPids.Contains(pid))
+                return $"PID {pid} isn't a running rynth-headless.exe any more; nothing to do.";
+            foreach (Process p in clients)
+            {
+                int id;
+                try { id = p.Id; } catch { continue; }
+                if (id != pid)
+                    continue;
+                EndClientProcess(p, pid);
+                return $"Asked PID {pid} to log out and exit (closed after {HeadlessLaunch.StopGrace.TotalSeconds:0} s if it doesn't)." +
+                       (_settings.AutoLaunch ? " AutoLaunch is on: a checked account is started again." : "");
+            }
+            return $"PID {pid} isn't running any more.";
+        }
+        finally
+        {
+            foreach (Process p in clients) p.Dispose();
+        }
+    }
+
+    private Process[] AcClientsOnly(Process[] targets) =>
+        _headlessClientPids.Count == 0 && _launchedHeadlessPids.Count == 0 && _mattekarClientPids.Count == 0 && _launchedMattekarPids.Count == 0
+            ? targets
+            : targets.Where(p => { try { return !IsOtherClientPid(p.Id); } catch { return false; } }).ToArray();
+
+    /// <summary>
+    /// Ends a client the launcher has decided to take down. acclient: killed at once. rynth-headless:
+    /// asked to log every character out and exit (its stop event), and killed after
+    /// <see cref="HeadlessLaunch.StopGrace"/> if it is still running; killed at once when it has no
+    /// stop event. Throws as Process.Kill does.
+    /// </summary>
+    private void EndClientProcess(Process process, int pid)
+    {
+        // Mattekar: its front door, with the host and the game it started.
+        if (IsMattekarPid(pid))
+        {
+            process.Kill(entireProcessTree: true);
+            return;
+        }
+        if (!IsHeadlessPid(pid))
+        {
+            process.Kill();
+            return;
+        }
+
+        if (!HeadlessLaunch.TrySignalStop(pid))
+        {
+            AppendActivity($"PID {pid} (headless) has no stop channel; killing it.");
+            process.Kill();
+            return;
+        }
+
+        DateTime startedUtc = GetProcessStartTimeUtc(process);
+        AppendActivity($"PID {pid} (headless): asked to log out and exit; killed in {HeadlessLaunch.StopGrace.TotalSeconds:0} s if still running.");
+        _ = KillHeadlessAfterGraceAsync(pid, startedUtc);
+    }
+
+    private async Task KillHeadlessAfterGraceAsync(int pid, DateTime startedUtc)
+    {
+        await Task.Delay(HeadlessLaunch.StopGrace);
+        try
+        {
+            using Process p = Process.GetProcessById(pid);
+            // The same process (not a recycled pid): name and start time match.
+            if (p.HasExited ||
+                !string.Equals(p.ProcessName, HeadlessLaunch.ProcessName, StringComparison.OrdinalIgnoreCase) ||
+                Math.Abs((GetProcessStartTimeUtc(p) - startedUtc).TotalSeconds) > 1)
+            {
+                return;
+            }
+            AppendActivity($"PID {pid} (headless) still running {HeadlessLaunch.StopGrace.TotalSeconds:0} s after the stop request; killing it.");
+            LauncherDiag.Info($"HEADLESS: PID {pid} ignored the stop request for {HeadlessLaunch.StopGrace.TotalSeconds:0} s - killed.");
+            p.Kill();
+        }
+        catch (ArgumentException)
+        {
+            // Already gone.
+        }
+        catch (Exception ex)
+        {
+            AppendActivity($"PID {pid} (headless): kill after the stop request failed: {ex.Message}");
+        }
+    }
+
     /// <summary>
     /// Shows the First Login dialog for <paramref name="account"/> (no usable password). True when
     /// the player entered one: the profile is updated and saved (password encrypted at once).
@@ -2100,7 +2984,7 @@ internal partial class MainWindow : Window
         LaunchServerProfile? server = ResolveServerForAccount(account);
         if (server == null)
         {
-            AppendActivity($"Launch blocked for {account.DisplayName}: add a server profile first.");
+            AppendActivity($"Launch blocked for {account.DisplayName}: {AccountServerRules.NoServerMessage(account, _settings.ServerProfiles.Count > 0)}");
             return false;
         }
 
@@ -2163,38 +3047,27 @@ internal partial class MainWindow : Window
         SessionStateStore.WriteForProcess(processId, record);
     }
 
+    /// <param name="extraArguments">Extra Launch Arguments, already checked by
+    /// <see cref="AcLaunchArgumentBuilder.ExtraArgumentsProblem"/>; appended after the account's own.</param>
     private bool TryGetLaunchArgumentsForAccount(
         LaunchAccountProfile account,
-        bool allowArgumentOverride,
+        string extraArguments,
         out string arguments,
         out string launchSummary,
         out string error)
     {
-        string overrideArguments = allowArgumentOverride
-            ? LaunchArgumentsTextBox.Text?.Trim() ?? string.Empty
-            : string.Empty;
-        if (!string.IsNullOrWhiteSpace(overrideArguments))
-        {
-            arguments = overrideArguments;
-            launchSummary = string.IsNullOrWhiteSpace(account.DisplayName)
-                ? "Manual argument override"
-                : $"Manual argument override / {account.DisplayName}";
-            error = string.Empty;
-            return true;
-        }
-
         LaunchServerProfile? server = ResolveServerForAccount(account);
         if (server == null)
         {
             arguments = string.Empty;
             launchSummary = string.Empty;
-            error = "Select a server profile, or enter manual launch arguments.";
+            error = AccountServerRules.NoServerMessage(account, _settings.ServerProfiles.Count > 0);
             return false;
         }
 
         try
         {
-            arguments = _launchArgumentBuilder.BuildArguments(server, account);
+            arguments = AcLaunchArgumentBuilder.WithExtraArguments(_launchArgumentBuilder.BuildArguments(server, account), extraArguments);
             launchSummary = _launchArgumentBuilder.Describe(server, account);
             error = string.Empty;
             return true;
@@ -2208,18 +3081,12 @@ internal partial class MainWindow : Window
         }
     }
 
-    private LaunchServerProfile? ResolveServerForAccount(LaunchAccountProfile account)
-    {
-        if (!string.IsNullOrWhiteSpace(account.ServerId))
-        {
-            LaunchServerProfile? savedServer = _settings.ServerProfiles.FirstOrDefault(server =>
-                string.Equals(server.Id, account.ServerId, StringComparison.OrdinalIgnoreCase));
-            if (savedServer != null)
-                return savedServer;
-        }
-
-        return GetSelectedServer() ?? _settings.ServerProfiles.FirstOrDefault();
-    }
+    /// <summary>
+    /// The server profile the account names, or null. No fallback to the selected or first
+    /// server: that would send this account's password to a server it doesn't belong to.
+    /// </summary>
+    private LaunchServerProfile? ResolveServerForAccount(LaunchAccountProfile account) =>
+        AccountServerRules.ServerFor(account, _settings.ServerProfiles);
 
     private List<LaunchAccountProfile> GetCheckedLaunchAccounts()
     {
@@ -2514,9 +3381,15 @@ internal partial class MainWindow : Window
             _updateChecking = false;
             AnnounceNewPlugins(_updateCheck);
             BuildAvailablePlugins();
-            if (_settings.AutoUpdatePlugins && (_updateCheck.PluginsToUpdate.Any() || _updateCheck.Companions.Count > 0
-                                                || (_updateCheck.NavDataUpdateAvailable && !_navDataCancelledThisSession)))
-                await ApplyPluginUpdatesAsync(automatic: true);
+            if (_updateCheck.HoldEnded)
+                EndRollbackHold($"RynthCore {_updateCheck.Manifest.Version} is out: updates are back on after the rollback.");
+            // After Roll back, the release the player left isn't installed again by itself (RynthUpdater.Rollback.cs).
+            // The map has its own setting: it can update by itself while plugins wait for the button.
+            AutoUpdatePolicy.Plan auto = AutoUpdatePolicy.Decide(_settings.AutoUpdatePlugins, _settings.AutoUpdateNavData, _updateCheck.Held,
+                _updateCheck.PluginsToUpdate.Any() || _updateCheck.Companions.Count > 0,
+                _updateCheck.NavDataUpdateAvailable, _navDataCancelledThisSession);
+            if (auto.Any)
+                await ApplyPluginUpdatesAsync(automatic: true, plugins: auto.Plugins, navData: auto.NavData);
             SendUsageReportIfDue();   // opt-in only, at most once a day, never awaited
         }
         catch (Exception ex)
@@ -2686,7 +3559,7 @@ internal partial class MainWindow : Window
     {
         switch (_updateCard?.Kind)
         {
-            case UpdateCardKind.CoreUpdate: await InstallCoreUpdateAsync(); break;
+            case UpdateCardKind.CoreUpdate or UpdateCardKind.Held: await InstallCoreUpdateAsync(); break;
             case UpdateCardKind.PluginUpdates: await UpdatePluginsAsync(); break;
         }
     }
@@ -2695,7 +3568,7 @@ internal partial class MainWindow : Window
     {
         if (c == null) return new();
         var pending = c.PluginsToUpdate.Select(p => p.Entry.Name).Distinct()
-                       .Concat(c.Companions.Select(x => $"{x.Entry.Name} (new: {x.Reason})")).ToList();
+                       .Concat(c.Companions.Select(x => x.Replaces != null ? $"{x.Entry.Name} ({x.Reason})" : $"{x.Entry.Name} (new: {x.Reason})")).ToList();
         if (c.NavDataUpdateAvailable)
             pending.Add($"RynthNav map ({DownloadProgress.FormatMb(c.NavData!.Entry.Size)} download)");
         return pending;
@@ -2704,6 +3577,7 @@ internal partial class MainWindow : Window
     /// <summary>Redraws the front page's update card, the Plugins tab's status line and the header.</summary>
     private void RefreshUpdateCard()
     {
+        KeepLauncherScroll();
         RefreshMapPacksCard();
         RynthUpdater.CheckResult? c = _updateCheck;
         bool coreUpdate = c?.CoreUpdateAvailable == true;
@@ -2725,23 +3599,26 @@ internal partial class MainWindow : Window
             ClientsRunning = coreUpdate && _download == null ? RynthCoreClientsRunning() : 0,
             Download = _download,
             CanCancel = _downloadCts is { IsCancellationRequested: false },
+            HeldFromVersion = c is { Held: true } ? FormatRelease(c.HoldThrough) : "",
         });
         _updateCard = card;
 
         UpdateCardTitle.Text = card.Title;
         UpdateCardTitle.Foreground = Brush.Parse(card.Kind switch
         {
-            UpdateCardKind.CoreUpdate or UpdateCardKind.PluginUpdates => "#F2C14E",
+            UpdateCardKind.CoreUpdate or UpdateCardKind.PluginUpdates or UpdateCardKind.Held => "#F2C14E",
             UpdateCardKind.Error => "#E57373",
             _ => "#26C1A6",
         });
-        UpdateCardBorder.BorderBrush = Brush.Parse(card.Kind is UpdateCardKind.CoreUpdate or UpdateCardKind.PluginUpdates ? "#F2C14E" : "#243742");
+        UpdateCardBorder.BorderBrush = Brush.Parse(card.Kind is UpdateCardKind.CoreUpdate or UpdateCardKind.PluginUpdates or UpdateCardKind.Held ? "#F2C14E" : "#243742");
         UpdateCardDetail.Text = card.Detail;
         UpdateCardDetail.IsVisible = card.Detail.Length > 0;
         UpdateCardActionButton.IsVisible = card.ActionButton != null;
         UpdateCardActionButton.Content = card.ActionButton ?? "";
         UpdateCardActionButton.IsEnabled = !_updateBusy;
         CheckUpdatesButton.IsVisible = card.ShowCheckButton;
+        RollbackButton.IsVisible = card.ShowCheckButton && _updater.IsConfigured && _updater.InstalledCoreRelease > 0;
+        RollbackButton.IsEnabled = !_updateBusy;
 
         UpdateCardWhatsNewPanel.Children.Clear();
         if (card.WhatsNew.Count > 0)
@@ -2874,6 +3751,7 @@ internal partial class MainWindow : Window
         RefreshUpdateCard();
         try
         {
+            if (_updateCheck.HoldThrough > 0) EndRollbackHold(null);   // updating by hand ends a rollback's hold
             await ApplyPluginUpdatesAsync(automatic: false);
         }
         catch (Exception ex)
@@ -2891,32 +3769,44 @@ internal partial class MainWindow : Window
     /// <summary>
     /// Plugin updates, companions and the RynthNav map, under one progress display. Cancel stops
     /// the download in progress; what finished before it stays finished, nothing is half-installed.
+    /// An automatic run passes what AutoUpdatePolicy allowed (the map alone, say); the button installs all.
     /// </summary>
-    private async Task ApplyPluginUpdatesAsync(bool automatic)
+    private async Task ApplyPluginUpdatesAsync(bool automatic, bool plugins = true, bool navData = true)
     {
         if (!automatic) _navDataCancelledThisSession = false;
         try
         {
             await RunDownloadAsync(async (progress, ct) =>
             {
-                foreach (string done in await _updater.UpdatePluginsAsync(_updateCheck!, progress, ct))
+                if (plugins)
                 {
-                    _pluginsUpdatedThisSession.Add(done);
-                    AppendActivity($"Plugin updated: {done}. Running clients keep their version; it loads the next time AC starts.");
+                    foreach (string done in await _updater.UpdatePluginsAsync(_updateCheck!, progress, ct))
+                    {
+                        _pluginsUpdatedThisSession.Add(done);
+                        AppendActivity($"Plugin updated: {done}. Running clients keep their version; it loads the next time AC starts.");
+                    }
+                    // Plugins split out of one the player has (RynthLua from RynthAi): installed and added.
+                    bool added = false;
+                    foreach (var c in await _updater.InstallCompanionsAsync(_updateCheck!, progress, ct))
+                    {
+                        if (c.Replaces != null)
+                        {
+                            // A renamed plugin (EhRadar -> RynthRadar): the new one in the old one's place.
+                            added |= PluginListEdits.Replace(_pluginDllPaths, _settings.DisabledPluginDllPaths, c.Replaces, c.Path);
+                            _pluginsUpdatedThisSession.Add($"{c.Entry.Name} (renamed)");
+                            AppendActivity($"Plugin renamed: {Path.GetFileNameWithoutExtension(c.Replaces).Replace("RynthCore.Plugin.", "")} is {c.Entry.Name} now ({c.Path}); the old one is off the list. It loads the next time AC starts.");
+                            continue;
+                        }
+                        added |= PluginListEdits.Add(_pluginDllPaths, c.Path);
+                        _pluginsUpdatedThisSession.Add($"{c.Entry.Name} (new)");
+                        AppendActivity($"Plugin added: {c.Entry.Name} ({c.Reason}), {c.Path}. It loads the next time AC starts.");
+                    }
+                    if (added) SavePluginDllPaths();
                 }
-                // Plugins split out of one the player has (RynthLua from RynthAi): installed and added.
-                bool added = false;
-                foreach (var c in await _updater.InstallCompanionsAsync(_updateCheck!, progress, ct))
-                {
-                    added |= PluginListEdits.Add(_pluginDllPaths, c.Path);
-                    _pluginsUpdatedThisSession.Add($"{c.Entry.Name} (new)");
-                    AppendActivity($"Plugin added: {c.Entry.Name} ({c.Reason}), {c.Path}. It loads the next time AC starts.");
-                }
-                if (added) SavePluginDllPaths();
                 // RynthNav's map (only with RynthNav in the plugin list). Separate from the
                 // plugins: a failure here (disk space, a client holding the folder) leaves the plugin
                 // updates done and is reported on its own.
-                if (_updateCheck!.NavDataUpdateAvailable && !(automatic && _navDataCancelledThisSession))
+                if (navData && _updateCheck!.NavDataUpdateAvailable && !(automatic && _navDataCancelledThisSession))
                 {
                     try
                     {
@@ -2950,13 +3840,95 @@ internal partial class MainWindow : Window
         BuildPluginLoadout();
     }
 
+    /// <summary>
+    /// Roll back (RynthUpdater.Rollback.cs): with every game client closed, picks an earlier release,
+    /// downloads and verifies it, puts its plugins in place, holds updates, then runs its installer (the
+    /// launcher restarts as that release).
+    /// </summary>
+    private async Task RollBackAsync()
+    {
+        if (_updateBusy) return;
+        int running = RynthCoreClientsRunning();
+        if (running > 0)
+        {
+            AppendActivity($"Close your {running} game client(s) running RynthCore or its Decal bridge first: going back replaces files they have open.");
+            return;
+        }
+
+        _updateBusy = true;
+        RefreshUpdateCard();
+        try
+        {
+            IReadOnlyList<RynthUpdater.RollbackTarget> targets = await _updater.ListRollbackTargetsAsync();
+            if (targets.Count == 0)
+            {
+                AppendActivity($"There's no earlier release to go back to (going back works to releases from {FormatRelease(RynthUpdater.FirstRollbackRelease)} on).");
+                return;
+            }
+            var dialog = new RollbackDialog(targets, FormatRelease(_updater.InstalledCoreRelease));
+            RynthUpdater.RollbackTarget? chosen = await dialog.ShowDialog<RynthUpdater.RollbackTarget?>(this);
+            if (chosen == null) return;
+
+            RynthUpdater.RollbackPlan plan = await RunDownloadAsync((progress, ct) =>
+                _updater.PrepareRollbackAsync(chosen, _pluginDllPaths.ToList(), progress, ct));
+            if (RynthCoreClientsRunning() > 0)
+            {
+                AppendActivity("A RynthCore client started meanwhile. Close it, then press Roll back again. Nothing was changed.");
+                return;
+            }
+
+            List<string> plugins = _updater.ApplyRollbackPlugins(plan);
+            // The rolled-back launcher may be older than the hold: it would update the plugins straight back.
+            bool turnOff = _settings.AutoUpdatePlugins;
+            _updater.StartHold(plan.LeavingRelease, turnOff);
+            if (turnOff)
+            {
+                _settings.AutoUpdatePlugins = false;
+                AutoUpdatePluginsCheckBox.IsChecked = false;
+                SaveSettings();
+            }
+            AppendActivity($"Going back to RynthCore {plan.Manifest.Version}" +
+                           (plugins.Count > 0 ? $" (plugins: {string.Join(", ", plugins)})" : "") +
+                           $"; the launcher restarts when it's done. Updates are on hold until a release newer than {FormatRelease(plan.LeavingRelease)} comes out.");
+            RynthUpdater.RunInstaller(plan.InstallerPath);
+            (Application.Current?.ApplicationLifetime as IClassicDesktopStyleApplicationLifetime)?.Shutdown();
+        }
+        catch (OperationCanceledException)
+        {
+            AppendActivity("Going back cancelled. Nothing was changed.");
+        }
+        catch (Exception ex)
+        {
+            AppendActivity($"Going back failed: {ex.Message}");
+        }
+        finally
+        {
+            _updateBusy = false;
+            RefreshUpdateCard();
+        }
+    }
+
+    /// <summary>Ends a rollback's hold and turns automatic plugin updates back on if the rollback turned them off.</summary>
+    private void EndRollbackHold(string? message)
+    {
+        bool restore = _updater.HoldTurnedOffAutoUpdate;
+        _updater.EndHold();
+        if (restore && !_settings.AutoUpdatePlugins)
+        {
+            _settings.AutoUpdatePlugins = true;
+            AutoUpdatePluginsCheckBox.IsChecked = true;
+            SaveSettings();
+        }
+        if (message != null) AppendActivity(message);
+    }
+
     private async Task InstallCoreUpdateAsync()
     {
         if (_updateBusy || _updateCheck is not { CoreUpdateAvailable: true } c) return;
         int running = RynthCoreClientsRunning();
         if (running > 0)
         {
-            AppendActivity($"Close your {running} game client(s) running RynthCore or its Decal bridge first: the update replaces files they have open.");
+            AppendActivity($"Close your {running} game client(s) running RynthCore or its Decal bridge (headless ones included) first: the update replaces files they have open.");
             RefreshUpdateCard();
             return;
         }
@@ -2971,6 +3943,7 @@ internal partial class MainWindow : Window
                 AppendActivity("A RynthCore client started meanwhile. Close it, then press Update RynthCore again.");
                 return;
             }
+            if (c.HoldThrough > 0) EndRollbackHold(null);   // going forward by hand ends a rollback's hold
             AppendActivity($"Installing RynthCore {c.Manifest.Core.Version}; the launcher restarts when it's done.");
             RynthUpdater.RunInstaller(installer);
             (Application.Current?.ApplicationLifetime as IClassicDesktopStyleApplicationLifetime)?.Shutdown();
@@ -3001,6 +3974,17 @@ internal partial class MainWindow : Window
             catch { }
             finally { p.Dispose(); }
         }
+        // Headless clients (rynth-headless.exe) run RynthCore code and plugins from the install
+        // too; no module check needed (and an x86 launcher can't list an x64 process's modules).
+        try
+        {
+            foreach (Process p in Process.GetProcessesByName(HeadlessLaunch.ProcessName))
+            {
+                n++;
+                p.Dispose();
+            }
+        }
+        catch { }
         return n;
     }
 
@@ -3212,7 +4196,9 @@ internal partial class MainWindow : Window
         Process[] targets;
         try
         {
-            targets = _injector.FindTargetProcesses();
+            // rynth-headless.exe too: its session file would otherwise be deleted as stale every
+            // tick, and auto-launch would start the account again and again.
+            targets = FindClientProcesses();
         }
         catch (Exception ex)
         {
@@ -3221,11 +4207,16 @@ internal partial class MainWindow : Window
         }
 
         HashSet<int> activePids = targets.Select(process => process.Id).ToHashSet();
+        // acclient.exe only: window, injection and heartbeat-log steps below.
+        Process[] acTargets = AcClientsOnly(targets);
         LaunchContextStore.DeleteStaleProcessFiles(activePids);
         SessionStateStore.DeleteStaleProcessFiles(activePids);
         Dictionary<int, LaunchContextRecord> activeContexts = LaunchContextStore.ReadForActiveProcesses(activePids);
         Dictionary<int, SessionStateRecord> activeSessions = SessionStateStore.ReadForActiveProcesses(activePids);
         DetectQuickExits(activePids);
+        // After DetectQuickExits (which asks whether an exited pid was headless): a recycled pid starts fresh.
+        _launchedHeadlessPids.RemoveWhere(pid => !activePids.Contains(pid));
+        _launchedMattekarPids.RemoveWhere(pid => !activePids.Contains(pid));
 
         // Audit trail for vanished PIDs: log each removal so a "did the
         // launcher kill this client?" question has a concrete answer. The
@@ -3253,6 +4244,12 @@ internal partial class MainWindow : Window
         _everLoggedInPids.RemoveWhere(pid => !activePids.Contains(pid));
         foreach (int pid in _baselineWindowRects.Keys.Where(pid => !activePids.Contains(pid)).ToList())
             _baselineWindowRects.Remove(pid);
+        foreach (int pid in _windowLoginSeenUtc.Keys.Where(pid => !activePids.Contains(pid)).ToList())
+            _windowLoginSeenUtc.Remove(pid);
+        foreach (int pid in _windowSavePending.Keys.Where(pid => !activePids.Contains(pid)).ToList())
+            _windowSavePending.Remove(pid);
+        foreach (int pid in _windowSizeSinceUtc.Keys.Where(pid => !activePids.Contains(pid)).ToList())
+            _windowSizeSinceUtc.Remove(pid);
 
         // Latch any PID that's currently reporting IsLoggedIn=true. Once
         // latched, the reaper will permanently exempt it — even if some race
@@ -3265,16 +4262,36 @@ internal partial class MainWindow : Window
             }
         }
 
-        AcStatusText.Text = targets.Length switch
+        int mattekarCount = targets.Count(p => { try { return IsMattekarPid(p.Id); } catch { return false; } });
+        int headlessCount = targets.Length - acTargets.Length - mattekarCount;
+        var otherClients = new List<string>(2);
+        if (headlessCount > 0) otherClients.Add($"{headlessCount} headless");
+        if (mattekarCount > 0) otherClients.Add($"{mattekarCount} Mattekar");
+        AcStatusText.Text = (targets.Length switch
         {
             0 => "No running AC clients detected.",
             1 => "1 AC client is running.",
             _ => $"{targets.Length} AC clients are running."
-        };
+        }) + (otherClients.Count > 0 ? $" ({string.Join(", ", otherClients)})" : string.Empty);
 
         _sessionItems.Clear();
+        bool? engineRemembersWindow = null;   // engine.json, read once per refresh and only with a window to place
         foreach (Process process in targets.OrderBy(p => p.Id))
         {
+            // Mattekar: its own window and renderer. Listed, but none of acclient's window steps apply.
+            if (IsMattekarPid(process.Id))
+            {
+                _sessionItems.Add($"PID {process.Id}  |  {DescribeSessionOrigin(process, activeContexts, activeSessions)}  |  Mattekar");
+                continue;
+            }
+
+            // Headless: no window, no D3D device. Listed, but none of the window steps apply.
+            if (IsHeadlessPid(process.Id))
+            {
+                _sessionItems.Add($"PID {process.Id}  |  {DescribeSessionOrigin(process, activeContexts, activeSessions)}  |  headless");
+                continue;
+            }
+
             bool graphicsReady = _injector.TryDescribeGraphicsReadiness(process, out string status);
             string readiness = graphicsReady ? "graphics ready" : SimplifyReadinessStatus(status);
             string origin = DescribeSessionOrigin(process, activeContexts, activeSessions);
@@ -3283,7 +4300,8 @@ internal partial class MainWindow : Window
             if (_settings.OverrideWindowTitle)
                 ApplyDesiredWindowTitle(process, activeContexts, activeSessions);
 
-            ApplyOrPersistWindowPlacement(process, graphicsReady, activeContexts, activeSessions);
+            engineRemembersWindow ??= EngineJsonStore.GetBool("RememberAcWindowPosition") == true;
+            ApplyOrPersistWindowPlacement(process, graphicsReady, activeContexts, activeSessions, engineRemembersWindow.Value);
         }
 
         if (_sessionItems.Count == 0)
@@ -3291,9 +4309,11 @@ internal partial class MainWindow : Window
 
         UpdateLaunchTargetStatuses(targets, activeContexts, activeSessions);
         MaybeQueueAutoLaunch(activeContexts, activeSessions);
-        MaybeAutoInjectExternalClients(targets, activePids, activeContexts, activeSessions);
-        MaybeKillStuckClients(targets, activeContexts, activeSessions);
-        MaybeRestartWedgedClients(targets, activeContexts, activeSessions);
+        // acclient only: injection, the not-responding window check and the engine heartbeat log
+        // mean nothing for rynth-headless (it reconnects by itself; the stop event ends it).
+        MaybeAutoInjectExternalClients(acTargets, activePids, activeContexts, activeSessions);
+        MaybeKillStuckClients(acTargets, activeContexts, activeSessions);
+        MaybeRestartWedgedClients(acTargets, activeContexts, activeSessions);
 
         // Dispose this tick's Process handles. FindTargetProcesses() allocates fresh
         // System.Diagnostics.Process objects (each holds a native OS handle); on the 2s
@@ -3319,6 +4339,8 @@ internal partial class MainWindow : Window
     ///     heuristic would falsely reap working Decal sessions)
     ///   - <see cref="SessionStateRecord.IsLoggedIn"/> is still false
     ///   - Time-since-launch exceeds the configured timeout
+    /// Headless clients (rynth-headless) are never passed in (RefreshSessionState filters
+    /// them) and their profiles say Headless, not RynthCore.
     /// </summary>
     private void MaybeKillStuckClients(
         IReadOnlyList<Process> targets,
@@ -3415,7 +4437,7 @@ internal partial class MainWindow : Window
             try
             {
                 AppendActivity($"Killing stuck PID {pid} ({accountName}) — {reason} and window is not responding.");
-                process.Kill();
+                EndClientProcess(process, pid);   // a headless client is asked to stop first (never reaches here today)
                 _launchedSessionPids.Remove(pid);
                 _launchedPidInfo.Remove(pid);
 
@@ -3454,6 +4476,31 @@ internal partial class MainWindow : Window
     // thread not draining the marshalled-action queue), and a stale heartbeat
     // file.
     private readonly Dictionary<int, DateTime> _wedgeZeroFpsSinceUtc = new();
+    // One open handle per client log for the wedge check's tail read (2026-11-02): reopening the
+    // log every poll made Windows Defender rescan the whole changed file on each open (300 ms at
+    // worst on an old PC). Reopened when the engine's startup rotation has moved the file: the open
+    // one (now .log.old) is shorter than the file on disk once that outgrows it, or far longer
+    // while the new one is small. Closed when the client goes.
+    private readonly Dictionary<int, FileStream> _wedgeLogStreams = new();
+
+    private FileStream WedgeLog(int pid, string path, long lengthOnDisk)
+    {
+        if (_wedgeLogStreams.TryGetValue(pid, out FileStream? open))
+        {
+            long held = open.Length;   // the engine may have written since lengthOnDisk was read
+            if (held >= lengthOnDisk && held - lengthOnDisk < 1_000_000) return open;
+            CloseWedgeLog(pid);
+        }
+        var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        _wedgeLogStreams[pid] = fs;
+        return fs;
+    }
+
+    private void CloseWedgeLog(int pid)
+    {
+        if (_wedgeLogStreams.Remove(pid, out FileStream? fs))
+            try { fs.Dispose(); } catch { }
+    }
     // PIDs held off for a full-memory dump, and since when (DumpInProgressRule.Decide caps the
     // hold at MaxHold). Kept while held or expired, dropped once no dump is in progress.
     private readonly Dictionary<int, DateTime> _dumpHoldSinceUtc = new();
@@ -3566,6 +4613,9 @@ internal partial class MainWindow : Window
         foreach (int stale in _wedgeZeroFpsSinceUtc.Keys.ToList())
             if (!targets.Any(p => { try { return p.Id == stale; } catch { return false; } }))
                 _wedgeZeroFpsSinceUtc.Remove(stale);
+        foreach (int gone in _wedgeLogStreams.Keys.ToList())
+            if (!targets.Any(p => { try { return p.Id == gone; } catch { return false; } }))
+                CloseWedgeLog(gone);
 
         foreach (Process process in targets)
         {
@@ -3603,7 +4653,7 @@ internal partial class MainWindow : Window
                 // as wedged too (same containment applies).
                 bool hbStale = (DateTime.Now - fi.LastWriteTime).TotalSeconds > 120;
 
-                using var fs = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                FileStream fs = WedgeLog(pid, logPath, fi.Length);
                 // 16KB tail: enough to contain the every-30s combat-mode-stuck
                 // line for the item-lock detector, still cheap per poll.
                 long want = Math.Min(16384, fs.Length);
@@ -3648,7 +4698,7 @@ internal partial class MainWindow : Window
                     continue;
                 }
             }
-            catch { continue; }
+            catch { CloseWedgeLog(pid); continue; }
 
             // STRONGEST signal: the engine's own watchdog confirmed a permanent
             // main-thread wedge. Act immediately — it already held ~10s+ before
@@ -3754,7 +4804,7 @@ internal partial class MainWindow : Window
             AppendActivity($"Wedge restart: killing PID {pid} ({accountName ?? "?"}) — {reason}."
                 + (_settings.AutoLaunch ? " Auto-launch will relaunch it." : " AutoLaunch is OFF — enable it for automatic relaunch."));
             LauncherDiag.Info($"WEDGE: PID {pid} ({accountName ?? "?"}) killed — {reason}");
-            process.Kill();
+            EndClientProcess(process, pid);   // a headless client is asked to stop first (never reaches here today)
             _launchedSessionPids.Remove(pid);
             _launchedPidInfo.Remove(pid);
 
@@ -3918,8 +4968,39 @@ internal partial class MainWindow : Window
     {
         try
         {
-            // Never decrypts: a saved password shows as the mask.
-            return _launchArgumentBuilder.BuildMaskedArguments(server, account);
+            // Mattekar: its front door with the account's login, the character as -user (MattekarLaunch).
+            if (account.InjectionMode == InjectionMode.Mattekar)
+            {
+                if (AcLaunchArgumentBuilder.NeedsPassword(account))
+                    return AcLaunchArgumentBuilder.MissingPasswordMessage(account.AccountName);
+                if (MattekarLaunch.Problem(server, account) is string mattekarProblem)
+                    return mattekarProblem;
+                string frontDoor = MattekarLaunch.FindFrontDoor() ?? MattekarLaunch.FrontDoorName;
+                // The saved character (the launch may pick a better-known one, ResolveTargetCharacterForLaunch; that saves, so not here).
+                string previewCharacter = account.CharacterName == LaunchAccountProfile.NoneOption ? string.Empty : account.CharacterName;
+                return $"{frontDoor} {MattekarLaunch.Masked(server, account, previewCharacter)}";
+            }
+
+            // Headless: no acclient command line; rynth-headless gets a run config (no password in it).
+            if (account.InjectionMode == InjectionMode.Headless)
+            {
+                if (server.Emulator == AcEmulatorKind.Gdle)
+                    return $"Headless runs on ACE servers only, and {server.DisplayName} is a GDLE server.";
+                if (AcLaunchArgumentBuilder.NeedsPassword(account))
+                    return AcLaunchArgumentBuilder.MissingPasswordMessage(account.AccountName);
+                return $"{HeadlessLaunch.ExeName} " + string.Join(" ", HeadlessLaunch.BuildArguments(
+                    HeadlessLaunch.ConfigPath(AppSettingsStore.SettingsDirectoryPath, account.Id),
+                    HeadlessLaunch.AcFolderFor(AcClientPathTextBox.Text)).Select(a => a.Contains(' ') ? $"\"{a}\"" : a));
+            }
+
+            // Never decrypts: a saved password shows as the mask. Extra Launch Arguments follow,
+            // as they do at launch.
+            string masked = _launchArgumentBuilder.BuildMaskedArguments(server, account);
+            if (AcLaunchArgumentBuilder.NeedsPassword(account))
+                return masked;   // the message saying why, not a command line
+            return AcLaunchArgumentBuilder.ExtraArgumentsProblem(LaunchArgumentsTextBox.Text, out string extra) is string problem
+                ? problem
+                : AcLaunchArgumentBuilder.WithExtraArguments(masked, extra);
         }
         catch (Exception ex)
         {
@@ -3929,16 +5010,17 @@ internal partial class MainWindow : Window
 
     private HashSet<string> GetActiveAccountKeys()
     {
-        Process[] targets = _injector.FindTargetProcesses();
+        Process[] targets = FindClientProcesses();
         HashSet<int> activePids = targets.Select(process => process.Id).ToHashSet();
 
         // Processes whose window is gone but whose OS process is still alive
         // (slow native shutdown, crash dump collection, etc.) should not block
         // relaunch for their account. Only applies to PIDs that completed at
         // least one login — startup-phase clients keep blocking normally.
+        // Headless clients never have a window: they count while they run.
         foreach (Process p in targets)
         {
-            if (!_everLoggedInPids.Contains(p.Id))
+            if (!_everLoggedInPids.Contains(p.Id) || IsOtherClientPid(p.Id))
                 continue;
             try
             {
@@ -4139,6 +5221,11 @@ internal partial class MainWindow : Window
                 LauncherDiag.Info($"DetectQuickExits: PID {entry.Key} ({entry.Value.AccountKey}) uptime={uptime.TotalSeconds:F1}s -> RecordCrash. crashHist now {hist}.");
                 RecoverFailedPrefsSwap(entry.Key, entry.Value.AccountKey, uptime);
             }
+            else if (!string.IsNullOrEmpty(entry.Value.AccountKey) && (_launchedHeadlessPids.Contains(entry.Key) || _launchedMattekarPids.Contains(entry.Key)))
+            {
+                // Headless or Mattekar: no acclient ran, so the live UserPreferences.ini isn't this account's.
+                LauncherDiag.Info($"DetectQuickExits: PID {entry.Key} ({entry.Value.AccountKey}) uptime={uptime.TotalSeconds:F1}s -> normal close (headless, no prefs snapshot).");
+            }
             else if (!string.IsNullOrEmpty(entry.Value.AccountKey))
             {
                 LauncherDiag.Info($"DetectQuickExits: PID {entry.Key} ({entry.Value.AccountKey}) uptime={uptime.TotalSeconds:F1}s -> normal close, snapshotting prefs.");
@@ -4168,8 +5255,10 @@ internal partial class MainWindow : Window
     }
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool SetWindowTextW(IntPtr hWnd, string lpString);
+    private static extern IntPtr SendMessageTimeoutW(IntPtr hWnd, uint msg, IntPtr wParam, string lParam, uint flags, uint timeoutMs, out IntPtr result);
+
+    private const uint WM_SETTEXT = 0x000C;
+    private const uint SMTO_ABORTIFHUNG = 0x0002;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct WinRect { public int Left, Top, Right, Bottom; }
@@ -4177,6 +5266,11 @@ internal partial class MainWindow : Window
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetWindowRect(IntPtr hWnd, out WinRect lpRect);
+
+    // The area AC draws into: its resolution while the launcher leaves the size to AC (no message sent).
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetClientRect(IntPtr hWnd, out WinRect lpRect);
 
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -4193,8 +5287,56 @@ internal partial class MainWindow : Window
     [DllImport("user32.dll")]
     private static extern bool IsWindowVisible(IntPtr hWnd);
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MonitorInfo
+    {
+        public int cbSize;
+        public WinRect rcMonitor;
+        public WinRect rcWork;
+        public uint dwFlags;
+    }
+
+    private delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdcMonitor, IntPtr lprcMonitor, IntPtr dwData);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr lprcClip, MonitorEnumProc lpfnEnum, IntPtr dwData);
+
+    [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MonitorInfo lpmi);
+
+    /// The work area (screen minus taskbar) of every monitor, for AcWindowPlacementRule.ClampToWorkArea.
+    /// Empty if the calls fail; the rule then leaves the window where AC put it.
+    private static List<AcWindowPlacementRule.WorkArea> MonitorWorkAreas()
+    {
+        var list = new List<AcWindowPlacementRule.WorkArea>(4);
+        try
+        {
+            EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (mon, _, _, _) =>
+            {
+                var mi = new MonitorInfo { cbSize = Marshal.SizeOf<MonitorInfo>() };
+                if (GetMonitorInfo(mon, ref mi))
+                    list.Add(new AcWindowPlacementRule.WorkArea(mi.rcWork.Left, mi.rcWork.Top, mi.rcWork.Right, mi.rcWork.Bottom));
+                return true;
+            }, IntPtr.Zero);
+        }
+        catch
+        {
+            list.Clear();
+        }
+        return list;
+    }
+
+    // The launcher never resizes an AC window (AcWindowPlacementRule): every SetWindowPos on one carries this.
+    private const uint SWP_NOSIZE = 0x0001;
     private const uint SWP_NOZORDER = 0x0004;
     private const uint SWP_NOACTIVATE = 0x0010;
+    // Posts the move to the client's thread instead of waiting for it: a plain
+    // SetWindowPos on a frozen client's window never returns, and this runs on
+    // the launcher's UI thread (2026-10-22: a frozen +Buffy kept the launcher
+    // from ever showing its window).
+    private const uint SWP_ASYNCWINDOWPOS = 0x4000;
     private const int GWL_EXSTYLE = -20;
     private const int WS_EX_LAYERED = 0x00080000;
 
@@ -4229,18 +5371,36 @@ internal partial class MainWindow : Window
     }
 
     /// <summary>
-    /// On the first tick after AC reaches graphics-ready for a tracked client,
-    /// applies the saved window placement for that account. After that, every
-    /// tick reads the current rect and persists changes back to the profile so
-    /// user-initiated moves/resizes survive restart. Idempotent within a tolerance
-    /// to avoid spamming SaveSettings on DWM-frame fudge.
+    /// Once a tracked client is logged in, puts the account's saved window
+    /// position back (position only: AC sizes its own window from its
+    /// resolution), then saves the window's rect to the profile whenever a new
+    /// one has held for a while, so the player's own moves survive a restart.
+    /// The decisions are AcWindowPlacementRule's (2026-11-15, a #rynth-issues
+    /// report, 2026-11-14: a saved logout-size rect shrank the next login's
+    /// window and cut the HUD off).
     /// </summary>
     private void ApplyOrPersistWindowPlacement(
         Process process,
         bool graphicsReady,
         IReadOnlyDictionary<int, LaunchContextRecord> activeContexts,
-        IReadOnlyDictionary<int, SessionStateRecord> activeSessions)
+        IReadOnlyDictionary<int, SessionStateRecord> activeSessions,
+        bool engineRemembersWindow)
     {
+        // 2026-11-15, report R-20261115-160655-1201: the engine's opt-in "Remember Game Window
+        // Position" (engine.json RememberAcWindowPosition, AcWindowChrome) keeps its own rect per
+        // character, the launcher one per account. Both moving the window after a login means two
+        // saved spots fighting over it, each saving the other's move 30 s later. The player who
+        // turned the engine's option on chose it, so while it is on the launcher stays out: no
+        // restore and no save. The client counts as placed, so turning the option off later in
+        // the session only starts the saves again and never moves the window late.
+        if (engineRemembersWindow)
+        {
+            _windowSavePending.Remove(process.Id);
+            if (_windowPositionAppliedPids.Add(process.Id))
+                LauncherDiag.Info($"WindowPos PID {process.Id}: left to the engine (its Remember Game Window Position is on).");
+            return;
+        }
+
         string? accountName = null;
         string? serverName = null;
         if (activeSessions.TryGetValue(process.Id, out SessionStateRecord? s))
@@ -4282,8 +5442,11 @@ internal partial class MainWindow : Window
         if (hwnd == IntPtr.Zero)
             hwnd = FindLargestVisibleWindowForProcess(process.Id);
 
-        bool hasSaved = profile.WindowX.HasValue && profile.WindowY.HasValue
-                        && profile.WindowWidth.HasValue && profile.WindowHeight.HasValue;
+        AcWindowPlacementRule.Placement? saved =
+            profile.WindowX.HasValue && profile.WindowY.HasValue && profile.WindowWidth.HasValue && profile.WindowHeight.HasValue
+                ? new AcWindowPlacementRule.Placement(profile.WindowX.Value, profile.WindowY.Value,
+                                                      profile.WindowWidth.Value, profile.WindowHeight.Value)
+                : null;
 
         // Only act once AC reports IsLoggedIn — graphicsReady fires while AC
         // is still in its small login window, and AC will resize itself again
@@ -4293,122 +5456,103 @@ internal partial class MainWindow : Window
         // a transient size that gets restored too early next launch.
         bool loggedIn = activeSessions.TryGetValue(process.Id, out SessionStateRecord? sess) && sess.IsLoggedIn;
         if (!loggedIn)
-            return;
-
-        if (!_windowPositionAppliedPids.Contains(process.Id))
         {
-            _windowPositionAppliedPids.Add(process.Id);
-
-            if (hwnd == IntPtr.Zero)
-            {
-                LauncherDiag.Info($"WindowPos PID {process.Id} ({accountName}@{serverName}): hwnd=0 — cannot restore or capture.");
-                return;
-            }
-
-            if (hasSaved)
-            {
-                SetWindowPos(
-                    hwnd,
-                    IntPtr.Zero,
-                    profile.WindowX!.Value,
-                    profile.WindowY!.Value,
-                    profile.WindowWidth!.Value,
-                    profile.WindowHeight!.Value,
-                    SWP_NOZORDER | SWP_NOACTIVATE);
-                LauncherDiag.Info($"WindowPos PID {process.Id} ({accountName}@{serverName}): restored to ({profile.WindowX},{profile.WindowY},{profile.WindowWidth}x{profile.WindowHeight}).");
-                return;
-            }
-            // No saved position — don't capture immediately. The window may still
-            // be at character-select/login size. Record the baseline on the next
-            // poll and only persist once the user actually moves or resizes it.
+            // A rect pending from before the logout must not count its time at
+            // character select toward StableFor and save itself on the relogin.
+            _windowSavePending.Remove(process.Id);
+            return;
         }
 
+        DateTime nowUtc = DateTime.UtcNow;
+        if (!_windowLoginSeenUtc.TryGetValue(process.Id, out DateTime loginSeenUtc))
+            _windowLoginSeenUtc[process.Id] = loginSeenUtc = nowUtc;
+
         if (hwnd == IntPtr.Zero)
+        {
+            if (_windowPositionAppliedPids.Add(process.Id))
+                LauncherDiag.Info($"WindowPos PID {process.Id} ({accountName}@{serverName}): hwnd=0 — cannot restore or capture.");
             return;
+        }
 
         if (!GetWindowRect(hwnd, out WinRect rect))
             return;
+        var current = new AcWindowPlacementRule.Placement(rect.Left, rect.Top, rect.Right - rect.Left, rect.Bottom - rect.Top);
 
-        int x = rect.Left;
-        int y = rect.Top;
-        int w = rect.Right - rect.Left;
-        int h = rect.Bottom - rect.Top;
-
-        if (w < 200 || h < 200)
-            return;
-
-        // Reject windows parked off-screen — AC places the window at (-10000,-10000)
-        // during startup before moving it into view. Multi-monitor setups can have
-        // negative coords, but never this negative.
-        if (x < -2000 || y < -2000)
-            return;
-
-        const int Tolerance = 2;
-
-        // On first observation with no saved position, record the current rect as
-        // baseline in memory without persisting. Only save once the window moves
-        // or resizes away from that baseline — that's user intent, not a transient.
-        if (!hasSaved)
+        // ── Restore: position only, once per client ──────────────────────────
+        // Until it is decided nothing is saved, so the saved spot can't be
+        // overwritten by AC's placement while the restore still waits for AC
+        // to reach the saved size.
+        if (!_windowPositionAppliedPids.Contains(process.Id))
         {
-            if (!_baselineWindowRects.TryGetValue(process.Id, out var baseline))
+            if (saved is AcWindowPlacementRule.Placement sv)
             {
-                _baselineWindowRects[process.Id] = (x, y, w, h);
-                return; // wait for the user to move/resize before saving
+                if (!AcWindowPlacementRule.IsCapturable(current))
+                    return;   // parked off-screen / still tiny: look again next tick
+                if (!_windowSizeSinceUtc.TryGetValue(process.Id, out var size) || size.w != current.Width || size.h != current.Height)
+                    _windowSizeSinceUtc[process.Id] = size = (current.Width, current.Height, nowUtc);
+                AcWindowPlacementRule.RestoreDecision d = AcWindowPlacementRule.DecideRestore(
+                    sv, current.Width, current.Height, nowUtc - size.since, nowUtc - loginSeenUtc, MonitorWorkAreas());
+                if (d.Action == AcWindowPlacementRule.RestoreAction.Wait)
+                    return;
+                _windowPositionAppliedPids.Add(process.Id);
+                if (d.Action == AcWindowPlacementRule.RestoreAction.Move)
+                {
+                    // SWP_NOSIZE: the size stays AC's own; it renders at its
+                    // resolution, and a smaller window crops the game and the HUD.
+                    SetWindowPos(hwnd, IntPtr.Zero, d.X, d.Y, 0, 0,
+                                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                    // 2026-11-21: a saved size that is not the window's is never applied; say so once.
+                    if (GetClientRect(hwnd, out WinRect client)
+                        && AcWindowPlacementRule.SavedSizeIgnored(sv.Width, sv.Height, current.Width, current.Height,
+                               client.Right - client.Left, client.Bottom - client.Top) is string ignored)
+                        LauncherDiag.Info($"WindowPos PID {process.Id} ({accountName}@{serverName}): {ignored}.");
+                    LauncherDiag.Info(d.Clamped
+                        ? $"WindowPos PID {process.Id} ({accountName}@{serverName}): restored position to ({d.X},{d.Y}), pulled onto the screen from ({sv.X},{sv.Y}); size left to AC ({current.Width}x{current.Height})."
+                        : $"WindowPos PID {process.Id} ({accountName}@{serverName}): restored position to ({d.X},{d.Y}); size left to AC ({current.Width}x{current.Height}).");
+                    return;
+                }
+                LauncherDiag.Info($"WindowPos PID {process.Id} ({accountName}@{serverName}): saved position ({sv.X},{sv.Y}) not restored ({d.Why}); left where AC put it.");
             }
-
-            bool movedFromBaseline = Math.Abs(baseline.x - x) > Tolerance
-                || Math.Abs(baseline.y - y) > Tolerance
-                || Math.Abs(baseline.w - w) > Tolerance
-                || Math.Abs(baseline.h - h) > Tolerance;
-            if (!movedFromBaseline)
-                return;
-        }
-        else
-        {
-            bool changed = Math.Abs(profile.WindowX!.Value - x) > Tolerance
-                || Math.Abs(profile.WindowY!.Value - y) > Tolerance
-                || Math.Abs(profile.WindowWidth!.Value - w) > Tolerance
-                || Math.Abs(profile.WindowHeight!.Value - h) > Tolerance;
-            if (!changed)
-                return;
+            else
+            {
+                // No saved position — nothing to put back. The first capturable
+                // rect becomes the baseline below; only a move away from it
+                // (the player's) is ever saved.
+                _windowPositionAppliedPids.Add(process.Id);
+            }
         }
 
-        // ── Reject AC's character-select / login window ──────────────────────
-        // IsLoggedIn latches true for the whole acclient.exe process: it is set
-        // once at the first LoginComplete and is deliberately never flipped back
-        // at char-select (so the stuck-client reaper can't kill a healthy in-game
-        // client — see SessionStateRegistry). So when the player logs a character
-        // back out to character-select, AC shrinks its own window to the small
-        // login/char-select size while this method still sees loggedIn==true and
-        // would happily persist that tiny rect over the real in-game geometry.
-        // Next launch then restores the tiny size and the game is unplayable.
-        //
-        // AC's char-select/login window is *much* smaller than any window a player
-        // games in, so treat a capture that collapses the window below half the
-        // established in-game area as that transient window and skip it. Growth
-        // and moderate resizes (genuine user intent) still persist; a profile
-        // whose saved size was already corrupted small self-heals on the first
-        // resize back up to a real in-game size.
-        int refW = profile.WindowWidth ?? 0;
-        int refH = profile.WindowHeight ?? 0;
-        if ((refW <= 0 || refH <= 0) && _baselineWindowRects.TryGetValue(process.Id, out var refRect))
+        // ── Save: only a rect that held for StableFor ────────────────────────
+        if (saved is null && AcWindowPlacementRule.IsCapturable(current) && !_baselineWindowRects.ContainsKey(process.Id))
         {
-            refW = refRect.w;
-            refH = refRect.h;
-        }
-        if (refW > 0 && refH > 0 && (long)w * h * 2L < (long)refW * refH)
-        {
-            LauncherDiag.Info($"WindowPos PID {process.Id} ({accountName}@{serverName}): ignored char-select/login shrink ({w}x{h}, <50% of in-game {refW}x{refH}).");
+            _baselineWindowRects[process.Id] = (current.X, current.Y, current.Width, current.Height);
             return;
         }
+        AcWindowPlacementRule.Placement? reference = saved
+            ?? (_baselineWindowRects.TryGetValue(process.Id, out var b)
+                ? new AcWindowPlacementRule.Placement(b.x, b.y, b.w, b.h)
+                : null);
 
-        _baselineWindowRects[process.Id] = (x, y, w, h);
-        profile.WindowX = x;
-        profile.WindowY = y;
-        profile.WindowWidth = w;
-        profile.WindowHeight = h;
-        SaveSettings();
-        LauncherDiag.Info($"WindowPos PID {process.Id} ({accountName}@{serverName}): saved ({x},{y},{w}x{h}).");
+        _windowSavePending.TryGetValue(process.Id, out AcWindowPlacementRule.Pending? pending);
+        AcWindowPlacementRule.SaveDecision save = AcWindowPlacementRule.DecideSave(current, reference, ref pending, nowUtc);
+        _windowSavePending[process.Id] = pending;
+
+        switch (save.Action)
+        {
+            case AcWindowPlacementRule.SaveAction.LoginShrink:
+                if (save.FirstSeen)
+                    LauncherDiag.Info($"WindowPos PID {process.Id} ({accountName}@{serverName}): ignored char-select/login shrink ({current.Width}x{current.Height}, <50% of in-game {reference!.Value.Width}x{reference.Value.Height}).");
+                return;
+            case AcWindowPlacementRule.SaveAction.Save:
+                _baselineWindowRects[process.Id] = (current.X, current.Y, current.Width, current.Height);
+                profile.WindowX = current.X;
+                profile.WindowY = current.Y;
+                profile.WindowWidth = current.Width;
+                profile.WindowHeight = current.Height;
+                SaveSettings();
+                LauncherDiag.Info($"WindowPos PID {process.Id} ({accountName}@{serverName}): saved ({current.X},{current.Y},{current.Width}x{current.Height}), unchanged for {AcWindowPlacementRule.StableFor.TotalSeconds:0} s.");
+                return;
+        }
     }
 
     /// <summary>
@@ -4441,7 +5585,17 @@ internal partial class MainWindow : Window
         if (hwnd == IntPtr.Zero)
             return;
 
-        SetWindowTextW(hwnd, desired);
+        // SetWindowText waits for the client's thread to take WM_SETTEXT, with no
+        // time limit, and this runs on the launcher's UI thread every tick: one
+        // frozen client froze the launcher (2026-10-22, +Buffy). Reading the title
+        // never waits on another process, so skip the send when it already reads
+        // right; otherwise give up on a hung or busy window and try next tick.
+        string current;
+        try { current = process.MainWindowTitle; } catch { current = string.Empty; }
+        if (string.Equals(current, desired, StringComparison.Ordinal))
+            return;
+
+        SendMessageTimeoutW(hwnd, WM_SETTEXT, IntPtr.Zero, desired, SMTO_ABORTIFHUNG, 250, out _);
     }
 
     private static string ComputeDesiredWindowTitle(
@@ -4707,8 +5861,15 @@ internal partial class MainWindow : Window
         foreach (LaunchAccountProfile account in GetCheckedLaunchAccounts())
         {
             LaunchServerProfile? server = ResolveServerForAccount(account);
-            if (HasTrackedPresence(account, server, activeContexts, activeSessions))
+            if (HasTrackedPresence(account, server, activeContexts, activeSessions) || HeadlessAlreadyRunning(account))
                 continue;
+
+            // No server profile (deleted, or never picked): never launched on another server.
+            if (server == null)
+            {
+                MaybeLogAutoLaunchNoServer(account, nowUtc);
+                continue;
+            }
 
             if (IsServerKnownDown(server))
             {
@@ -4787,6 +5948,18 @@ internal partial class MainWindow : Window
         AppendActivity($"Auto launch waiting for {account.DisplayName}: {AcLaunchArgumentBuilder.MissingPasswordMessage(account.AccountName)}");
     }
 
+    private void MaybeLogAutoLaunchNoServer(LaunchAccountProfile account, DateTime nowUtc)
+    {
+        if (_autoLaunchNoServerNoticeTimesUtc.TryGetValue(account.Id, out DateTime lastNoticeUtc) &&
+            nowUtc - lastNoticeUtc < AutoLaunchNeedsPasswordLogCooldown)
+        {
+            return;
+        }
+
+        _autoLaunchNoServerNoticeTimesUtc[account.Id] = nowUtc;
+        AppendActivity($"Auto launch skipped for {account.DisplayName}: {AccountServerRules.NoServerMessage(account, _settings.ServerProfiles.Count > 0)}");
+    }
+
     private bool IsServerKnownDown(LaunchServerProfile? server)
     {
         if (server == null)
@@ -4825,7 +5998,7 @@ internal partial class MainWindow : Window
         // Dispose the Process[] only if WE allocated it here (standalone call). When
         // called from RefreshSessionState the array is passed in and that caller owns it.
         bool ownTargets = targets is null;
-        targets ??= _injector.FindTargetProcesses();
+        targets ??= FindClientProcesses();   // headless clients have session files too
         HashSet<int> activePids = targets.Select(process => process.Id).ToHashSet();
 
         activeContexts ??= LaunchContextStore.ReadForActiveProcesses(activePids);
@@ -4960,16 +6133,23 @@ internal partial class MainWindow : Window
             // "(None)" at the top — selecting it opts out of auto-login for this account
             detectedCharacters.Insert(0, LaunchAccountProfile.NoneOption);
 
+            string? wanted = account.CharacterName == LaunchAccountProfile.NoneOption
+                ? LaunchAccountProfile.NoneOption
+                : !string.IsNullOrWhiteSpace(account.CharacterName) && detectedCharacters.Contains(account.CharacterName)
+                    ? account.CharacterName
+                    : null;
+            // This runs every 2 s: refill a dropdown only when its list or choice changed, so the
+            // Launcher tab isn't refilled (and its selection events raised) for nothing.
+            if (dropdown.ItemsSource is IEnumerable<string> shown && shown.SequenceEqual(detectedCharacters)
+                && Equals(dropdown.SelectedItem as string, wanted))
+                continue;
+
+            KeepLauncherScroll();
             _suppressLaunchTargetCharacterSelectionChanged = true;
             try
             {
                 dropdown.ItemsSource = detectedCharacters;
-                if (account.CharacterName == LaunchAccountProfile.NoneOption)
-                    dropdown.SelectedItem = LaunchAccountProfile.NoneOption;
-                else
-                    dropdown.SelectedItem = !string.IsNullOrWhiteSpace(account.CharacterName) && detectedCharacters.Contains(account.CharacterName)
-                        ? account.CharacterName
-                        : null;
+                dropdown.SelectedItem = wanted;
             }
             finally
             {
@@ -5078,6 +6258,7 @@ internal partial class MainWindow : Window
 
     private void RefreshServerProfileDisplay()
     {
+        KeepLauncherScroll();
         int selectedIndex = ServerProfilesList.SelectedIndex;
         _suppressPrimarySelectionChanged = true;
         try

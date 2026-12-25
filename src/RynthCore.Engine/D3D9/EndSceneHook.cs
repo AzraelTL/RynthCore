@@ -140,8 +140,10 @@ internal static class EndSceneHook
 
         ResetInstallState(installSource);
 
-        // Vtable discovery uses a NULLREF device to avoid GPU contention
-        // with the game's render thread. Retry once on failure.
+        // LAST RESORT since 2026-11-19 (D3D9Bootstrapper takes EndScene from AC's own
+        // device, AcGameDevice): this creates a second D3D9 device, which can make AC's
+        // exclusive full-screen device lost. Vtable discovery uses a NULLREF device to
+        // avoid GPU contention with the game's render thread. Retry once on failure.
         const int maxAttempts = 2;
         for (int attempt = 1; attempt <= maxAttempts; attempt++)
         {
@@ -189,7 +191,7 @@ internal static class EndSceneHook
         InstallFromEndSceneAddress(DecalD3D9.ResolvedEndScene);
     }
 
-    public static void InstallFromDevice(IntPtr pDevice)
+    public static void InstallFromDevice(IntPtr pDevice, string installSource = "real-device")
     {
         if (_installed)
             return;
@@ -200,7 +202,7 @@ internal static class EndSceneHook
             return;
         }
 
-        ResetInstallState("real-device");
+        ResetInstallState(installSource);
 
         IntPtr deviceVTable = Marshal.ReadIntPtr(pDevice);
         IntPtr endSceneAddress = Marshal.ReadIntPtr(deviceVTable, DeviceVTableIndex.EndScene * IntPtr.Size);
@@ -246,8 +248,16 @@ internal static class EndSceneHook
         int status = MinHook.MH_DisableHook(_endSceneAddr);
         RynthLog.D3D9($"EndSceneHook: Disable = {MinHook.StatusString(status)}");
 
-        // Let the render thread return through the trampoline.
-        Thread.Sleep(80);
+        // Let the render thread return through the trampoline: wait until no call is inside
+        // the detour (the old fixed 80 ms sleep was a guess), with a cap
+        // so a wedged render thread can't hang the unload. A short grace after zero covers
+        // the few instructions between the counter and the trampoline's return.
+        long drainStart = Environment.TickCount64;
+        while (Volatile.Read(ref _inDetour) > 0 && Environment.TickCount64 - drainStart < 1000)
+            Thread.Sleep(5);
+        if (Volatile.Read(ref _inDetour) > 0)
+            RynthLog.D3D9($"EndSceneHook: {Volatile.Read(ref _inDetour)} EndScene call(s) still inside the detour after 1 s; going on.");
+        Thread.Sleep(10);
 
         DeviceResetHook.Uninstall();
         EngineFrameController.Shutdown();
@@ -296,12 +306,31 @@ internal static class EndSceneHook
         }
     }
 
+    // AC's own EndScene (and whatever AC does until the next frame): the hang watchdog's
+    // step goes back to "outside the engine" first.
+    private static int CallOriginalEndScene(IntPtr pDevice)
+    {
+        MainThreadHangWatchdog.Step = null;
+        return _originalEndScene!(pDevice);
+    }
+
+    // Calls currently inside EndSceneDetour (Uninstall waits for zero).
+    private static int _inDetour;
+
     private static int EndSceneDetour(IntPtr pDevice)
+    {
+        Interlocked.Increment(ref _inDetour);
+        try { return EndSceneDetourBody(pDevice); }
+        finally { Interlocked.Decrement(ref _inDetour); }
+    }
+
+    private static int EndSceneDetourBody(IntPtr pDevice)
     {
         // Liveness beacon for MainThreadHangWatchdog — this detour runs on AC's
         // main/render thread every frame (even with the ImGui backend disabled),
         // so a stalled beat means the main thread is wedged. Must never throw.
         try { MainThreadHangWatchdog.MainThreadBeat(); } catch { }
+        MainThreadHangWatchdog.Step = "EndScene: engine frame";
         try
         {
             if (!_offscreenFilterDisabled && !DX9Backend.IsRenderingToBackBuffer(pDevice))
@@ -320,7 +349,7 @@ internal static class EndSceneHook
                 // fall back with Decal; without Decal nothing changes.
                 if (DecalD3D9.Enabled ||
                     (_skipCount < MaxOffscreenSkipsBeforeFallback && offscreenElapsedMs < OffscreenFallbackDelayMs))
-                    return _originalEndScene!(pDevice);
+                    return CallOriginalEndScene(pDevice);
 
                 _offscreenFilterDisabled = true;
                 RynthLog.D3D9($"EndSceneHook: Falling back to unfiltered EndScene after {_skipCount} skipped offscreen pass(es) over {offscreenElapsedMs}ms.");
@@ -343,6 +372,10 @@ internal static class EndSceneHook
                 try { PowerbarHooks.TickHide(); } catch { /* never let this bring down EndScene */ }
                 // Per-frame retail health/stamina/mana bars visibility ("Hide retail vitals").
                 try { RetailVitalsHooks.TickHide(); } catch { /* never let this bring down EndScene */ }
+                // Per-frame retail toolbar + shortcut bar visibility ("Hide retail toolbar").
+                try { RetailToolbarHooks.TickHide(); } catch { /* never let this bring down EndScene */ }
+                // Per-frame retail spell bar visibility ("Hide retail spell bar"; idle while it's off).
+                try { RetailSpellbarHooks.TickHide(); } catch { /* never let this bring down EndScene */ }
             }
 
             if (_renderCount == 1 && _offscreenFilterDisabled && _skipCount > 0)
@@ -396,7 +429,7 @@ internal static class EndSceneHook
                         // New hook confirmed live — safe to free the old
                         // trampoline now.
                         MinHook.MH_RemoveHook(oldAddr);
-                        return _originalEndScene!(pDevice);
+                        return CallOriginalEndScene(pDevice);
                     }
 
                     RynthLog.D3D9("EndSceneHook: Rehook failed — restoring original hook.");
@@ -419,7 +452,7 @@ internal static class EndSceneHook
                 }
 
                 if (_renderCount < WarmupFrames)
-                    return _originalEndScene!(pDevice);
+                    return CallOriginalEndScene(pDevice);
 
                 _uiActivated = true;
                 RynthLog.D3D9("EndSceneHook: Warmup complete - initializing ImGui.");
@@ -448,6 +481,7 @@ internal static class EndSceneHook
             // The UI hides between characters: nothing is drawn at character select or
             // on the way out, and it's back the moment login completes (an engine
             // reload synthesises login for a player already in the world).
+            MainThreadHangWatchdog.Step = "EndScene: overlay blit and ImGui submit";
             try
             {
                 if (Compatibility.LoginLifecycleHooks.HasObservedLoginComplete)
@@ -540,6 +574,6 @@ internal static class EndSceneHook
         catch { /* never let the cap take EndScene down */ }
         _videoPatchTimer.Restart();
 
-        return _originalEndScene!(pDevice);
+        return CallOriginalEndScene(pDevice);
     }
 }

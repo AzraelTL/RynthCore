@@ -3,11 +3,11 @@
 //  Per-panel text size for the in-client (ImGui) panels. Sizes 0-10; 0 is the
 //  normal size, each step is 10% bigger, and the last one ("yourjokin") is
 //  2.5x. Stored for the whole PC in %LOCALAPPDATA%\RynthCore\panel_text_size.txt
-//  as "Title=size" lines; set from Settings > Display or from a window's own
+//  as "Title=size" lines; set from Settings > Interface or from a window's own
 //  title bar (the text size button, Ctrl+wheel; ImGuiPanelHost). One size
 //  ("All Panels") applies to every panel unless "Size each panel separately"
 //  is on. The toolbar (the icon bar, ImGuiBar) has its own size, the "chrome"
-//  row (Settings > Display > Toolbar, the bar's right-click menu, Ctrl+wheel on
+//  row (Settings > Interface > Toolbar, the bar's right-click menu, Ctrl+wheel on
 //  the bar, /rc ui barsize); it is independent of All Panels and per-panel sizes.
 // ============================================================================
 
@@ -21,7 +21,7 @@ namespace RynthCore.Engine.UI;
 internal static class PanelTextScale
 {
     /// <summary>Picker labels, index = size.</summary>
-    public static readonly string[] SizeNames = { "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "yourjokin" };
+    public static readonly string[] SizeNames = { "100%", "110%", "120%", "130%", "140%", "150%", "160%", "170%", "180%", "190%", "250%" };
 
     private static readonly float[] Scales = { 1.0f, 1.1f, 1.2f, 1.3f, 1.4f, 1.5f, 1.6f, 1.7f, 1.8f, 1.9f, 2.5f };
 
@@ -158,7 +158,7 @@ internal static class PanelTextScale
     {
         step = Math.Clamp(step, 0, SizeNames.Length - 1);
         int pct = (int)MathF.Round(Factor(step) * 100f);
-        return step == 0 ? "normal (100%)" : $"{SizeNames[step]} ({pct.ToString(CultureInfo.InvariantCulture)}%)";
+        return step == 0 ? "normal (100%)" : pct.ToString(CultureInfo.InvariantCulture) + "%";
     }
 
     /// <summary>Font size factor for a size step.</summary>
@@ -207,7 +207,7 @@ internal static class PanelTextScale
             Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
             var lines = new List<string>();
             foreach (var kv in Sizes) lines.Add($"{kv.Key}={kv.Value.ToString(CultureInfo.InvariantCulture)}");
-            File.WriteAllLines(FilePath, lines);
+            AtomicFile.WriteAllLines(FilePath, lines);
         }
         catch { }
     }

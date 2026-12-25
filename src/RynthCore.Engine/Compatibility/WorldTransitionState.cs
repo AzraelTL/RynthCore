@@ -2,7 +2,7 @@
 //  RynthCore.Engine - Compatibility/WorldTransitionState.cs
 //
 //  Is the player in a world transition: dead, in portal space (teleporting), or
-//  within SettleMs after either, or after a landblock JUMP (a teleport, not walking
+//  within SettleMs (1 s) after either, or after a landblock JUMP (a teleport, not walking
 //  into the next landblock)? AC is then tearing objects down and loading new ones,
 //  and nothing the engine queued for the main thread may run against it.
 //
@@ -17,9 +17,15 @@
 //    - once it ends, work queued at or before the last moment a drain saw the
 //      transition is DROPPED (casts, selects, uses, moves, appraisals: the plugins
 //      re-send what they still want), EXCEPT teardown work: stops and cancels (autorun
-//      off, a motion off, StopMovement, StopCompletely, CancelAttack, a container close),
+//      off, a motion off, StopMovement, StopCompletely, a container close),
 //      which still run, in queue order, as one group. A dropped stop can leave the
 //      character running or turning, and AcMainThreadQueue never drops stops.
+//      Raises (AcMainThreadQueue's Train: the player's own click on a Skills window, a
+//      CM_Train game action that touches no world object) are kept the same way: held,
+//      then sent (2026-11-20: dropped, a raise clicked in portal space was lost unseen).
+//
+//    - a CancelAttack isn't held (2026-12-24): it is only a message to the server, which
+//      repeats the attack until it comes (AttackCancelSlot).
 //
 //  Walking across a landblock boundary is not a transition: it happens constantly in a
 //  fight, AC streams the neighbour in without tearing the player's world down, and a 5 s
@@ -43,7 +49,14 @@ namespace RynthCore.Engine.Compatibility;
 
 internal sealed class WorldTransitionState
 {
-    public const long SettleMs = 5_000;
+    /// <summary>
+    /// The hold after a death, a portal or a landblock jump ends. 1 s since 2026-12-05 (was 5 s, from the 10-13
+    /// robustness PR, set from one crash): every plugin's use, give, cast, attack and walk was turned away for the
+    /// first 5 s after each landing, with no word of it. RynthAi couldn't fight or heal where a Thread drops you,
+    /// and a script's item use 3 s after a portal was refused (14 s lost to every death in a script that
+    /// re-enters after dying). Tom asked for 1 s. Dead and in portal space still hold the whole time.
+    /// </summary>
+    public const long SettleMs = 1_000;
 
     /// <summary>
     /// A transition held this long without a break opens the gate. A real death + portal +
@@ -176,6 +189,17 @@ internal sealed class WorldTransitionState
     public bool InTransition(long nowMs) => Enabled && !Overridden && RawInTransition(nowMs);
 
     public enum Verdict { Run, Hold, Drop }
+
+    /// <summary>
+    /// A wait for the server's answer to something the player queued (a raise: the Skills panels'
+    /// 5 s lock, TrainingApi's Busy) can't run out while a transition holds the queue: nothing has
+    /// been sent yet. While <paramref name="inTransition"/>, a wait still running
+    /// (<paramref name="untilMs"/> after <paramref name="nowMs"/>) is pushed to at least
+    /// <paramref name="windowMs"/> from now, so its full window starts once the queue lets the action
+    /// go. Anything else is returned as it is (no wait, a wait already over, or no transition).
+    /// </summary>
+    public static long HoldDeadline(long untilMs, long nowMs, bool inTransition, long windowMs)
+        => inTransition && untilMs > nowMs ? Math.Max(untilMs, nowMs + windowMs) : untilMs;
 
     /// <summary>
     /// A drain's check for the head of a queue: true = hold everything queued now. Records the

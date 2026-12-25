@@ -8,7 +8,7 @@ using RynthCore.App.Avalonia;
 // Tests for the launcher's Available plugins list, plugin installs (verified, with progress and
 // Cancel), Remove, old feeds without descriptions, the download meter, and the front page's
 // update card. A throwaway signing key signs feeds served by a local HttpListener.
-internal static class Program
+internal static partial class Program
 {
     private static int _fails, _asserts;
     private static void Check(bool cond, string msg)
@@ -35,6 +35,7 @@ internal static class Program
         _ = Task.Run(() => Serve(http));
         try
         {
+            await Run(nameof(SignatureTests), () => { SignatureTests.Run(Check); return Task.CompletedTask; });
             await Run(nameof(AvailableIsFeedMinusInstalled), AvailableIsFeedMinusInstalled);
             await Run(nameof(PluginNamesAndServerSplit), () => { PluginNamesAndServerSplit(); return Task.CompletedTask; });
             await Run(nameof(OnlyRynthLuaIsAutomatic), OnlyRynthLuaIsAutomatic);
@@ -54,13 +55,16 @@ internal static class Program
             await Run(nameof(MeterThrottlesAndFinishes), MeterThrottlesAndFinishes);
             await Run(nameof(ProgressTextFormats), ProgressTextFormats);
             await Run(nameof(UpdateCardStates), UpdateCardStates);
+            await Run(nameof(MapUpdatesOnItsOwnSetting), MapUpdatesOnItsOwnSetting);
             await Run(nameof(UpdateCardDownloading), UpdateCardDownloading);
             await Run(nameof(UpdateCardWhatsNew), UpdateCardWhatsNew);
             await Run(nameof(TooNewPluginIsNotInstalled), TooNewPluginIsNotInstalled);
             await Run(nameof(TooNewPluginWithoutCoreApiSaysTheApi), TooNewPluginWithoutCoreApiSaysTheApi);
             await Run(nameof(TooNewUpdateIsHeldBack), TooNewUpdateIsHeldBack);
             await Run(nameof(TooNewCompanionWaits), TooNewCompanionWaits);
+            await Run(nameof(RenamedPluginTakesOldPlace), RenamedPluginTakesOldPlace);
             await Run(nameof(MinEngineApiAtOrBelowInstalledIsFine), MinEngineApiAtOrBelowInstalledIsFine);
+            await RollbackTests();
         }
         finally
         {
@@ -81,6 +85,28 @@ internal static class Program
     }
 
     private static Task Run(string name, Action test) => Run(name, () => { test(); return Task.CompletedTask; });
+
+    // "Update RynthNav map automatically": the map updates by itself with plugin updates turned
+    // off, never takes plugin updates with it, and a rollback's hold or a cancelled map download
+    // still stop it. Plugin updates keep following their own setting.
+    private static void MapUpdatesOnItsOwnSetting()
+    {
+        static AutoUpdatePolicy.Plan D(bool autoPlugins, bool autoMap, bool held = false, bool plugins = true, bool map = true, bool cancelled = false) =>
+            AutoUpdatePolicy.Decide(autoPlugins, autoMap, held, plugins, map, cancelled);
+
+        var mapOnly = D(autoPlugins: false, autoMap: true);
+        Check(mapOnly.NavData && !mapOnly.Plugins && mapOnly.Any, "plugins off, map on: the map alone");
+        var both = D(autoPlugins: true, autoMap: true);
+        Check(both.NavData && both.Plugins, "both on: both");
+        var pluginsOnly = D(autoPlugins: true, autoMap: false);
+        Check(pluginsOnly.Plugins && !pluginsOnly.NavData, "map off: plugins only");
+        Check(!D(autoPlugins: false, autoMap: false).Any, "both off: nothing by itself");
+        Check(!D(autoPlugins: true, autoMap: true, held: true).Any, "a rollback's hold stops both");
+        Check(!D(autoPlugins: false, autoMap: true, cancelled: true).Any, "a map download cancelled this session isn't started again");
+        Check(!D(autoPlugins: false, autoMap: true, map: false).Any, "no map update pending: nothing");
+        var noPlugins = D(autoPlugins: true, autoMap: true, plugins: false);
+        Check(!noPlugins.Plugins && noPlugins.NavData, "no plugin update pending: the map alone");
+    }
 
     // ── Fixtures ─────────────────────────────────────────────────────────────
 
@@ -275,7 +301,7 @@ internal static class Program
         var f = Setup("olddesc", descriptions: false, extraPlugins: new[] { "RynthSomethingElse" });
         var c = await f.Upd.CheckAsync(new[] { f.RynthAiPath });
         Check(c.Manifest.Plugins.All(p => p.Description == ""), "an old feed parses with no descriptions");
-        Check(c.Available.Single(a => a.Entry.Name == "RynthOracle").Description == "Quests, character, titles and leaderboards.",
+        Check(c.Available.Single(a => a.Entry.Name == "RynthOracle").Description == "Quests, character and titles.",
             "a missing description falls back to the launcher's table");
         Check(c.Available.Single(a => a.Entry.Name == "RynthNav").Description.Contains("540 MB"), "RynthNav's says how big its map is");
         Check(c.Available.Single(a => a.Entry.Name == "RynthSomethingElse").Description == "", "a plugin the table doesn't know: no description, still listed");
@@ -433,6 +459,44 @@ internal static class Program
         f.Upd.InstalledEngineApi = Installed + 1;
         var after = await f.Upd.CheckAsync(new[] { f.RynthAiPath, chat, nav });
         Check(after.Plugins.Single(p => p.Entry.Name == "RynthChat").State == RynthUpdater.PluginState.NeedsUpdate, "updated once RynthCore catches up");
+    }
+
+    /// <summary>EhRadar became RynthRadar (2026-12-19): the new one is installed and listed in the old one's place.</summary>
+    private static async Task RenamedPluginTakesOldPlace()
+    {
+        var f = Setup("renamed", extraPlugins: new[] { "RynthRadar" });
+        string eh = Path.Combine(f.Suite, "EhRadar", "RynthCore.Plugin.EhRadar.dll");
+        Directory.CreateDirectory(Path.GetDirectoryName(eh)!);
+        File.WriteAllBytes(eh, new byte[] { 1, 2, 3 });
+        var c = await f.Upd.CheckAsync(new[] { f.RynthAiPath, eh });
+        var rr = c.Companions.SingleOrDefault(x => x.Entry.Name == "RynthRadar");
+        Check(rr != null && rr.Replaces == eh && rr.Path == Path.Combine(f.Suite, "RynthRadar", FileOf("RynthRadar")),
+            "a listed EhRadar brings RynthRadar, beside it, to replace it: " + rr?.Path);
+        Check(!c.Available.Any(a => a.Entry.Name == "RynthRadar"), "and it isn't offered separately as well");
+        Check(c.Companions.Single(x => x.Entry.Name == "RynthLua").Replaces == null, "a split (RynthLua) replaces nothing");
+        var done = await f.Upd.InstallCompanionsAsync(c);
+        Check(done.Any(d => d.Entry.Name == "RynthRadar") && File.Exists(rr!.Path), "RynthRadar installed");
+
+        var paths = new List<string> { f.RynthAiPath, eh };
+        var disabled = new List<string> { eh };
+        Check(PluginListEdits.Replace(paths, disabled, eh, rr!.Path), "the list changes");
+        Check(paths.SequenceEqual(new[] { f.RynthAiPath, rr.Path }), "RynthRadar in the list, EhRadar out: " + string.Join(";", paths));
+        Check(disabled.SequenceEqual(new[] { rr.Path }), "unticked as EhRadar was");
+        Check(File.Exists(eh), "the old file is left on disk");
+        var again = await f.Upd.CheckAsync(paths);
+        Check(!again.Companions.Any(x => x.Entry.Name == "RynthRadar"), "done once");
+
+        // Both listed (the player added RynthRadar by hand): nothing to download, EhRadar still comes out.
+        var g = Setup("renamed-both", extraPlugins: new[] { "RynthRadar" });
+        string eh2 = Path.Combine(g.Suite, "EhRadar", "RynthCore.Plugin.EhRadar.dll"), rr2 = Path.Combine(g.Suite, "Mine", FileOf("RynthRadar"));
+        foreach (string file in new[] { eh2, rr2 }) { Directory.CreateDirectory(Path.GetDirectoryName(file)!); File.WriteAllBytes(file, new byte[] { 4 }); }
+        var both = await g.Upd.CheckAsync(new[] { g.RynthAiPath, eh2, rr2 });
+        var x2 = both.Companions.SingleOrDefault(x => x.Entry.Name == "RynthRadar");
+        Check(x2 != null && x2.Path == rr2 && x2.Replaces == eh2, "both listed: the player's RynthRadar stays, EhRadar is taken out");
+        var p2 = new List<string> { g.RynthAiPath, eh2, rr2 };
+        PluginListEdits.Replace(p2, new List<string>(), eh2, rr2);
+        Check(p2.SequenceEqual(new[] { g.RynthAiPath, rr2 }), "one radar left");
+        Check(!(await g.Upd.CheckAsync(new[] { g.RynthAiPath })).Companions.Any(x => x.Entry.Name == "RynthRadar"), "no EhRadar: no RynthRadar forced on anyone");
     }
 
     private static async Task TooNewCompanionWaits()

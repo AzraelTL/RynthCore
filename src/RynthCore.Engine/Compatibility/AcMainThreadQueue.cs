@@ -107,6 +107,9 @@ internal static class AcMainThreadQueue
         // class. Carries the 5 hold-flags packed into A (bit0=shift, bit1=W,
         // bit2=X, bit3=Z, bit4=C).
         LaunchJumpWithMotion,
+        // v102 SetMotionSpeed: a movement motion at a fraction of full speed (CommandInterpreter::MovePlayer).
+        // A = motion, B = on(1)/off(0), C = the speed's float bits, D = hold (0 none, 1 walk, 2 run).
+        SetMotionSpeed,
         // v70 WieldItem: CM_Inventory::Event_GetAndWieldItem (the 0x001A GetAndWieldItem
         // game action) is an inventory send like GiveObjectTo, so it runs here too.
         WieldItem,
@@ -124,15 +127,8 @@ internal static class AcMainThreadQueue
         SalvageOpen,
         SalvageAddItem,
         SalvageExecute,
-        // CancelAttack marshalled 2026-09-29: CM_Combat::Event_CancelAttack (0x1B7) is
-        // the same CM_Combat game-action sender class as Melee/Missile/ChangeCombatMode
-        // but was called straight from the plugin pump. It rides the RING (not a side
-        // queue) on purpose: every RynthAi caller pairs it with ring actions
-        // (StopCompletely, ChangeCombatMode, MoveItemInternal) and it must land after
-        // any attack already queued, so FIFO order with those is what matters. When a
-        // gesture defers the ring, the paired actions wait too, so the teardown stays
-        // one ordered group.
-        CancelAttack,
+        // (CancelAttack rode the ring here until 2026-12-24: it waited behind what was queued
+        // before it and through portal space, while the server went on shooting. AttackCancelSlot.)
         // SetAutonomyLevel marshalled 2026-09-29: CM_Movement::Event_AutonomyLevel
         // (0xF752 game-action send) is exported to plugins as SetAutonomyLevelFn and
         // was the only movement sender still called straight from the plugin pump.
@@ -164,7 +160,7 @@ internal static class AcMainThreadQueue
     // Four payload slots cover every routed action (the 4th was added for
     // MoveItemInternal/SplitStackInternal: id, container, slot, amount). Floats are
     // carried as their IEEE bit pattern in a uint slot (BitConverter round-trip).
-    private readonly struct Entry(AcMainThreadQueue.ActionKind kind, uint a, uint b, uint c, uint d, long at, int epoch)
+    private readonly struct Entry(AcMainThreadQueue.ActionKind kind, uint a, uint b, uint c, uint d, long at, int epoch, long heldAt, int cancels)
     {
         public readonly ActionKind Kind = kind;
         public readonly uint A = a;
@@ -175,6 +171,10 @@ internal static class AcMainThreadQueue
         public readonly long At = at;
         /// <summary>The login it was queued in (<see cref="NewLoginEpoch"/>).</summary>
         public readonly int Epoch = epoch;
+        /// <summary>The gesture defer's held-time total when it was queued (GestureDeferRule.HeldTotalMs).</summary>
+        public readonly long HeldAt = heldAt;
+        /// <summary>The cancels asked for when it was queued: an attack from before the latest is not sent (AttackCancelSlot).</summary>
+        public readonly int Cancels = cancels;
     }
 
     // ── Age and login epoch of queued work (2026-10-06) ──────────────────────────
@@ -198,6 +198,9 @@ internal static class AcMainThreadQueue
 
     private const long DrainDeferMaxMs = 2_500;
     private const long StaleActionMs = 1_500;
+    // A start held behind gesture waits isn't late for that time (R-20261209-002250-6372), but one
+    // older than this all told is dropped however long it was held.
+    private const long StaleActionHardMaxMs = 4_000;
     private const long LateActionLogMs = 1_000;
     private const long CastDeferMaxMs = 3_000;
     private const long RequestIdMaxAgeMs = 15_000;
@@ -238,7 +241,7 @@ internal static class AcMainThreadQueue
 
     /// <summary>
     /// An attack, a stance change or a movement start: dropped when older than StaleActionMs at
-    /// run time. Stops (autorun off, a motion off, StopMovement, StopCompletely, CancelAttack) and
+    /// run time. Stops (autorun off, a motion off, StopMovement, StopCompletely) and
     /// item actions are never dropped.
     /// </summary>
     private static bool DropsWhenStale(in Entry e) => e.Kind switch
@@ -247,6 +250,7 @@ internal static class AcMainThreadQueue
         ActionKind.ChangeCombatMode => true,
         ActionKind.SetAutoRun => e.A != 0,
         ActionKind.SetMotion => e.B != 0,
+        ActionKind.SetMotionSpeed => e.B != 0,
         ActionKind.DoMovement or ActionKind.TurnToHeading or ActionKind.Jump
             or ActionKind.CommenceJump or ActionKind.TapJump or ActionKind.DoJumpAutonomous
             or ActionKind.LaunchJumpWithMotion => true,
@@ -267,10 +271,20 @@ internal static class AcMainThreadQueue
     {
         ActionKind.SetAutoRun => a == 0,
         ActionKind.SetMotion => b == 0,
-        ActionKind.StopMovement or ActionKind.StopCompletely or ActionKind.CancelAttack
-            or ActionKind.CloseContainer => true,
+        ActionKind.SetMotionSpeed => b == 0,
+        ActionKind.StopMovement or ActionKind.StopCompletely or ActionKind.CloseContainer => true,
         _ => false,
     };
+
+    /// <summary>
+    /// Kept through a world transition (held while it lasts, then run, not dropped): the teardown
+    /// group, and a raise (Train). A raise is the player's own click on a Skills window (the engine's
+    /// Skills panel, a plugin's through TrainingApi), a CM_Train game action that reads and changes no
+    /// world object, and ACE takes it whenever it lands (Player.HandleActionRaise* / TrainSkill check
+    /// only the XP or the credits). Dropped, a raise clicked in portal space was lost with no word to
+    /// the player (2026-11-20); the panels now say it waits for the landing.
+    /// </summary>
+    private static bool KeptThroughTransition(in Entry e) => IsTeardown(e) || e.Kind == ActionKind.Train;
 
     // World-transition drops: counted, and folded into the rate-limited stale summary line.
     private static long _transitionDropped;
@@ -286,6 +300,7 @@ internal static class AcMainThreadQueue
     {
         ActionKind.SetAutoRun => e.A != 0 ? "SetAutoRun(on)" : "SetAutoRun(off)",
         ActionKind.SetMotion => e.B != 0 ? $"SetMotion(0x{e.A:X8}, on)" : $"SetMotion(0x{e.A:X8}, off)",
+        ActionKind.SetMotionSpeed => e.B != 0 ? $"SetMotionSpeed(0x{e.A:X8}, {BitConverter.UInt32BitsToSingle(e.C):0.00})" : $"SetMotionSpeed(0x{e.A:X8}, off)",
         ActionKind.ChangeCombatMode => $"ChangeCombatMode({e.A})",
         ActionKind.UseObject => $"UseObject(0x{e.A:X8})",
         ActionKind.MeleeAttack or ActionKind.MissileAttack => $"{e.Kind}(0x{e.A:X8})",
@@ -341,7 +356,7 @@ internal static class AcMainThreadQueue
         // Dead / portaling / settling: a start queued now would be dropped when the window
         // ends anyway (WorldTransitionState), so it is refused here and never takes a slot a
         // stop needs. Stops and cancels are always taken (the reserve keeps room for them).
-        var r = _ring.TryEnqueue(new Entry(kind, a, b, c, d, NowMs, Volatile.Read(ref _loginEpoch)),
+        var r = _ring.TryEnqueue(new Entry(kind, a, b, c, d, NowMs, Volatile.Read(ref _loginEpoch), _gestureDefer.HeldTotalMs, _cancel.Generation),
                                  teardown, PlayerLifecycleLog.InWorldTransition);
         if (r == ActionRing<Entry>.Admit.Queued) return true;
         // Full: drop rather than block or fall back to an off-thread AC mutation - a dropped
@@ -365,8 +380,32 @@ internal static class AcMainThreadQueue
         Enqueue(ActionKind.MissileAttack, targetId, unchecked((uint)attackHeight),
                 BitConverter.SingleToUInt32Bits(accuracyLevel));
 
-    public static bool EnqueueCancelAttack() =>
-        Enqueue(ActionKind.CancelAttack, 0, 0, 0);
+    // Its own slot, not the ring: sent at the next drain whatever holds the ring, and the attack
+    // requests queued before it are not sent at all (AttackCancelSlot).
+    private static readonly AttackCancelSlot _cancel = new();
+    private static long _attacksWithdrawn;
+
+    /// <summary>Queued attack requests a cancel took back before they were sent.</summary>
+    public static long AttacksWithdrawnCount => Interlocked.Read(ref _attacksWithdrawn);
+
+    public static bool EnqueueCancelAttack()
+    {
+        _cancel.Request(NowMs, Volatile.Read(ref _loginEpoch));
+        return true;
+    }
+
+    /// <summary>A cancel is being sent straight from AC's main thread: attacks still queued go with it.</summary>
+    public static void WithdrawQueuedAttacks()
+    {
+        if (!IsDraining) _cancel.WithdrawQueued();   // the drain's own cancel already took back those before it
+    }
+
+    private static void DrainCancel()
+    {
+        if (!_cancel.Take(NowMs, Volatile.Read(ref _loginEpoch), out long age)) return;
+        if (age > LateActionLogMs) NoteStale("CancelAttack", age, dropped: false);
+        try { CombatActionHooks.CancelAttack(); } catch { }
+    }
 
     public static bool EnqueueDoMovement(uint motion, float speed, int holdKey) =>
         Enqueue(ActionKind.DoMovement, motion, unchecked((uint)holdKey),
@@ -474,6 +513,9 @@ internal static class AcMainThreadQueue
 
     public static bool EnqueueSetMotion(uint motion, bool enabled) =>
         Enqueue(ActionKind.SetMotion, motion, enabled ? 1u : 0u, 0);
+
+    public static bool EnqueueSetMotionSpeed(uint motion, bool enabled, float speed, int hold) =>
+        Enqueue(ActionKind.SetMotionSpeed, motion, enabled ? 1u : 0u, BitConverter.SingleToUInt32Bits(speed), (uint)hold);
 
     public static bool EnqueueJump(float extent) =>
         Enqueue(ActionKind.Jump, BitConverter.SingleToUInt32Bits(extent), 0, 0);
@@ -613,7 +655,77 @@ internal static class AcMainThreadQueue
     // Gesture-phase defer state for the action ring (mirrors the cast slot's
     // 56e6946 guard; see DrainDeferTickCap note below for why we PROCEED
     // rather than drop after the cap).
-    private static long _drainDeferSinceMs;
+    private static readonly GestureDeferRule _gestureDefer = new(DrainDeferMaxMs);
+
+    // The client's two motion queues, logged while they stay busy with no swing (MotionQueueWatch).
+    private static readonly MotionQueueWatch _motionWatch = new();
+    // Attack requests wait out a pending swing or cast (SwingHoldRule).
+    private static readonly SwingHoldRule _swingHold = new();
+    private const long SwingHoldLogEveryMs = 30_000;
+    private static long _swingsHeld;
+    private static long _swingHoldLogAt;
+
+    private const long MotionLookEveryMs = 50;
+    private static long _nextMotionLook;
+
+    /// <summary>
+    /// Main thread, in the world, whether or not anything is queued: tells the gesture defer about
+    /// swings and an emptied list it would miss while the ring is empty, and logs a list that stays busy.
+    /// Reads the list's head and the attack flag; the lists are only walked when a line is due.
+    /// </summary>
+    private static void LookAtMotionQueue(long now)
+    {
+        if (SwingBacklogAction.TakeRequest())
+        {
+            string result = "/rc clearswings: " + SwingBacklogAction.Run();
+            try { RynthLog.Compat(result); } catch { }
+            try { ClientHelperHooks.WriteToChat("[RC] " + result, 1); } catch { }
+        }
+        if (now < _nextMotionLook || !PlayerPhysicsHooks.IsInitialized) return;
+        _nextMotionLook = now + MotionLookEveryMs;
+        if (!PlayerPhysicsHooks.TryGetPendingMotionHead(out IntPtr head))
+        {
+            _motionWatch.Reset();
+            return;
+        }
+        bool? swinging = ClientActionGates.TryReadAttacking(out bool atk) ? atk : null;
+        _gestureDefer.Observe(head, swinging, now);
+        if (head == IntPtr.Zero) _swingHold.Emptied();
+        MotionQueueWatch.Say say = _motionWatch.Look(head != IntPtr.Zero, swinging != false, now);   // unreadable flag: nothing said
+        if (say == MotionQueueWatch.Say.Nothing) return;
+        string line = say == MotionQueueWatch.Say.Emptied
+            ? $"MotionQueue: empty again after {_motionWatch.LastBusyMs} ms busy."
+            : $"MotionQueue: busy {_motionWatch.BusyMs(now)} ms, {_motionWatch.NoSwingMs(now)} ms with no swing. {MotionQueueText()}";
+        try { RynthLog.Compat(line); } catch { }
+    }
+
+    private static string MotionQueueText()
+    {
+        try
+        {
+            if (!PlayerPhysicsHooks.TryReadAnimQueue(out var q)) return "Queues: not readable.";
+            return MotionQueueWatch.Describe(q.Motions, q.MotionActions, q.HeadMotion, q.Anims, q.AnimActions, q.HeadAnim,
+                q.AnimGroups, q.Counter, q.Framerate, q.Forward, q.JumpCharge, PlayerPhysicsHooks.AnimQueueWalkCap);
+        }
+        catch { return "Queues: not readable."; }
+    }
+
+    /// <summary>
+    /// True: the attack is dropped, as the character still has an action motion to play. A queue
+    /// that can't be read holds nothing.
+    /// </summary>
+    private static bool HoldsSwing(long now)
+    {
+        if (!PlayerPhysicsHooks.TryReadAnimQueue(out var q)) return false;
+        if (!_swingHold.Hold(q.MotionActions, now)) return false;
+        _swingsHeld++;
+        if (_swingHoldLogAt == 0 || now - _swingHoldLogAt >= SwingHoldLogEveryMs)
+        {
+            _swingHoldLogAt = now;
+            try { RynthLog.Compat($"AcMainThreadQueue: {_swingsHeld} attack request(s) held so far; {q.MotionActions} swing(s) or cast(s) still to play."); } catch { }
+        }
+        return true;
+    }
 
     public static void Drain()
     {
@@ -647,6 +759,10 @@ internal static class AcMainThreadQueue
 
         // Keep the off-thread combat-mode cache true to the client (stale after a hot reload).
         CombatModeHooks.MainThreadRefresh();
+
+        // A cancel goes first, through a gesture and a world transition: a bare message to the
+        // server, which repeats the attack by itself until it comes (AttackCancelSlot).
+        DrainCancel();
 
         // Deep-audit finding #22 (2026-06-18): these three queues are
         // documented as deliberately separate from the gesture-gated action
@@ -695,7 +811,12 @@ internal static class AcMainThreadQueue
         // dropped yet. Once it ends, the loop below drops what was queued during it, except
         // stops and cancels, which run in order as one teardown group.
         if (holding)
+        {
+            _motionWatch.Reset();
             return;
+        }
+
+        LookAtMotionQueue(gateNow);
 
         // ── Gesture-phase serialization (extends the 56e6946 anim-walk guard
         // to the whole ring) ─────────────────────────────────────────────────
@@ -716,16 +837,31 @@ internal static class AcMainThreadQueue
         if (_ring.Count > 0)
         {
             // In milliseconds (was 250 Drain calls: 2 s to over 10 s depending on the frame rate).
-            if (PlayerPhysicsHooks.TryGetCastGestureInProgress(out bool gestureInFlight) && gestureInFlight)
+            // A head that stays the same motion past the cap is stuck, not playing, and is not
+            // waited on again until it changes (GestureDeferRule, R-20261123-152528-b02d).
+            if (PlayerPhysicsHooks.TryGetPendingMotionHead(out IntPtr motionHead))
             {
                 long nowDefer = NowMs;
-                if (_drainDeferSinceMs == 0) _drainDeferSinceMs = nowDefer;
-                gestureSafeOnly = nowDefer - _drainDeferSinceMs <= DrainDeferMaxMs;
+                bool? swinging = ClientActionGates.TryReadAttacking(out bool atk) ? atk : null;
+                gestureSafeOnly = _gestureDefer.Defer(motionHead, nowDefer, swinging, out bool becameWedged);
+                if (becameWedged)
+                {
+                    string line = _gestureDefer.WedgedBusy
+                        ? $"AcMainThreadQueue: the character's motion queue has not emptied for {_gestureDefer.BusyAgeMs(nowDefer)} ms with no swing " +
+                          $"(R-20261211-215744-dd10): queued actions ({_ring.Count}) no longer wait for it until it empties or a swing starts."
+                        : $"AcMainThreadQueue: the character's motion queue has had the same motion first for {_gestureDefer.HeadAgeMs(nowDefer)} ms " +
+                          $"(0x{motionHead.ToInt64():X}): taken as stuck, queued actions ({_ring.Count}) no longer wait for it until it changes.";
+                    line += " " + MotionQueueText();
+                    try { RynthLog.Compat(line); } catch { }
+                    try { Net.FlightRecorder.Mark(Net.FlightMark.Note, text: line); } catch { }
+                }
             }
-            if (!gestureSafeOnly) _drainDeferSinceMs = 0;
+            else
+                _gestureDefer.Unread(NowMs);
         }
         long runAt = NowMs;
         int epochNow = Volatile.Read(ref _loginEpoch);
+        long heldNow = _gestureDefer.HeldTotalMs;
         // Bounded to what is queued now plus a capacity's worth: an action that re-queues
         // itself can never spin the main thread.
         int budget = Capacity * 2;
@@ -734,13 +870,22 @@ internal static class AcMainThreadQueue
             if (gestureSafeOnly && !RunsDuringGesture(e.Kind)) break;
             _ring.Pop();
             long age = runAt - e.At;
-            if (PlayerLifecycleLog.DecideQueued(runAt, e.At, IsTeardown(e)) == WorldTransitionState.Verdict.Drop)
+            if (e.Kind is ActionKind.MeleeAttack or ActionKind.MissileAttack or ActionKind.NativeAttack && _cancel.Withdrawn(e.Cancels))
+            {
+                Interlocked.Increment(ref _attacksWithdrawn);
+                continue;
+            }
+            if (PlayerLifecycleLog.DecideQueued(runAt, e.At, KeptThroughTransition(e)) == WorldTransitionState.Verdict.Drop)
             {
                 NoteTransitionDrop(Describe(e), age);
                 if (e.Kind == ActionKind.SalvageDirect) TakeSalvageDirectList(e.B);   // free its list slot
                 continue;
             }
-            if (e.Epoch != epochNow || (age > StaleActionMs && DropsWhenStale(e)))
+            // The time it spent held behind gesture waits doesn't count (R-20261209-002250-6372):
+            // a wait runs to 2.5 s, longer than the 1.5 s limit, so a start held to the cap was
+            // always dropped and a character with a busy motion list could never walk.
+            if (e.Epoch != epochNow
+                || (DropsWhenStale(e) && GestureDeferRule.StartIsStale(age, heldNow - e.HeldAt, StaleActionMs, StaleActionHardMaxMs)))
             {
                 NoteStale(Describe(e) + (e.Epoch != epochNow ? " (queued before this login)" : ""), age, dropped: true);
                 if (e.Kind == ActionKind.SalvageDirect) TakeSalvageDirectList(e.B);   // free its list slot
@@ -748,6 +893,8 @@ internal static class AcMainThreadQueue
             }
             if (age > LateActionLogMs)
                 NoteStale(Describe(e), age, dropped: false);
+            if (e.Kind is ActionKind.MeleeAttack or ActionKind.MissileAttack or ActionKind.NativeAttack && HoldsSwing(runAt))
+                continue;
 
             try
             {
@@ -763,9 +910,6 @@ internal static class AcMainThreadQueue
                     case ActionKind.MissileAttack:
                         CombatActionHooks.MissileAttack(e.A, unchecked((int)e.B),
                             BitConverter.UInt32BitsToSingle(e.C));
-                        break;
-                    case ActionKind.CancelAttack:
-                        CombatActionHooks.CancelAttack();
                         break;
                     case ActionKind.DoMovement:
                         MovementActionHooks.DoMovement(e.A,
@@ -876,6 +1020,9 @@ internal static class AcMainThreadQueue
                     case ActionKind.SetMotion:
                         CommandInterpreterHooks.SetMotion(e.A, e.B != 0);
                         break;
+                    case ActionKind.SetMotionSpeed:
+                        CommandInterpreterHooks.RunSetMotionSpeed(e.A, e.B != 0, BitConverter.UInt32BitsToSingle(e.C), (int)e.D, out _);
+                        break;
                 }
             }
             catch
@@ -886,21 +1033,21 @@ internal static class AcMainThreadQueue
             }
         }
         // The gesture-safe entries emptied the ring: the next held entry gets its own full defer.
-        if (gestureSafeOnly && _ring.Count == 0) _drainDeferSinceMs = 0;
+        if (gestureSafeOnly && _ring.Count == 0) _gestureDefer.RingEmptied(NowMs);
     }
 
     /// <summary>
     /// Entries that run while a gesture is in flight (2026-10-14). Each is what the retail
     /// client does from a key press at any moment, swing or not: the target select, the
     /// keyboard attack (ClientCombatSystem StartAttackRequest/EndAttackRequest, which the client
-    /// itself holds until the motion allows) and the 0x1B7 cancel. With a crossbow or bow a
+    /// itself holds until the motion allows). With a crossbow or bow a
     /// gesture is in flight nearly all the time, so these waited up to DrainDeferMaxMs every
     /// cycle (Silentkelpie: target select and attacks 1.0-1.9 s late, stale attacks dropped).
     /// Stance changes, movement, raw attack packets and item moves stay deferred.
     /// </summary>
     internal static bool RunsDuringGesture(ActionKind kind) => kind switch
     {
-        ActionKind.SetSelectedObject or ActionKind.NativeAttack or ActionKind.CancelAttack => true,
+        ActionKind.SetSelectedObject or ActionKind.NativeAttack => true,
         _ => false,
     };
 
@@ -1006,12 +1153,16 @@ internal static class AcMainThreadQueue
     // main-thread-only like 0xC8. Same shape as the RequestId slot: its own small
     // queue, NOT the gesture-deferred action ring (a packet send doesn't perturb the
     // motion graph and a health query must not wait out a swing). Callers ignore the
-    // result and only want the async 0x01C0 reply, so a target already waiting here is
-    // not queued twice. Pre-sized, so enqueue does not allocate.
+    // result and only want the async 0x01C0 reply, so a target that is already the LAST
+    // one waiting here is not queued twice. Only the last: the server streams health for
+    // the most recent query, so "pet, then the fight target again" must keep that order
+    // even when the fight target was already queued before the pet (deduping against any
+    // earlier entry left the stream on the pet). Pre-sized, so enqueue does not allocate.
     private const int MaxQueryHealthQueue = 64;
     private static readonly System.Collections.Generic.Queue<(uint Id, long At, int Epoch)> _queryHealthQueue = new(MaxQueryHealthQueue);
     private static readonly object _queryHealthLock = new();
     private static int _queryHealthPending; // lock-free "anything queued?" for the per-frame drain
+    private static uint _queryHealthLastId;  // the newest entry's id (under _queryHealthLock)
 
     // Pump-thread enqueue. Drops (returns false) if the queue is full.
     public static bool EnqueueQueryHealth(uint targetId)
@@ -1019,14 +1170,15 @@ internal static class AcMainThreadQueue
         if (targetId == 0) return false;
         lock (_queryHealthLock)
         {
-            foreach (var q in _queryHealthQueue)
-                if (q.Id == targetId) return true; // already pending; one reply answers both
+            if (_queryHealthQueue.Count > 0 && _queryHealthLastId == targetId)
+                return true; // already the last pending; one reply answers both, the order holds
             if (_queryHealthQueue.Count >= MaxQueryHealthQueue)
             {
                 Interlocked.Increment(ref _dropped);
                 return false;
             }
             _queryHealthQueue.Enqueue((targetId, NowMs, Volatile.Read(ref _loginEpoch)));
+            _queryHealthLastId = targetId;
             Volatile.Write(ref _queryHealthPending, _queryHealthQueue.Count);
             return true;
         }
@@ -1130,12 +1282,16 @@ internal static class AcMainThreadQueue
     // Dispatch() itself (rather than at each caller) covers all three at once.
     // A full command line can't ride the uint Entry ring, so it gets its own
     // string queue, same shape as the WriteToChat slot above.
-    private static readonly System.Collections.Generic.Queue<(string Text, long At, int Epoch)> _chatCommandQueue = new();
+    private static readonly System.Collections.Generic.Queue<(string Text, long At, int Epoch, ChatCommandOrigin Origin)> _chatCommandQueue = new();
     private static readonly object _chatCommandLock = new();
     private const int MaxChatCommandQueue = 64;
 
     // Off-thread enqueue. Drops (returns false) if the queue is full.
-    public static bool EnqueueChatCommand(string text)
+    public static bool EnqueueChatCommand(string text) => EnqueueChatCommand(text, ChatCommandOrigin.Script);
+
+    // The same, saying who sent the line (Player: a RynthCore hotkey), for the answer of an engine
+    // /rc command (ChatCommandDispatcher.Dispatch, RynthCoreChatCommands).
+    public static bool EnqueueChatCommand(string text, ChatCommandOrigin origin)
     {
         lock (_chatCommandLock)
         {
@@ -1144,7 +1300,7 @@ internal static class AcMainThreadQueue
                 Interlocked.Increment(ref _dropped);
                 return false;
             }
-            _chatCommandQueue.Enqueue((text, NowMs, Volatile.Read(ref _loginEpoch)));
+            _chatCommandQueue.Enqueue((text, NowMs, Volatile.Read(ref _loginEpoch), origin));
             return true;
         }
     }
@@ -1162,7 +1318,7 @@ internal static class AcMainThreadQueue
         int epoch = Volatile.Read(ref _loginEpoch);
         while (budget-- > 0)
         {
-            (string Text, long At, int Epoch) item;
+            (string Text, long At, int Epoch, ChatCommandOrigin Origin) item;
             lock (_chatCommandLock)
             {
                 if (_chatCommandQueue.Count == 0) return;
@@ -1173,7 +1329,7 @@ internal static class AcMainThreadQueue
                 NoteStale("a chat command", now - item.At, dropped: true);
                 continue;
             }
-            try { ChatCommandDispatcher.Dispatch(item.Text); }
+            try { ChatCommandDispatcher.Dispatch(item.Text, item.Origin); }
             catch { }
         }
     }
@@ -1224,6 +1380,7 @@ internal static class AcMainThreadQueue
     {
         ActionKind.SetAutoRun => e.A == 0,
         ActionKind.SetMotion => e.B == 0,
+        ActionKind.SetMotionSpeed => e.B == 0,
         ActionKind.StopMovement or ActionKind.StopCompletely => true,
         _ => false,
     };

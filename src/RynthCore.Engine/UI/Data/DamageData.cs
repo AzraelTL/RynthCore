@@ -28,6 +28,7 @@ using System.Runtime.InteropServices;
 using System.Text.Json;
 using RynthCore.Engine.Compatibility;
 using RynthCore.Engine.Plugins;
+using RynthCore.MonsterRules;
 using RynthCore.Engine.UI.Panels;
 
 namespace RynthCore.Engine.UI.Data;
@@ -61,6 +62,9 @@ internal sealed class DamageRow
     public List<DamageTierStat> Tiers = new();
     /// <summary>The synthetic top "Default" line (wcid 0).</summary>
     public bool IsDefault;
+    /// <summary>Evades, resists, attacks and spells both ways since login (the row's optional "mstats",
+    /// DamageRowStats.cs); null when the plugin sends none.</summary>
+    public DamageRowStats? Stats;
 }
 
 internal sealed class DamageTierStat
@@ -137,10 +141,12 @@ internal sealed class MonsterRulesSnapshot
     /// <summary>An exact-name rule exists for <paramref name="name"/> (it doesn't inherit Default).</summary>
     public bool HasCustomRule(string name) => _custom.Contains(name);
 
+    /// <summary>The rule <paramref name="name"/> stands for: a name rule by its name, a rule with no name by
+    /// DamageCommands.ExprKey (its match expression). Never Default.</summary>
     public MonstersPanel.Rule? FindRule(string name)
     {
         foreach (MonstersPanel.Rule r in Parsed.Rules)
-            if (!r.Name.Equals("Default", StringComparison.OrdinalIgnoreCase) && r.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+            if (DamageCommands.IsRule(r, name))
                 return r;
         return null;
     }
@@ -303,6 +309,7 @@ internal sealed unsafe class DamageSource : UiSource<DamageView>
                 if (e.TryGetProperty("hitRate", out var hr)) row.HitRate = hr.GetDouble();
                 if (e.TryGetProperty("targeted", out var tg)) row.Targeted = tg.GetBoolean();
                 if (e.TryGetProperty("nearby", out var nb)) row.Nearby = nb.GetBoolean();
+                row.Stats = DamageRowStats.Parse(e);
                 if (e.TryGetProperty("tiers", out var tarr) && tarr.ValueKind == JsonValueKind.Array)
                     foreach (JsonElement te in tarr.EnumerateArray())
                         row.Tiers.Add(new DamageTierStat
@@ -605,46 +612,60 @@ internal static unsafe class DamageCommands
     /// <summary>
     /// Edits <paramref name="name"/>'s exact-name rule on the plugin's latest
     /// rules (read fresh here, so an edit can't clobber one made elsewhere).
-    /// A monster that inherits Default gets a copy of Default first, inserted
-    /// right after it so the specific rule wins. "Default" edits Default itself.
-    /// <paramref name="copyFrom"/>: the rule to copy instead of Default when the monster has no
-    /// rule of its own yet (the name rule that covers it, so an edit doesn't swap its spells).
+    /// A monster without a rule of its own gets a copy of the name rule that covers it
+    /// (CopySourceFor), else of Default, inserted right after Default. "Default" edits Default itself.
+    /// <paramref name="copyFrom"/>: the rule to copy, when the caller names one.
     /// </summary>
     public static void EditRule(string name, Action<MonstersPanel.Rule> edit, string? copyFrom = null) => Run("edit rule", () =>
     {
         MonstersPanel.Payload? rules = FreshRules();
         if (rules == null) return;
-        edit(EnsureRule(rules, name, copyFrom));
+        MonstersPanel.Rule? rule = EnsureRule(rules, name, copyFrom);
+        if (rule == null) return;   // a rule with no name that is gone: never made again
+        edit(rule);
         PushRules(rules.Rules);
     }, rules: true);
 
     /// <summary>
-    /// The first rule other than Default whose name <paramref name="monsterName"/> contains, in list
-    /// order, the way RynthAi's targeting priority finds it (CombatManager.ScoreCandidate, which
-    /// goes by name only: a match expression doesn't limit the priority bonus).
+    /// The rule other than Default that covers <paramref name="monsterName"/>, the way RynthAi's
+    /// combat finds it (src\Shared\MonsterRuleMatch.cs, the same file RynthAi compiles): the most
+    /// specific name the monster's contains (exact, then the longest; equal lengths in list order).
+    /// By name only: the engine can't evaluate a match expression. It was the first in list order
+    /// until 2026-12-08, so a root-name rule and a rule for one kind won by where each sat.
     /// </summary>
     public static MonstersPanel.Rule? CoveringRule(List<MonstersPanel.Rule> rules, string monsterName)
-    {
-        foreach (MonstersPanel.Rule r in rules)
-        {
-            if (IsDefault(r) || string.IsNullOrWhiteSpace(r.Name)) continue;
-            if (monsterName.IndexOf(r.Name, StringComparison.OrdinalIgnoreCase) >= 0) return r;
-        }
-        return null;
-    }
+        => MonsterRuleMatch.Find(rules, monsterName, r => r.Name);
 
     /// <summary>Makes <paramref name="name"/> follow Default again (drops its exact-name rule).</summary>
     public static void ResetRule(string name) => Run("reset rule", () =>
     {
         MonstersPanel.Payload? rules = FreshRules();
         if (rules == null) return;
-        int i = rules.Rules.FindIndex(r => !IsDefault(r) && r.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+        int i = rules.Rules.FindIndex(r => IsRule(r, name));
         if (i < 0) return;
         rules.Rules.RemoveAt(i);
         PushRules(rules.Rules);
     }, rules: true);
 
     private static bool IsDefault(MonstersPanel.Rule r) => r.Name.Equals("Default", StringComparison.OrdinalIgnoreCase);
+
+    // A rule with no name goes by its match expression alone (species==Undead), for a monster no name rule
+    // covers (MonsterRuleMatch; VTank profiles bring such rules too). The panels pass a rule around by its
+    // name, so one with no name goes by ExprKey(its expression): KeyOf gives either, LabelOf what to show.
+    private const char ExprMark = '\u0001';
+
+    public static string ExprKey(string expression) => ExprMark + expression;
+
+    public static bool IsExprKey(string key) => key.Length > 0 && key[0] == ExprMark;
+
+    public static string KeyOf(MonstersPanel.Rule r) => string.IsNullOrWhiteSpace(r.Name) ? ExprKey(r.MatchExpression ?? "") : r.Name;
+
+    public static string LabelOf(string key) => IsExprKey(key) ? key.Substring(1) : key;
+
+    /// <summary>True when <paramref name="r"/> is the rule <paramref name="key"/> stands for (KeyOf). Never Default.</summary>
+    public static bool IsRule(MonstersPanel.Rule r, string key) => IsExprKey(key)
+        ? string.IsNullOrWhiteSpace(r.Name) && string.Equals(r.MatchExpression ?? "", key.Substring(1), StringComparison.Ordinal)
+        : !string.IsNullOrWhiteSpace(r.Name) && !IsDefault(r) && r.Name.Equals(key, StringComparison.OrdinalIgnoreCase);
 
     private static MonstersPanel.Payload? FreshRules()
     {
@@ -657,7 +678,7 @@ internal static unsafe class DamageCommands
         return p?.Rules == null || p.Rules.Count == 0 ? null : p;
     }
 
-    private static MonstersPanel.Rule EnsureRule(MonstersPanel.Payload rules, string name, string? copyFrom = null)
+    private static MonstersPanel.Rule? EnsureRule(MonstersPanel.Payload rules, string name, string? copyFrom = null)
     {
         int defIdx = rules.Rules.FindIndex(IsDefault);
         if (name.Equals("Default", StringComparison.OrdinalIgnoreCase))
@@ -667,15 +688,29 @@ internal static unsafe class DamageCommands
             rules.Rules.Add(created);
             return created;
         }
-        MonstersPanel.Rule? existing = rules.Rules.Find(r => !IsDefault(r) && r.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+        MonstersPanel.Rule? existing = rules.Rules.Find(r => IsRule(r, name));
         if (existing != null) return existing;
+        if (IsExprKey(name)) return null;   // a rule with no name isn't made by an edit (AddRule makes it)
         MonstersPanel.Rule s = defIdx >= 0 ? rules.Rules[defIdx] : new MonstersPanel.Rule { Name = "Default", UseBolt = true };
-        MonstersPanel.Rule? from = string.IsNullOrEmpty(copyFrom) ? null
+        MonstersPanel.Rule? from = string.IsNullOrEmpty(copyFrom) ? CopySourceFor(rules.Rules, name)
             : rules.Rules.Find(r => !IsDefault(r) && r.Name.Equals(copyFrom, StringComparison.OrdinalIgnoreCase));
         MonstersPanel.Rule clone = CopyOfDefault(from ?? s, name);
         if (from != null) { clone.OffhandId = from.OffhandId; clone.PetDamage = from.PetDamage; clone.AttackPower = from.AttackPower; clone.Kite = from.Kite; clone.PreferredDamage = from.PreferredDamage; }   // a name rule's own choices, kept
         rules.Rules.Insert(defIdx >= 0 ? defIdx + 1 : 0, clone);
         return clone;
+    }
+
+    /// <summary>
+    /// The rule a monster's own new rule starts as a copy of, when the edit names none: the name rule
+    /// that covers it (CoveringRule), so a debuff tick, the D button or the Prefer cell on one kind no
+    /// longer drops the root rule's damage type and weapon for Default's (2026-12-08: a problem report,
+    /// elements set by root name ignored after such an edit). Not a rule with a match expression: it
+    /// only sometimes applies, so the copy starts from Default (as the Priority cell does). Null = Default.
+    /// </summary>
+    public static MonstersPanel.Rule? CopySourceFor(List<MonstersPanel.Rule> rules, string name)
+    {
+        MonstersPanel.Rule? cover = CoveringRule(rules, name);
+        return cover != null && string.IsNullOrWhiteSpace(cover.MatchExpression) ? cover : null;
     }
 
     /// <summary>
@@ -691,6 +726,8 @@ internal static unsafe class DamageCommands
         ExVuln = s.ExVuln, PetDamage = "PAuto", AttackPower = "Default", Kite = "Default", PreferredDamage = "Auto",
         Fester = s.Fester, Broadside = s.Broadside, GravityWell = s.GravityWell,
         Imperil = s.Imperil, Yield = s.Yield, Vuln = s.Vuln,
+        Corrosion = s.Corrosion, Corruption = s.Corruption, DestructiveCurse = s.DestructiveCurse,
+        WeakeningCurse = s.WeakeningCurse, FesteringCurse = s.FesteringCurse,
         UseArc = s.UseArc, UseBolt = s.UseBolt, UseRing = s.UseRing, UseStreak = s.UseStreak, UseBlast = s.UseBlast, UseWall = s.UseWall,
         CustomDebuffs = s.CustomDebuffs,
     };
@@ -700,18 +737,21 @@ internal static unsafe class DamageCommands
     /// contains <paramref name="name"/>, and the expression too when one is given. Starts as a
     /// copy of Default and goes at the end of the list, so a monster's own rule (inserted
     /// after Default) still wins over it. An existing rule of that name only takes the expression.
+    /// With no name, the rule goes by the expression alone (species==Undead): it covers the monsters
+    /// no name rule covers, when the expression is true (MonsterRuleMatch).
     /// </summary>
     public static void AddRule(string name, string expression) => Run("add rule", () =>
     {
         name = name.Trim();
         expression = expression.Trim();
-        if (name.Length == 0 || name.Equals("Default", StringComparison.OrdinalIgnoreCase)) return;
+        if ((name.Length == 0 && expression.Length == 0) || name.Equals("Default", StringComparison.OrdinalIgnoreCase)) return;
         MonstersPanel.Payload? rules = FreshRules();
         if (rules == null) return;
-        MonstersPanel.Rule? existing = rules.Rules.Find(r => !IsDefault(r) && r.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+        string key = name.Length > 0 ? name : ExprKey(expression);
+        MonstersPanel.Rule? existing = rules.Rules.Find(r => IsRule(r, key));
         if (existing != null)
         {
-            if (expression.Length == 0) return;
+            if (expression.Length == 0 || name.Length == 0) return;   // nothing new
             existing.MatchExpression = expression;
         }
         else
@@ -743,14 +783,27 @@ internal static unsafe class DamageCommands
         ("Vuln",        "Vuln",     "Vulnerability (element-matched)"),
         ("Fester",      "Fester",   "Fester (Decrepitude's Grasp / Fester Other)"),
         ("Yield",       "Yield",    "Yield (Magic Yield Other)"),
-        ("Broadside",   "Broadside","Broadside (Missile Weapons Ineptitude)"),
-        ("GravityWell", "Gravity",  "Gravity Well (Vulnerability Other)"),
+        ("Broadside",   "Missile def", "Lower missile defense (Broadside of a Barn / Defenselessness Other):\nyour arrows, bolts and thrown weapons hit it more often"),
+        ("GravityWell", "Melee def", "Lower melee defense (Gravity Well / Vulnerability Other)"),
     };
 
-    /// <summary>The Damage panel's one-letter debuff marks, in DebuffDefs order.</summary>
+    /// <summary>The Void debuffs, cast with Void Magic (a character without it skips them). Drawn
+    /// as their own group: the faces lay DebuffDefs out in one row.</summary>
+    public static readonly (string Field, string Label, string Tip)[] VoidDebuffDefs =
+    {
+        ("Corrosion",        "Corrosion",   "Corrosion: Nether damage over about 15 seconds.\nA Void projectile; the damage starts when it hits."),
+        ("Corruption",       "Corruption",  "Corruption: Nether damage over about 30 seconds.\nA Void blast (a spread of projectiles); the damage starts when it hits."),
+        ("DestructiveCurse", "Destructive", "Destructive Curse: Nether damage over about 30 seconds."),
+        ("WeakeningCurse",   "Weakening",   "Weakening Curse: the monster does less damage (15 seconds)."),
+        ("FesteringCurse",   "Festering",   "Festering Curse: the monster is healed less (30 seconds)."),
+    };
+
+    /// <summary>The Damage panel's one-letter debuff marks, in DebuffDefs then VoidDebuffDefs order.</summary>
     public static readonly (string Field, char Letter)[] DebuffLetters =
     {
         ("Imperil", 'I'), ("Vuln", 'V'), ("Fester", 'F'), ("Yield", 'Y'), ("Broadside", 'B'), ("GravityWell", 'G'),
+        // Void: C Corrosion, R coRRuption, D Destructive Curse, W Weakening Curse, H Festering Curse (less healing).
+        ("Corrosion", 'C'), ("Corruption", 'R'), ("DestructiveCurse", 'D'), ("WeakeningCurse", 'W'), ("FesteringCurse", 'H'),
     };
 
     /// <summary>"IVF" for the debuffs a rule has on; X = an extra vuln, + = typed-in ones.</summary>

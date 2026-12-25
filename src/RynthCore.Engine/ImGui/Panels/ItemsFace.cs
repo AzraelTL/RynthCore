@@ -5,6 +5,9 @@
 //  and mana stone tapping (on/off, keep count, min max-mana to tap). A listed
 //  weapon the character no longer carries (RynthAi's missingIds) shows in amber
 //  with a warning icon and "(missing)", and says what to do in its tooltip.
+//  A shield row (Action "Shield") from a RynthAi that sends noBuff shows a
+//  "No buff" toggle in place of its element column: on = RynthAi never buffs
+//  that shield. Weapon rows are unchanged.
 //
 //  Edits change a private copy and save the whole payload (ItemsCommands,
 //  pump thread). A newer snapshot replaces the copy; snapshots from before
@@ -34,6 +37,7 @@ internal sealed class ItemsFace : IImGuiPanel
 
     private ItemsPanel.Payload _data = new();
     private long _seenVersion = -1, _savedAtVersion = -1;
+    private readonly NumberField _keep = new(), _minMana = new();
     private readonly Picker _picker = new("##items_pick");
 
     public void OnShown()
@@ -60,6 +64,10 @@ internal sealed class ItemsFace : IImGuiPanel
             "An entry whose item is gone but with an unlisted item of the same name in your pack\n" +
             "(a new stack of kits, a replacement weapon) is pointed at that item instead.\n" +
             "Does nothing while your inventory is still loading. Also: /ra items clean.");
+        // The other way: everything in the pack that belongs here and isn't listed yet (answers in chat).
+        AddSelected("##fill_from_pack", PhosphorIcons.Plus + " Add From Pack", "(weapons, healing kits, lockpicks, pet essences not listed yet)",
+            () => RynthAiCommands.ApplyRemoteCommand("sendchat", "/ra items fill"),
+            "Adds every weapon, healing kit, lockpick and pet essence in your pack that isn't listed yet.\nRynthAi says in chat what it added. Also: /ra items fill.");
 
         // Weapons
         Section("Weapons", bw);
@@ -87,8 +95,15 @@ internal sealed class ItemsFace : IImGuiPanel
                     int i = idx[k];
                     ItemsPanel.WeaponEntry wpn = _data.Weapons[i];
                     ImGuiNET.ImGui.PushID("w" + i);
-                    int r = Row(wpn.Name, wpn.Element, shown++, bw, _data.MissingIds.Contains(wpn.Id), k > 0, k < idx.Count - 1);
+                    int r = Row(wpn.Name, wpn.Element, shown++, bw, _data.MissingIds.Contains(wpn.Id), k > 0, k < idx.Count - 1,
+                        wpn.ShowsNoBuff ? wpn.NoBuff : null);
                     ImGuiNET.ImGui.PopID();
+                    if (r == 5)
+                    {
+                        wpn.NoBuff = !(wpn.NoBuff ?? false);
+                        Save();
+                        continue;
+                    }
                     // Up / down inside its group: the order is RynthAi's preference (the buff wand, the
                     // first weapon of a kind), and it couldn't be changed but by removing and re-adding.
                     if (r == 3 || r == 4)
@@ -177,15 +192,31 @@ internal sealed class ItemsFace : IImGuiPanel
         x += 66;
         dl.AddText(new Vector2(x, ty), Text, "Keep count:");
         x += ImGuiNET.ImGui.CalcTextSize("Keep count:").X + 6;
-        int keep = Spinner("##keep", _data.ManaStoneKeepCount, 1, 999, new Vector2(x, p.Y));
+        int keep = _keep.Draw("##keep", _data.ManaStoneKeepCount, 1, 999, new Vector2(x, p.Y));
         if (keep != _data.ManaStoneKeepCount) { _data.ManaStoneKeepCount = keep; Save(); }
         NextLine(new Vector2(p.X - 4, p.Y - 4), 30);
+        if (_data.ManaTapMacroOff is bool macroOff)
+        {
+            // Stones refill worn gear and drain tap loot with the macro stopped too.
+            p = ImGuiNET.ImGui.GetCursorScreenPos() + new Vector2(4, 0);
+            float my = p.Y + (22 - ImGuiNET.ImGui.GetFontSize()) * 0.5f;
+            dl.AddText(new Vector2(p.X, my), Text, "With macro off");
+            float mx = p.X + ImGuiNET.ImGui.CalcTextSize("With macro off").X + 6;
+            if (Button("##tapmacrooff", macroOff ? "ON" : "OFF", new Vector2(mx, p.Y), new Vector2(50, 22), macroOff ? OnText : Mute, macroOff ? OnBg : BtnFill))
+            {
+                _data.ManaTapMacroOff = !macroOff;
+                Save();
+            }
+            if (ImGuiNET.ImGui.IsItemHovered())
+                ImGuiNET.ImGui.SetTooltip("Mana stones refill your worn gear, and drain loot taken for tapping,\nwhile the macro is off too. OFF: only while the macro runs.");
+            NextLine(new Vector2(p.X - 4, p.Y), 28);
+        }
         if (_data.EnableManaTapping)
         {
             p = ImGuiNET.ImGui.GetCursorScreenPos() + new Vector2(4, 0);
             dl.AddText(new Vector2(p.X, p.Y + (22 - ImGuiNET.ImGui.GetFontSize()) * 0.5f), Text, "Min MaxMana to tap:");
             float sx = p.X + ImGuiNET.ImGui.CalcTextSize("Min MaxMana to tap:").X + 6;
-            int min = Spinner("##minmana", _data.ManaTapMinMana, 100, 99999, new Vector2(sx, p.Y));
+            int min = _minMana.Draw("##minmana", _data.ManaTapMinMana, 100, 99999, new Vector2(sx, p.Y));
             if (min != _data.ManaTapMinMana) { _data.ManaTapMinMana = min; Save(); }
             NextLine(new Vector2(p.X - 4, p.Y), 28);
         }
@@ -200,13 +231,15 @@ internal sealed class ItemsFace : IImGuiPanel
     private void TakeSnapshot()
     {
         var snap = UiSources.Items.Current;
-        if (snap == null || snap.Version == _seenVersion || snap.Version <= _savedAtVersion) return;
+        if (snap == null) { _seenVersion = -1; return; }   // RynthAi gone or reloaded: this face's list is no longer its list
+        if (snap.Version == _seenVersion || snap.Version <= _savedAtVersion) return;
         _seenVersion = snap.Version;
         _data = snap.Value.ParseCopy();
     }
 
     private void Save()
     {
+        if (_seenVersion < 0) return;   // no list from RynthAi yet (or RynthAi reloaded): saving would send an empty or old one
         _savedAtVersion = UiSources.Items.Current?.Version ?? _savedAtVersion;
         ItemsCommands.SetJson(ItemsCommands.Serialize(_data));
     }
@@ -269,13 +302,19 @@ internal sealed class ItemsFace : IImGuiPanel
     // The up / down buttons' width in a row (two 20 px buttons and their gaps).
     private const float MoveW = 46;
 
+    private const string NoBuffTip = "Never buff this shield - for a shield that already carries its buffs.\n"
+        + "RynthAi then aims no armor spells at it, and its spells running low never start a rebuff.";
+
     /// <summary>
     /// Name | up | down | [value picker] | Del. Returns 1 when the picker was clicked, 2 for Del,
-    /// 3 for up, 4 for down, else 0. Up / down are drawn dim and do nothing at the ends.
-    /// <paramref name="missing"/>: the item isn't carried any more (amber, a warning icon,
-    /// "(missing)" and a tooltip saying what to do).
+    /// 3 for up, 4 for down, 5 for the "No buff" toggle, else 0. Up / down are drawn dim and do
+    /// nothing at the ends. <paramref name="missing"/>: the item isn't carried any more (amber, a
+    /// warning icon, "(missing)" and a tooltip saying what to do). <paramref name="noBuff"/>
+    /// non-null (a shield row, RynthAi sending noBuff): the value column is the "No buff" toggle
+    /// instead of the picker (a shield has no element; its column only said "Shield").
     /// </summary>
-    private static int Row(string name, string value, int index, float w, bool missing, bool canUp = false, bool canDown = false)
+    private static int Row(string name, string value, int index, float w, bool missing, bool canUp = false, bool canDown = false,
+        bool? noBuff = null)
     {
         Vector2 p = ImGuiNET.ImGui.GetCursorScreenPos();
         var dl = ImGuiNET.ImGui.GetWindowDrawList();
@@ -307,7 +346,14 @@ internal sealed class ItemsFace : IImGuiPanel
         if (IconButton("##down", PhosphorIcons.CaretDown, new Vector2(bx + 22, p.Y + 2), new Vector2(20, 20), canDown ? Teal : Mute, BtnFill) && canDown) result = 4;
         ImGuiNET.ImGui.SetItemTooltip("Move down");
         bx += MoveW;
-        if (Button("##pick", value, new Vector2(bx, p.Y + 2), new Vector2(96, 20), Text, BtnFill)) result = 1;
+        if (noBuff is bool nb)
+        {
+            // The tapping toggle's look: lit while the shield is left out of buffing.
+            if (Button("##nobuff", (nb ? PhosphorIcons.CheckSquare : PhosphorIcons.Square) + " No buff", new Vector2(bx, p.Y + 2), new Vector2(96, 20),
+                    nb ? OnText : Mute, nb ? OnBg : BtnFill)) result = 5;
+            ImGuiNET.ImGui.SetItemTooltip(NoBuffTip);
+        }
+        else if (Button("##pick", value, new Vector2(bx, p.Y + 2), new Vector2(96, 20), Text, BtnFill)) result = 1;
         if (IconButton("##del", PhosphorIcons.Trash, new Vector2(bx + 100, p.Y + 2), new Vector2(42, 20), Red, BtnFill)) result = 2;
         ImGuiNET.ImGui.SetItemTooltip("Remove");
         NextLine(p, 24);
@@ -332,16 +378,36 @@ internal sealed class ItemsFace : IImGuiPanel
     }
 
     /// <summary>[-] value [+]; returns the new value (same when nothing was clicked).</summary>
-    private static int Spinner(string id, int value, int min, int max, Vector2 pos)
+    /// <summary>
+    /// A number box to type in: Enter or clicking away keeps the number (pulled into min..max);
+    /// anything that isn't a number puts the old value back.
+    /// </summary>
+    private sealed class NumberField
     {
-        int v = value;
-        ImGuiNET.ImGui.PushID(id);
-        if (IconButton("##dec", PhosphorIcons.Minus, pos, new Vector2(22, 22), Teal, BtnFill)) v = Math.Max(min, v - 1);
-        string text = v.ToString(CultureInfo.InvariantCulture);
-        float tw = ImGuiNET.ImGui.CalcTextSize(text).X;
-        ImGuiNET.ImGui.GetWindowDrawList().AddText(new Vector2(pos.X + 24 + (60 - tw) * 0.5f, pos.Y + (22 - ImGuiNET.ImGui.GetFontSize()) * 0.5f), Text, text);
-        if (IconButton("##inc", PhosphorIcons.Plus, new Vector2(pos.X + 86, pos.Y), new Vector2(22, 22), Teal, BtnFill)) v = Math.Min(max, v + 1);
-        ImGuiNET.ImGui.PopID();
-        return v;
+        private readonly byte[] _buf = new byte[12];
+        private int _shown = int.MinValue;
+        private bool _typing;
+
+        public int Draw(string id, int value, int min, int max, Vector2 pos)
+        {
+            if (!_typing && _shown != value) Show(value);
+            TextBox(id, _buf, pos, 70, "", out bool active, ImGuiInputTextFlags.CharsDecimal | ImGuiInputTextFlags.AutoSelectAll);
+            bool done = ImGuiNET.ImGui.IsItemDeactivatedAfterEdit();
+            _typing = active;
+            if (!done) return value;
+            string text = System.Text.Encoding.UTF8.GetString(_buf, 0, Math.Max(0, Array.IndexOf(_buf, (byte)0))).Trim();
+            if (!double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out double v)) { Show(value); return value; }
+            int typed = (int)Math.Clamp(Math.Round(v), min, max);
+            Show(typed);
+            return typed;
+        }
+
+        private void Show(int value)
+        {
+            string text = value.ToString(CultureInfo.InvariantCulture);
+            int n = System.Text.Encoding.UTF8.GetBytes(text, 0, text.Length, _buf, 0);
+            _buf[Math.Min(n, _buf.Length - 1)] = 0;
+            _shown = value;
+        }
     }
 }

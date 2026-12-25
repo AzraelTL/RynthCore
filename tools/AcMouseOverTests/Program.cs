@@ -20,8 +20,10 @@ internal static class Program
         TheTypeId();
         WorldTakesTheClick();
         AcWindowsKeepTheClick();
+        PortalSpaceViewIsTheWorld();
         FailOpen();
         NothingUnderTheMouse();
+        GameDragsGoThroughUnderUiPanels();
 
         Console.WriteLine();
         Console.WriteLine($"{_checks - _failed}/{_checks} checks passed.");
@@ -63,6 +65,33 @@ internal static class Program
         }
     }
 
+    private static void PortalSpaceViewIsTheWorld()
+    {
+        // 2026-11-20: in portal space gmSmartBoxUI shows its viewport child 0x10000436 (the portal swirl)
+        // over the 3D view. Classed as an AC window, every window drawn under AC's UI went click-through
+        // for the whole portal (the DreamWeave Skills window took no clicks, scrolls or tab changes).
+        Case("portal space: the portal-space view (element 0x10000436, a viewport) stands in for the world");
+        Check(AcMouseOverRules.ElementIdPortalSpaceView == 0x10000436, "gmSmartBoxUI PostInit's GetChildRecursive(0x10000436)");
+        const int Viewport = 0xD;   // PostInit's DynamicCast type
+        AcMouseTarget p = AcMouseOverRules.Classify(true, false, SomeElement, true, Viewport, AcMouseOverRules.ElementIdPortalSpaceView);
+        Check(p == AcMouseTarget.World, $"portal-space view under the mouse = World (got {p})");
+        Check(AcMouseOverRules.UnderUiOverlayMayTakeClick(p), "portal-space view: an under-UI window may take the click");
+
+        Case("portal space: AC's real windows (chat, radar...) still keep the click");
+        AcMouseTarget other = AcMouseOverRules.Classify(true, false, SomeElement, true, Viewport, 0x10000437);
+        Check(other == AcMouseTarget.AcWindow, $"another viewport (another element id) = AcWindow (got {other})");
+        AcMouseTarget list = AcMouseOverRules.Classify(true, false, SomeElement, true, ItemList, 0x100001A5);
+        Check(list == AcMouseTarget.AcWindow, $"an item list = AcWindow (got {list})");
+        AcMouseTarget noId = AcMouseOverRules.Classify(true, false, SomeElement, true, Viewport, 0);
+        Check(noId == AcMouseTarget.AcWindow, $"a viewport whose id couldn't be read = AcWindow (got {noId})");
+
+        Case("the id alone doesn't change the other answers");
+        AcMouseTarget unk = AcMouseOverRules.Classify(true, false, SomeElement, false, 0, AcMouseOverRules.ElementIdPortalSpaceView);
+        Check(unk == AcMouseTarget.Unknown, $"type unreadable = Unknown, id or not (got {unk})");
+        AcMouseTarget outside = AcMouseOverRules.Classify(true, true, SomeElement, true, Viewport, AcMouseOverRules.ElementIdPortalSpaceView);
+        Check(outside == AcMouseTarget.Nothing, $"cursor outside the client = Nothing (got {outside})");
+    }
+
     private static void FailOpen()
     {
         Case("AC's UI state unreadable: today's behaviour (the plate takes the click)");
@@ -90,6 +119,26 @@ internal static class Program
     {
         _case = name;
         Console.WriteLine($"-- {name}");
+    }
+
+    private static void GameDragsGoThroughUnderUiPanels()
+    {
+        // Problem report R-20261126-194457-f7d8: a panel drawn under AC's UI (the DreamWeave Skills
+        // window) sat behind AC's inventory. While the button was down it stopped being click-through,
+        // so every item dragged inside AC's inventory was "released over an ImGui window" and snapped back.
+        Case("under-UI panel behind an AC window: click-through unless its own press is held");
+        Check(AcMouseOverRules.UnderUiPanelClickThrough(AcMouseTarget.AcWindow, leftDown: false, pressBelongsToGame: false),
+            "AC window, no button: click-through");
+        Check(AcMouseOverRules.UnderUiPanelClickThrough(AcMouseTarget.AcWindow, leftDown: true, pressBelongsToGame: true),
+            "AC window, a game press held (an AC inventory drag): click-through, the drop is AC's");
+        Check(!AcMouseOverRules.UnderUiPanelClickThrough(AcMouseTarget.AcWindow, leftDown: true, pressBelongsToGame: false),
+            "AC window, the panel's own press held: the panel keeps its drag");
+
+        Case("under-UI panel over the world (or AC can't tell): the panel takes the mouse");
+        foreach (AcMouseTarget t in new[] { AcMouseTarget.World, AcMouseTarget.Nothing, AcMouseTarget.Unknown })
+            foreach (bool down in new[] { false, true })
+                Check(!AcMouseOverRules.UnderUiPanelClickThrough(t, down, pressBelongsToGame: down),
+                    $"{t}, leftDown={down}: not click-through");
     }
 
     private static void Check(bool ok, string what)

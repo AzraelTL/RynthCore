@@ -39,11 +39,22 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: desktopicon; Description: "Create a &desktop shortcut"; GroupDescription: "Additional icons:"
 
 ; Program files
+[InstallDelete]
+; A plugin RynthHost no longer ships under that name: rynth-host offers every folder in plugins\, so the old
+; one would sit beside its new name. EhRadar is RynthRadar since 2026.12.19.2.
+Type: filesandordirs; Name: "{app}\RynthHost\plugins\EhRadar"
+
 [Files]
-; Launcher + engine runtime + Loot Editor go to {app} (default C:\Games\RynthCore\)
+; Launcher + engine runtime + Loot Editor + Route Editor (beta) go to {app} (default C:\Games\RynthCore\)
 ; overwritereadonly: a file left read-only on the player's PC is replaced without a question
 ; (a /SILENT update can't answer one); the build clears ReadOnly on everything staged, and Setup
 ; doesn't give installed files any attributes, so nothing lands read-only.
+; This includes {app}\Headless (experimental): rynth-headless.exe with its own 64-bit .NET runtime and
+; Headless\plugins\<Name>\ (the 64-bit plugin builds it runs), staged by Build-Installer.ps1. Nothing
+; there is ever loaded by a game client; the x86 plugins below are unchanged.
+; And {app}\RynthHost (experimental, docs/HOST.md): rynth-host.exe with its own 64-bit runtime and
+; RynthHost\plugins\<Name>\, Rynth for other game clients (Mattekar). Setup stops a running host
+; first (PrepareToInstall, below), so its files can be replaced.
 Source: "staging\app\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs overwritereadonly
 
 ; Plugin DLL goes to its canonical home next to plugin data dirs.
@@ -81,6 +92,10 @@ Name: "C:\Games\RynthSuite\RynthAi\ItemGiver";                   Permissions: us
 ; Start Menu
 Name: "{group}\RynthCore"; Filename: "{app}\RynthCore.exe"; WorkingDir: "{app}"; Comment: "Launch RynthCore and inject into Asheron's Call"
 Name: "{group}\Loot Editor"; Filename: "{app}\Tools\LootEditor\RynthCore.LootEditor.exe"; WorkingDir: "{app}\Tools\LootEditor"; Comment: "Edit VTank-style loot profiles"
+Name: "{group}\Route Editor (beta)"; Filename: "{app}\Tools\RouteEditor\RynthNav.RouteEditor.exe"; WorkingDir: "{app}\Tools\RouteEditor"; Comment: "Beta: draw nav routes on a map built from the AC data files"
+; RynthHost (experimental): Rynth for other game clients. --ensure starts one only if none is running;
+; it stops by itself a few minutes after its last client leaves.
+Name: "{group}\RynthHost for Mattekar"; Filename: "{app}\RynthHost\rynth-host.exe"; Parameters: "--ensure"; WorkingDir: "{app}\RynthHost"; Comment: "Run Rynth for Mattekar and other RynthLink clients"
 Name: "{group}\Uninstall RynthCore"; Filename: "{uninstallexe}"
 
 ; Optional Desktop shortcut (created only when the desktopicon task is checked)
@@ -93,7 +108,19 @@ Filename: "{app}\RynthCore.exe"; WorkingDir: "{app}"; Description: "Launch Rynth
 ; bring it back when the upgrade is done.
 Filename: "{app}\RynthCore.exe"; WorkingDir: "{app}"; Flags: nowait runasoriginaluser; Check: CmdLineParamExists('/RELAUNCH')
 
+[Registry]
+; RynthHost's registry entry: Mattekar (beta 2026.12.15.4 on) shows "Load RynthCore plugins" when
+; HKCU\Software\RynthCore\RynthHost exists, and starts the exe it names (--ensure) at login.
+; docs/MATTEKAR_PLAN.md item 5. The value it reads: Path (our proposal); the default value too, the same
+; path, until Mattekar's developer confirms. Removed on uninstall, and Software\RynthCore if then empty.
+Root: HKCU; Subkey: "Software\RynthCore"; Flags: uninsdeletekeyifempty
+Root: HKCU; Subkey: "Software\RynthCore\RynthHost"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\RynthCore\RynthHost"; ValueType: string; ValueName: "Path"; ValueData: "{app}\RynthHost\rynth-host.exe"
+Root: HKCU; Subkey: "Software\RynthCore\RynthHost"; ValueType: string; ValueName: ""; ValueData: "{app}\RynthHost\rynth-host.exe"
+
 [UninstallRun]
+; RynthHost: stop a running host, so its files can be removed. Nothing happens when none is running.
+Filename: "{app}\RynthHost\rynth-host.exe"; Parameters: "--stop"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "RynthHostStop"
 ; Decal + RynthCore (experimental): remove the Decal bridge's registration, only
 ; what RynthCore added (see docs/DECAL_BRIDGE_PLAN.md). Every release ships the bridge
 ; ({app}\DecalBridge, staged by Build-Installer.ps1), so this always runs; with nothing
@@ -236,9 +263,191 @@ begin
     Log('Decal bridge: per-user step did not start: ' + SysErrorMessage(Code));
 end;
 
+(* -------------------------------------------------------------------------------------
+  VirindiTank files: offer to copy the player's VTank metas (*.met, and metaf's *.af), nav
+  routes (*.nav) and loot profiles (*.utl) into RynthAi's MetaFiles, NavProfiles and
+  LootProfiles, which RynthAi loads as they are. VTank's "--<character>_<server>" state files
+  and character settings (.usd) are not part of this (settings are imported per character in
+  game). Nothing about Decal changes. The same copy is in the launcher (Runtime > Coming from
+  VirindiTank > Import VirindiTank files), which can also pick a folder and keep both copies
+  when RynthAi has a different file of the same name; Setup only ever skips those.
+
+  - Interactive installs only: never with /SILENT or /VERYSILENT (the launcher's updates) or
+    on the /RELAUNCH update path.
+  - Asked once per PC: the answer, Yes or No, is recorded in VTankAskedMarker (in RynthAi's
+    folder, which uninstall never removes), and Setup never asks again while it exists.
+  - Files first: RynthCore.exe --vtank-import scan (src\RynthCore.App\VTankFileImport.cs,
+    tested by tools\VTankFileImportTests) looks at the top level of VTank's folder(s): Decal's
+    VTank entry (read only) and the usual install locations. Nothing new to copy: no question
+    and nothing recorded.
+  - Yes: --vtank-import copy. Never overwrites a file RynthAi has, never changes, moves or
+    deletes anything in a VTank folder. Every copied and skipped file goes to the setup log;
+    one closing message gives the counts.
+  Both commands run as the user who started Setup (their Documents, their files).
+  ------------------------------------------------------------------------------------- *)
+const
+  VTankRynthAiDir = 'C:\Games\RynthSuite\RynthAi';
+  VTankAskedMarker = 'C:\Games\RynthSuite\RynthAi\vtank-import-asked.txt';
+
+function VTankReportValue(const Lines: TArrayOfString; const Key: String): Integer;
+var
+  I: Integer;
+begin
+  Result := 0;
+  for I := 0 to GetArrayLength(Lines) - 1 do
+    if Pos(Key + '=', Lines[I]) = 1 then
+    begin
+      Result := StrToIntDef(Copy(Lines[I], Length(Key) + 2, MaxInt), 0);
+      Exit;
+    end;
+end;
+
+function RunVTankImport(const Mode: String; var Lines: TArrayOfString): Boolean;
+var
+  Report: String;
+  Code, I: Integer;
+begin
+  Result := False;
+  Report := ExpandConstant('{tmp}\rynthcore-vtank-import-' + Mode + '.txt');
+  DeleteFile(Report);
+  if not ExecAsOriginalUser(ExpandConstant('{app}\RynthCore.exe'),
+                            '--vtank-import ' + Mode + ' "' + VTankRynthAiDir + '" --report "' + Report + '"',
+                            ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, Code) then
+  begin
+    Log('VTank import: ' + Mode + ' did not start: ' + SysErrorMessage(Code));
+    Exit;
+  end;
+  Log('VTank import: ' + Mode + ' exit code ' + IntToStr(Code));
+  if not LoadStringsFromFile(Report, Lines) then
+  begin
+    Log('VTank import: no ' + Mode + ' report - nothing more done.');
+    Exit;
+  end;
+  for I := 0 to GetArrayLength(Lines) - 1 do
+    if Pos('log=', Lines[I]) = 1 then
+      Log(Copy(Lines[I], 5, MaxInt));
+  Result := True;
+end;
+
+function VTankCount(N: Integer; const One, Many: String): String;
+begin
+  if N = 1 then
+    Result := '1 ' + One
+  else
+    Result := IntToStr(N) + ' ' + Many;
+end;
+
+procedure VTankAddPart(var List: String; N: Integer; const One, Many: String);
+begin
+  if N <= 0 then Exit;
+  if List <> '' then List := List + ', ';
+  List := List + VTankCount(N, One, Many);
+end;
+
+procedure OfferVTankImport;
+var
+  Scan, Done: TArrayOfString;
+  Found, Answer, Msg: String;
+  Copied, Skipped, Already, Failed: Integer;
+begin
+  if WizardSilent or CmdLineParamExists('/RELAUNCH') then Exit;
+  if FileExists(VTankAskedMarker) then
+  begin
+    Log('VTank import: asked before (' + VTankAskedMarker + ') - not asked again.');
+    Exit;
+  end;
+  if not DirExists(VTankRynthAiDir) then Exit;
+  if not RunVTankImport('scan', Scan) then Exit;
+  if VTankReportValue(Scan, 'new') <= 0 then
+  begin
+    Log('VTank import: no VirindiTank files that RynthAi does not have already - nothing asked.');
+    Exit;
+  end;
+
+  Found := '';
+  VTankAddPart(Found, VTankReportValue(Scan, 'metas'), 'meta', 'metas');
+  VTankAddPart(Found, VTankReportValue(Scan, 'navs'), 'nav route', 'nav routes');
+  VTankAddPart(Found, VTankReportValue(Scan, 'loot'), 'loot profile', 'loot profiles');
+  if MsgBox('RynthCore found your VirindiTank files: ' + Found + '.' + #13#10#13#10 +
+            'Copy them to RynthAi so you can use them there? Files you already have in RynthAi are not replaced, ' +
+            'and nothing in your VirindiTank folder is changed.' + #13#10#13#10 +
+            'You can also do this later from the launcher: Runtime tab, Import VirindiTank files.',
+            mbConfirmation, MB_YESNO) = IDYES then
+    Answer := 'Yes'
+  else
+    Answer := 'No';
+  Log('VTank import: offered ' + Found + '; answer ' + Answer + '.');
+  if not SaveStringToFile(VTankAskedMarker,
+                          'RynthCore Setup asked on ' + GetDateTimeString('yyyy/mm/dd hh:nn', '-', ':') +
+                          ' whether to copy the VirindiTank files (' + Found + ') to RynthAi. Answer: ' + Answer + '.' + #13#10 +
+                          'While this file exists Setup does not ask again.' + #13#10, False) then
+    Log('VTank import: could not record the answer in ' + VTankAskedMarker + ' - Setup may ask again next time.');
+  if Answer <> 'Yes' then Exit;
+
+  WizardForm.StatusLabel.Caption := 'Copying your VirindiTank files to RynthAi...';
+  if not RunVTankImport('copy', Done) then
+  begin
+    MsgBox('RynthCore could not copy your VirindiTank files. Nothing in your VirindiTank folder was changed.',
+           mbError, MB_OK);
+    Exit;
+  end;
+  Copied := VTankReportValue(Done, 'copied');
+  Skipped := VTankReportValue(Done, 'skipped');
+  Failed := VTankReportValue(Done, 'failed');
+  Already := VTankReportValue(Done, 'already');
+  Msg := 'Copied ' + VTankCount(Copied, 'VirindiTank file', 'VirindiTank files') + ' to RynthAi.';
+  if Already > 0 then
+    Msg := Msg + #13#10 + VTankCount(Already, 'file was', 'files were') + ' already in RynthAi.';
+  if Skipped > 0 then
+    Msg := Msg + #13#10 + VTankCount(Skipped, 'file was', 'files were') +
+           ' skipped: RynthAi already has a different file of that name (yours was kept). ' +
+           'The launcher''s Import VirindiTank files button (Runtime tab) can copy them beside yours.';
+  if Failed > 0 then
+    Msg := Msg + #13#10 + VTankCount(Failed, 'file', 'files') + ' could not be copied (the setup log says why).';
+  MsgBox(Msg, mbInformation, MB_OK);
+end;
+
+{ RynthHost (docs/HOST.md): a running host holds its files open. Setup asks it to stop before it
+  copies anything (rynth-host --stop: exit code 0 = it was running and stopped), and starts it again
+  after the files if it was running, so connected clients (they retry every few seconds) come back. }
+var
+  HostWasRunning: Boolean;
+
+function HostExe: String;
+begin
+  Result := ExpandConstant('{app}\RynthHost\rynth-host.exe');
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Code: Integer;
+begin
+  Result := '';
+  HostWasRunning := False;
+  if FileExists(HostExe) then
+    if Exec(HostExe, '--stop', ExtractFileDir(HostExe), SW_HIDE, ewWaitUntilTerminated, Code) then
+    begin
+      HostWasRunning := (Code = 0);
+      Log('RynthHost --stop: exit code ' + IntToStr(Code));
+    end;
+end;
+
+procedure RestartHost;
+var
+  Code: Integer;
+begin
+  if HostWasRunning and FileExists(HostExe) then
+    if not ExecAsOriginalUser(HostExe, '--ensure', ExtractFileDir(HostExe), SW_HIDE, ewNoWait, Code) then
+      Log('RynthHost: could not start it again (' + SysErrorMessage(Code) + ')');
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   { After the files, before [Run] (which relaunches the launcher after an update). }
   if CurStep = ssPostInstall then
+  begin
     RegisterDecalBridge;
+    OfferVTankImport;
+    RestartHost;
+  end;
 end;

@@ -35,8 +35,14 @@ internal sealed class RadarSnapshot
     [JsonPropertyName("markers")]          public List<RadarMarker> Markers { get; set; } = new();
 
     /// <summary>Parses one RynthPluginGetRadarSnapshot reply; null for "null". Throws on malformed JSON.</summary>
-    public static RadarSnapshot? Parse(string json) =>
-        JsonSerializer.Deserialize(json, RadarJsonContext.Default.RadarSnapshot);
+    public static RadarSnapshot? Parse(string json)
+    {
+        RadarSnapshot? snap = JsonSerializer.Deserialize(json, RadarJsonContext.Default.RadarSnapshot);
+        if (snap?.Markers != null)
+            foreach (RadarMarker m in snap.Markers)
+                if (m.Kind == RadarKind.Player) m.Kind = m.Ally ? RadarKind.Ally : m.Pk ? RadarKind.Killer : m.Kind;
+        return snap;
+    }
 }
 
 internal sealed class RadarPlayer
@@ -93,11 +99,13 @@ internal static class RadarKind
     public const byte OwnCorpse  = 9;   // a corpse you may loot: your kill, a fellow's kill, or your own
     public const byte Lifestone  = 10;
     public const byte GroundItem = 11;  // an item lying on the ground
-    public const int Count = 12;
+    public const byte Killer     = 12;  // a player killer (PK or PK Lite) outside your fellowship; RynthAi sends a Player with "pk"
+    public const byte Ally       = 13;  // a member of your allegiance outside your fellowship, player killer or not; a Player with "ally"
+    public const int Count = 14;
 
     /// <summary>A creature (has health, can be hovered for a health reading).</summary>
     public static bool IsCreature(byte kind) =>
-        kind is Monster or Npc or Player or Fellow or Pet or Vendor;
+        kind is Monster or Npc or Player or Fellow or Pet or Vendor or Killer or Ally;
 
     /// <summary>Singular name, for the hover tooltip when a marker has no label.</summary>
     public static string Name(byte kind) => kind switch
@@ -114,6 +122,8 @@ internal static class RadarKind
         OwnCorpse => "Your corpse",
         Lifestone => "Lifestone",
         GroundItem => "Item",
+        Killer => "Player killer",
+        Ally => "Allegiance member",
         _ => "Object",
     };
 }
@@ -123,6 +133,11 @@ internal sealed class RadarMarker
     /// <summary>A <see cref="RadarKind"/>: 0 monster, 1 NPC, 2 portal, 3 door, 4 player, 5 fellow,
     /// 6 your pet, 7 vendor, 8 corpse, 9 your corpse, 10 lifestone, 11 item on the ground.</summary>
     [JsonPropertyName("kind")]  public byte    Kind  { get; set; }
+    /// <summary>With kind 4: a player killer (RynthAi 2026-12-21 and later). A field, not a new kind on the
+    /// wire: an engine from before draws the player as it always did instead of dropping it.</summary>
+    [JsonPropertyName("pk")]    public bool    Pk    { get; set; }
+    /// <summary>With kind 4: a member of your allegiance (RynthAi 2026-12-22 and later), a field for the same reason.</summary>
+    [JsonPropertyName("ally")]  public bool    Ally  { get; set; }
     [JsonPropertyName("x")]     public float   X     { get; set; }
     [JsonPropertyName("y")]     public float   Y     { get; set; }
     [JsonPropertyName("z")]     public float   Z     { get; set; }

@@ -29,12 +29,7 @@ using RynthCore.Engine.UI.Data;
 
 namespace RynthCore.Engine.UI.Panels;
 
-[JsonSerializable(typeof(MonstersPanel.Payload))]
-[JsonSerializable(typeof(List<MonstersPanel.Rule>))]
-[JsonSourceGenerationOptions(PropertyNameCaseInsensitive = true, WriteIndented = false, IncludeFields = true)]
-internal partial class MonstersPanelJsonContext : JsonSerializerContext { }
-
-internal static class MonstersPanel
+internal static partial class MonstersPanel
 {
 
 
@@ -66,8 +61,8 @@ internal static class MonstersPanel
     private static readonly (string Field, string Label, string Tip)[] Toggles =
     {
         ("Fester",      "F",  "Fester (Decrepitude's Grasp / Fester Other)"),
-        ("Broadside",   "B",  "Broadside (Missile Weapons Ineptitude)"),
-        ("GravityWell", "G",  "Gravity Well (Vulnerability Other)"),
+        ("Broadside",   "B",  "Lower missile defense (Broadside of a Barn / Defenselessness)"),
+        ("GravityWell", "G",  "Lower melee defense (Gravity Well / Vulnerability)"),
         ("Imperil",     "I",  "Imperil (Gossamer Flesh / Imperil Other)"),
         ("Yield",       "Y",  "Yield (Magic Yield Other)"),
         ("Vuln",        "V",  "Vulnerability (element-matched)"),
@@ -76,103 +71,6 @@ internal static class MonstersPanel
         ("UseRing",     "R",  "Ring spells"),
         ("UseStreak",   "S",  "Streak spells"),
     };
-
-    internal sealed class Payload
-    {
-        [JsonPropertyName("rules")]             public List<Rule>     Rules     { get; set; } = new();
-        [JsonPropertyName("items")]             public List<ItemRef>  Items     { get; set; } = new();
-        [JsonPropertyName("currentTargetName")] public string         CurrentTargetName { get; set; } = string.Empty;
-        [JsonPropertyName("captured")]          public Dictionary<string, CapturedInfo> Captured { get; set; } = new();
-    }
-
-    internal sealed class CapturedInfo
-    {
-        [JsonPropertyName("maxHealth")]    public uint   MaxHealth    { get; set; }
-        [JsonPropertyName("armorLevel")]   public int    ArmorLevel   { get; set; }
-        [JsonPropertyName("weakestType")]  public string WeakestType  { get; set; } = string.Empty;
-        [JsonPropertyName("weakestValue")] public double WeakestValue { get; set; } = 1.0;
-        [JsonPropertyName("samples")]      public int    Samples      { get; set; }
-    }
-
-    internal sealed class ItemRef
-    {
-        [JsonPropertyName("id")]   public int    Id   { get; set; }
-        [JsonPropertyName("name")] public string Name { get; set; } = string.Empty;
-    }
-
-    internal sealed class Rule
-    {
-        public string Name { get; set; } = string.Empty;
-        public string Category { get; set; } = string.Empty;
-        public string MatchExpression { get; set; } = string.Empty;
-        public int Priority { get; set; } = 1;
-        public string DamageType { get; set; } = "Auto";
-        /// <summary>Auto, Melee, Missile, "War Magic" or "Void Magic": the kind of damage to fight with. Off in rules saved before 2026-10-16.</summary>
-        public string PreferredDamage { get; set; } = "Auto";
-        public int WeaponId { get; set; }
-        public bool Fester { get; set; }
-        public bool Broadside { get; set; }
-        public bool GravityWell { get; set; }
-        public bool Imperil { get; set; }
-        public bool Yield { get; set; }
-        public bool Vuln { get; set; }
-        public bool UseArc { get; set; }
-        public bool UseRing { get; set; }
-        public bool UseStreak { get; set; }
-        public bool UseBolt { get; set; } = true;
-        /// <summary>Blast spells (a spread of projectiles). Off in rules saved before 2026-10-03.</summary>
-        public bool UseBlast { get; set; }
-        /// <summary>Wall spells (RynthAi faces the target, then casts). Off in rules saved before 2026-10-08.</summary>
-        public bool UseWall { get; set; }
-        public string ExVuln { get; set; } = "None";
-        public int OffhandId { get; set; }
-        public string PetDamage { get; set; } = "PAuto";
-        /// <summary>Debuffs the player typed in, comma separated (spell base or full names).</summary>
-        public string CustomDebuffs { get; set; } = string.Empty;
-        /// <summary>Melee/missile attack power for this monster: one of DamageData.AttackPowerModes
-        /// ("Default" follows the DEFAULT line, which follows the global Power settings). Rules saved
-        /// before 2026-10-12 load as Default.</summary>
-        public string AttackPower { get; set; } = "Default";
-        /// <summary>Pull-away kite for this monster: Default / Off / PullAway (RynthAi KiteModes).
-        /// Default follows the DEFAULT line (Off on that line). Rules saved before 2026-10-16 load as Default.</summary>
-        public string Kite { get; set; } = "Default";
-
-        public bool GetToggle(string field) => field switch
-        {
-            "Fester"      => Fester,
-            "Broadside"   => Broadside,
-            "GravityWell" => GravityWell,
-            "Imperil"     => Imperil,
-            "Yield"       => Yield,
-            "Vuln"        => Vuln,
-            "UseArc"      => UseArc,
-            "UseBolt"     => UseBolt,
-            "UseRing"     => UseRing,
-            "UseStreak"   => UseStreak,
-            "UseBlast"    => UseBlast,
-            "UseWall"     => UseWall,
-            _             => false,
-        };
-
-        public void SetToggle(string field, bool v)
-        {
-            switch (field)
-            {
-                case "Fester":      Fester = v; break;
-                case "Broadside":   Broadside = v; break;
-                case "GravityWell": GravityWell = v; break;
-                case "Imperil":     Imperil = v; break;
-                case "Yield":       Yield = v; break;
-                case "Vuln":        Vuln = v; break;
-                case "UseArc":      UseArc = v; break;
-                case "UseBolt":     UseBolt = v; break;
-                case "UseRing":     UseRing = v; break;
-                case "UseStreak":   UseStreak = v; break;
-                case "UseBlast":    UseBlast = v; break;
-                case "UseWall":     UseWall = v; break;
-            }
-        }
-    }
 
     private sealed class State
     {
@@ -700,7 +598,7 @@ internal static class MonstersPanel
         };
         attachTip(exprBtn, hasExpr
             ? $"Expression: {rule.MatchExpression}"
-            : "Set a match expression\nVariables: name, range, typeid, maxhp, metastate\nExamples: range>5, name==drudge ravener");
+            : "Set a match expression\nVariables: name, species, range, typeid, maxhp, metastate\nExamples: range>5, species==Drudge, name==\"Drudge Ravener\"");
         exprBtn.Click += (_, _) => onToggleExpr();
         Grid.SetColumn(exprBtn, col++);
         grid.Children.Add(exprBtn);
@@ -839,7 +737,7 @@ internal static class MonstersPanel
         });
         stack.Children.Add(new TextBlock
         {
-            Text = "Variables: name, range, typeid, maxhp, metastate, true, false",
+            Text = "Variables: name, species, range, typeid, maxhp, metastate, true, false",
             Foreground = ColMute,
             FontSize = 10,
         });
@@ -1031,6 +929,8 @@ internal static class MonstersPanel
                 || x.MatchExpression != y.MatchExpression
                 || x.Fester != y.Fester || x.Broadside != y.Broadside || x.GravityWell != y.GravityWell
                 || x.Imperil != y.Imperil || x.Yield != y.Yield || x.Vuln != y.Vuln
+                || x.Corrosion != y.Corrosion || x.Corruption != y.Corruption || x.DestructiveCurse != y.DestructiveCurse
+                || x.WeakeningCurse != y.WeakeningCurse || x.FesteringCurse != y.FesteringCurse
                 || x.UseArc != y.UseArc || x.UseBolt != y.UseBolt
                 || x.UseRing != y.UseRing || x.UseStreak != y.UseStreak || x.UseBlast != y.UseBlast || x.UseWall != y.UseWall
                 || (x.CustomDebuffs ?? "") != (y.CustomDebuffs ?? ""))

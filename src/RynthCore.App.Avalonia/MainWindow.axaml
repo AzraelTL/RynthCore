@@ -110,8 +110,9 @@
     <Grid Grid.Row="1" ColumnDefinitions="3*,Auto,2*">
       <TabControl x:Name="MainTabs" Grid.Column="0" Margin="14,0,0,0" Padding="0">
         <TabItem Header="Launcher">
-          <!-- Named so we can reset Offset on tab select; * rows inside this scroll
-               must not be used (they claim infinite height and clip Updates/Launch Targets). -->
+          <!-- Named so the tab keeps the player's scroll position (MainWindow.KeepLauncherScroll);
+               * rows inside this scroll must not be used (they claim infinite height and clip
+               Updates/Launch Targets). -->
           <ScrollViewer x:Name="LauncherScroll"
                         VerticalScrollBarVisibility="Auto"
                         HorizontalScrollBarVisibility="Disabled">
@@ -130,6 +131,8 @@
                       <Button x:Name="UpdateCardActionButton" IsVisible="False" Margin="0,0,8,6"
                               Background="#26C1A6" Foreground="#0B1218" FontWeight="SemiBold" />
                       <Button x:Name="CheckUpdatesButton" Content="Check for updates" Margin="0,0,0,6" />
+                      <Button x:Name="RollbackButton" Content="Roll back…" Margin="8,0,0,6" IsVisible="False"
+                              ToolTip.Tip="Go back to an earlier RynthCore release if this one broke something. Updates then wait for a newer release." />
                     </WrapPanel>
                   </Grid>
                   <StackPanel x:Name="UpdateCardWhatsNewPanel" Spacing="2" IsVisible="False" />
@@ -162,12 +165,15 @@
                   <TextBlock Text="Check the account profiles you want remembered as launch targets. This is persisted using the same settings store as the current host."
                              TextWrapping="Wrap"
                              Foreground="#9AA8B3" />
-                  <ScrollViewer MaxHeight="240">
+                  <!-- MaxHeight is set in code: LaunchTargetsBoxHeight, or none with Show all on. -->
+                  <ScrollViewer x:Name="LaunchTargetsScroll" MaxHeight="240">
                     <StackPanel x:Name="LaunchTargetsPanel" Spacing="2" Margin="0,6,0,0" />
                   </ScrollViewer>
                   <StackPanel Orientation="Horizontal" Spacing="8">
                     <Button x:Name="SelectAllTargetsButton" Content="Select All" />
                     <Button x:Name="ClearTargetsButton" Content="Clear" />
+                    <Button x:Name="ShowAllTargetsButton" Content="Show all"
+                            ToolTip.Tip="Shows every launch target at once instead of scrolling inside this box. Click again for the short box." />
                   </StackPanel>
                 </StackPanel>
               </Border>
@@ -299,6 +305,9 @@
                   <CheckBox x:Name="AutoUpdatePluginsCheckBox"
                             Content="Update plugins automatically (a running bot keeps its version until AC restarts)"
                             Foreground="#EAF0F4" />
+                  <CheckBox x:Name="AutoUpdateNavDataCheckBox"
+                            Content="Update RynthNav map automatically"
+                            Foreground="#EAF0F4" />
                 </StackPanel>
               </Border>
               <Border Background="#132028" CornerRadius="16" Padding="18">
@@ -383,10 +392,32 @@
                     <TextBox x:Name="EnginePathTextBox" Watermark="C:\Games\RynthCore\Runtime\RynthCore.Engine.dll" />
                     <TextBlock Text="Extra Launch Arguments" Foreground="#EAF0F4" />
                     <TextBox x:Name="LaunchArgumentsTextBox"
-                             Watermark="Optional arguments appended by the host"
-                             AcceptsReturn="True"
-                             MinHeight="64"
+                             Watermark="Optional arguments added after each account's login"
+                             ToolTip.Tip="Added to the end of every launch's command line, after the account, password and server the profiles set. It can't contain -a, -v, -h, -p or -rodat: set those in the account and server profiles. One line."
+                             AcceptsReturn="False"
                              TextWrapping="Wrap" />
+                    <TextBlock Text="Headless client (experimental)" Foreground="#26C1A6" FontWeight="SemiBold" Margin="0,6,0,0" />
+                    <TextBlock Text="For accounts set to Headless (experimental): no game window, rynth-headless.exe logs in and runs the 64-bit plugins below (empty = the RynthAi that comes with RynthCore). ACE servers only."
+                               TextWrapping="Wrap"
+                               Foreground="#9AA8B3" />
+                    <TextBlock Text="rynth-headless.exe" Foreground="#EAF0F4" />
+                    <TextBox x:Name="HeadlessExePathTextBox"
+                             Watermark="Empty = Headless\rynth-headless.exe beside the launcher" />
+                    <TextBlock Text="Headless plugins (64-bit DLLs, one per line)" Foreground="#EAF0F4" />
+                    <TextBox x:Name="HeadlessPluginPathsTextBox"
+                             Watermark="Empty = Headless\plugins\RynthAi (comes with RynthCore)"
+                             ToolTip.Tip="Loaded by every Headless account. Empty = the 64-bit plugins that come with RynthCore, in Headless\plugins beside the launcher (RynthAi). rynth-headless is a 64-bit process: list only x64 builds here, never the ones in the Plugins tab."
+                             AcceptsReturn="True"
+                             TextWrapping="NoWrap"
+                             MinHeight="56" />
+                    <Button x:Name="ShowHeadlessWindowButton"
+                            Content="Show headless clients"
+                            ToolTip.Tip="Opens the Headless window: what each headless character is doing (vitals, target, place, XP, chat and its log), with a command box, macro on/off and log out."
+                            HorizontalAlignment="Left" />
+                    <Button x:Name="StopHeadlessButton"
+                            Content="Log out headless clients"
+                            ToolTip.Tip="A headless client has no window to close: this asks every running rynth-headless.exe to log its character out and exit (closed after 20 s if it doesn't). With AutoLaunch on, uncheck the account first or it is started again."
+                            HorizontalAlignment="Left" />
                     <Button x:Name="SavePathsButton"
                             Content="Save Runtime Paths"
                             HorizontalAlignment="Left" />
@@ -407,6 +438,19 @@
                     <CheckBox x:Name="AllowMultipleClientsCheckBox" Content="Allow multiple clients" />
                     <CheckBox x:Name="SkipIntroVideosCheckBox" Content="Skip intro videos" />
                     <CheckBox x:Name="SkipLoginLogosCheckBox" Content="Skip login logos" />
+                    <CheckBox x:Name="EnableDxvkCheckBox"
+                              Content="Enable DXVK (Vulkan D3D9)"
+                              ToolTip.Tip="Opt-in. Puts DXVK 3.1.1's 32-bit d3d9.dll next to acclient.exe so AC renders through Vulkan; turning it off removes only that copy (a d3d9.dll you already had is parked and restored). Only the one pinned release is ever installed, after its size and SHA-256 are checked. Takes effect on the next AC launch. Off by default." />
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                      <Button x:Name="FetchDxvkButton"
+                              Content="Fetch DXVK 3.1.1"
+                              ToolTip.Tip="Downloads the pinned DXVK 3.1.1 release (about 17 MB) from github.com, checks its size and SHA-256 before extracting anything, and keeps only x32/d3d9.dll in Runtime\dxvk. Nothing is downloaded unless you press this (or tick Enable with no cached copy)." />
+                      <TextBlock x:Name="DxvkCacheStatusText"
+                                 VerticalAlignment="Center"
+                                 TextWrapping="Wrap"
+                                 Foreground="#9AA8B3"
+                                 Text="DXVK: not downloaded" />
+                    </StackPanel>
                     <CheckBox x:Name="AutoInjectAfterLaunchCheckBox" Content="Auto inject after launch" />
                     <CheckBox x:Name="WatchForAcStartCheckBox"
                               Content="Auto-inject into externally-launched AC"
@@ -415,6 +459,14 @@
                               Content="Rewrite AC window titles per account"
                               ToolTip.Tip="Replaces &quot;Asheron's Call&quot; with &quot;Account / Character @ Server&quot; on tracked clients so multi-box taskbars are readable. Untracked external clients are left alone." />
                     <CheckBox x:Name="InjectAllRunningAcCheckBox" Content="Inject all running AC sessions" />
+                    <CheckBox x:Name="FixPaletteLeakCheckBox"
+                              Content="Fix AC's palette memory leak"
+                              ToolTip.Tip="AC never frees the colour palettes of creatures, armour and items, so a client's memory grows the longer it runs (hundreds of MB in a day of hunting). This changes one byte in two places in the running client to fix it (eriknihlen's EoR palette leak fix). Leave it off if your acclient.exe is already patched for this. Takes effect the next time a game starts." />
+                    <TextBlock Text="Takes effect the next time a game starts. Leave off if your client already has the palette leak fix."
+                               TextWrapping="Wrap"
+                               FontSize="12"
+                               Foreground="#9AA8B3"
+                               Margin="28,-4,0,0" />
                     <TextBlock Text="Logging level (applies live)" Foreground="#EAF0F4" Margin="0,4,0,0" />
                     <ComboBox x:Name="LoggingLevelComboBox" SelectedIndex="3"
                               ToolTip.Tip="Engine log threshold. Written to engine.json immediately; running clients pick it up within a second. Off = errors only.">
@@ -458,9 +510,6 @@
                   <TextBlock Text="These flags are read by RynthCore.Engine on each AC client launch. They write to %APPDATA%\RynthCore\engine.json — other engine flags in that file are preserved untouched."
                              TextWrapping="Wrap"
                              Foreground="#9AA8B3" />
-                  <CheckBox x:Name="EnableDcompOverlayCheckBox"
-                            Content="Use DComp overlay (experimental, GPU-rendered)"
-                            ToolTip.Tip="When ON, the engine starts the new DirectComposition overlay instead of the production AvaloniaOverlay. Mutually exclusive — Avalonia is single-app-per-process. Toggle takes effect on next AC client launch (a hot reload won't switch overlays)." />
                   <CheckBox x:Name="EnableImGuiBackendCheckBox"
                             Content="ImGui panels (preview)"
                             ToolTip.Tip="When ON, the engine runs its in-client ImGui layer, which docked panels move to as their ImGui versions are finished (choose per panel with /rc ui). Popped-out panels stay Avalonia windows. Costs nothing while no ImGui panel is open. Takes effect on next AC client launch or engine reload (RL)." />
@@ -524,6 +573,17 @@
                   <TextBlock Text="Manual inject target scope follows the 'Inject all running AC sessions' launch behavior toggle. Reset Overlay Bar signals all running RynthCore clients via the dispatch file."
                              TextWrapping="Wrap"
                              Foreground="#9AA8B3" />
+                </StackPanel>
+              </Border>
+
+              <Border Background="#132028" CornerRadius="16" Padding="18">
+                <StackPanel Spacing="8">
+                  <TextBlock Text="Coming from VirindiTank" FontSize="16" FontWeight="SemiBold" Foreground="#26C1A6" />
+                  <TextBlock Text="Copies your VirindiTank metas, nav routes and loot profiles into RynthAi. You see what it will copy before anything happens; files RynthAi already has are never replaced, and nothing in your VirindiTank folder changes."
+                             TextWrapping="Wrap"
+                             Foreground="#9AA8B3" />
+                  <Button x:Name="ImportVTankFilesButton" Content="Import VirindiTank files"
+                          ToolTip.Tip="Copies VirindiTank's .met and .af metas, .nav routes and .utl loot profiles into RynthAi's MetaFiles, NavProfiles and LootProfiles folders. Finds your VirindiTank folder (Decal's plugin list or the usual places), or lets you pick it." />
                 </StackPanel>
               </Border>
             </StackPanel>
@@ -596,6 +656,10 @@
                      Background="#0F161D"
                      BorderBrush="#243742"
                      Foreground="#EAF0F4" />
+            <Button x:Name="SessionsHeadlessButton"
+                    Content="Headless clients"
+                    ToolTip.Tip="Headless characters have no game window: this window shows what they are doing, their chat and log, and takes commands."
+                    HorizontalAlignment="Left" />
           </StackPanel>
         </Border>
       </StackPanel>

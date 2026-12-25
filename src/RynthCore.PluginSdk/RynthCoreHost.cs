@@ -150,6 +150,17 @@ public readonly unsafe struct RynthCoreHost
     public bool HasUiTheme => _api.Version >= 89 && _api.GetUiColorFn != IntPtr.Zero && _api.GetUiFontFn != IntPtr.Zero;
     /// <summary>v89: <see cref="SetPanelOpen"/> (open, close or toggle a panel by its key, a plugin window's title included).</summary>
     public bool HasSetPanelOpen => _api.Version >= 89 && _api.SetPanelOpenFn != IntPtr.Zero;
+    /// <summary>v90: windows that draw their own frame: the manifest's "chrome": "none" and "fitHeight",
+    /// <see cref="PanelDragWithLastItem"/>, <see cref="SetPanelPopOut"/>, <see cref="PanelTextSize"/>, and the
+    /// v90 colours (Muted, KeyFace, Hairline, Inset, Faint) and fonts (Dash*, Narrow*).</summary>
+    public bool HasFramelessWindows => _api.Version >= 90 && _api.PanelDragWithLastItemFn != IntPtr.Zero
+        && _api.SetPanelPopOutFn != IntPtr.Zero && _api.PanelTextSizeFn != IntPtr.Zero;
+    /// <summary>v90: <see cref="RenderSettingsDrawer"/> (the dashboard drawers that show Settings rows).</summary>
+    public bool HasSettingsDrawers => _api.Version >= 90 && _api.RenderSettingsDrawerFn != IntPtr.Zero;
+    /// <summary>v90: the player's AC shortcut slots (<see cref="GetShortcuts"/>, <see cref="ShortcutAction"/>),
+    /// AC's key bindings (<see cref="GetActionKeys"/>) and item pictures (<see cref="GetIconTexture"/>).</summary>
+    public bool HasShortcuts => _api.Version >= 90 && _api.GetShortcutsFn != IntPtr.Zero && _api.ShortcutActionFn != IntPtr.Zero
+        && _api.GetActionKeysFn != IntPtr.Zero && _api.GetIconTextureFn != IntPtr.Zero;
     /// <summary>v76: <see cref="CloseContainer"/> (close a corpse or chest like the client's window close).</summary>
     public bool HasCloseContainer => _api.Version >= 76 && _api.CloseContainerFn != IntPtr.Zero;
     /// <summary>v77: <see cref="GetScreenMode"/>, <see cref="GetUiHookFlags"/> and the UI callbacks
@@ -192,6 +203,8 @@ public readonly unsafe struct RynthCoreHost
     public bool HasGetMergeStackResult     => _api.Version >= 81 && _api.GetMergeStackResultFn     != IntPtr.Zero;
     /// <summary>v85: <see cref="ArmConfirmation"/> and <see cref="TryGetLastConfirmation"/>.</summary>
     public bool HasConfirmationAnswers     => _api.Version >= 85 && _api.ArmConfirmationFn != IntPtr.Zero && _api.GetLastConfirmationFn != IntPtr.Zero;
+    /// <summary>v97: <see cref="ArmConfirmationLeaveBelow"/> (a sticky arm that leaves prompts below its minimum to the client).</summary>
+    public bool HasConfirmationLeaveBelow  => HasConfirmationAnswers && _api.Version >= 97;
     public bool HasGetPluginInterface      => _api.Version >= 68 && _api.GetPluginInterfaceFn      != IntPtr.Zero;
     public bool HasGetLiveObjectIds        => _api.Version >= 69 && _api.GetLiveObjectIdsFn        != IntPtr.Zero;
     public bool HasGetLastUseDone          => _api.Version >= 70 && _api.GetLastUseDoneFn          != IntPtr.Zero;
@@ -641,6 +654,15 @@ public readonly unsafe struct RynthCoreHost
         public const uint YesNo = 7;
     }
 
+    /// <summary>Flags OR'ed into <see cref="ArmConfirmation"/>'s minPercent.</summary>
+    public static class ConfirmationArmFlags
+    {
+        /// <summary>v97: the sticky slot. A prompt below the minimum (or without a percent) is left to the client
+        /// instead of answered No, and the arm stays armed for later prompts until it times out or is disarmed.
+        /// Engines before v97 refuse it (-3).</summary>
+        public const int LeaveBelow = 0x100;
+    }
+
     /// <summary>What happened to the last prompt (<see cref="TryGetLastConfirmation"/>).</summary>
     public static class ConfirmationOutcome
     {
@@ -649,6 +671,7 @@ public readonly unsafe struct RynthCoreHost
         public const int Accepted = 2;   // answered Yes for the plugin
         public const int Declined = 3;   // answered No: the server's percent was below the minimum
         public const int SendFailed = 4; // armed, but the send failed: the client showed it
+        public const int AcceptedSticky = 5; // v97: answered Yes by the sticky arm (ArmConfirmationLeaveBelow)
     }
 
     /// <summary>
@@ -664,6 +687,34 @@ public readonly unsafe struct RynthCoreHost
         if (!HasConfirmationAnswers)
             return 0;
         return ((delegate* unmanaged[Cdecl]<uint, int, int, int>)_api.ArmConfirmationFn)(type, minPercent, timeoutMs);
+    }
+
+    /// <summary>
+    /// v97: a sticky arm for prompts of <paramref name="type"/>: every one that arrives within
+    /// <paramref name="timeoutMs"/> (1-120000) is answered Yes when the server's percent is at least
+    /// <paramref name="minPercent"/> (1-100), with outcome <see cref="ConfirmationOutcome.AcceptedSticky"/>;
+    /// one below it, or without a percent, is left to the client's own dialog (never answered No). The arm
+    /// stays until it times out, <see cref="DisarmConfirmationLeaveBelow"/>, or another sticky arm replaces
+    /// it (one sticky slot per client, shared by every plugin). A one-shot <see cref="ArmConfirmation"/>
+    /// goes first, and its arm or disarm never touches the sticky arm. 1 armed, 0 unavailable, -3 bad
+    /// arguments, and -3 from an engine before v97 (check <see cref="HasConfirmationLeaveBelow"/> first).
+    /// </summary>
+    public int ArmConfirmationLeaveBelow(uint type, int minPercent, int timeoutMs)
+    {
+        if (minPercent < 1 || minPercent > 100 || timeoutMs <= 0)
+            return -3;
+        return ArmConfirmation(type, minPercent | ConfirmationArmFlags.LeaveBelow, timeoutMs);
+    }
+
+    /// <summary>
+    /// v97: drops the sticky arm (<see cref="ArmConfirmationLeaveBelow"/>); a one-shot arm stays. Does
+    /// nothing (0) before v97, where a disarm would clear the one-shot arm instead.
+    /// </summary>
+    public int DisarmConfirmationLeaveBelow(uint type)
+    {
+        if (!HasConfirmationLeaveBelow)
+            return 0;
+        return ArmConfirmation(type, ConfirmationArmFlags.LeaveBelow, 0);
     }
 
     /// <summary>
@@ -1137,19 +1188,33 @@ public readonly unsafe struct RynthCoreHost
     /// from the server's wield / contain / drop messages. False when the engine doesn't have it or
     /// can't start yet (no player). Any thread.
     /// </summary>
+    // A guard on the re-reads only: a character has about 25 equip slots.
+    private const int MaxWieldedRead = 1 << 16;
+
     public bool TryGetWieldedItems(out (uint Id, uint Location)[] items)
     {
         items = Array.Empty<(uint, uint)>();
         if (!HasGetWieldedItems) return false;
-        const int Max = 64;
-        uint* ids = stackalloc uint[Max];
-        uint* locs = stackalloc uint[Max];
-        int n = ((delegate* unmanaged[Cdecl]<uint*, uint*, int, int>)_api.GetWieldedItemsFn)(ids, locs, Max);
-        if (n < 0) return false;
-        var list = new (uint, uint)[n];
-        for (int i = 0; i < n; i++) list[i] = (ids[i], locs[i]);
-        items = list;
-        return true;
+        // No fixed cap: the engine writes at most the room given and drops the rest, so a full buffer is
+        // read again with more room. With a fixed 64, an engine that kept used-up arrow stacks had 64+
+        // entries after 38 h of archery and the stack really on was cut off (R-20261203-043816-51ab), and
+        // a weapon in hand read as not wielded and was taken off at each macro start (R-20261205-201024-4d2a).
+        var fn = (delegate* unmanaged[Cdecl]<uint*, uint*, int, int>)_api.GetWieldedItemsFn;
+        for (int room = 64; ; room *= 4)
+        {
+            var ids = new uint[room];
+            var locs = new uint[room];
+            int n;
+            fixed (uint* pi = ids)
+            fixed (uint* pl = locs)
+                n = fn(pi, pl, room);
+            if (n < 0) return false;
+            if (n >= room && room < MaxWieldedRead) continue;
+            var list = new (uint, uint)[n];
+            for (int i = 0; i < n; i++) list[i] = (ids[i], locs[i]);
+            items = list;
+            return true;
+        }
     }
 
     public bool TryGetServerStateJson(out string json)
@@ -1541,6 +1606,646 @@ public readonly unsafe struct RynthCoreHost
         utf8[n] = 0;
         fixed (byte* p = utf8)
             return ((delegate* unmanaged[Cdecl]<byte*, int, int>)_api.SetPanelOpenFn)(p, (int)mode);
+    }
+
+    /// <summary>
+    /// v90: while ImGui's last item is held and dragged, the panel being drawn follows the mouse (a
+    /// frameless window's own title row: call it right after that row's InvisibleButton). Docked, the
+    /// window moves within the game view; popped out, its OS window. Only from RynthPluginRenderEmbed
+    /// on AC's render thread; does nothing elsewhere or on an older engine.
+    /// </summary>
+    public void PanelDragWithLastItem()
+    {
+        if (!HasFramelessWindows) return;
+        ((delegate* unmanaged[Cdecl]<void>)_api.PanelDragWithLastItemFn)();
+    }
+
+    /// <summary>
+    /// v90: pops the open panel <paramref name="key"/> out into its own window, docks it back, toggles,
+    /// or asks. Returns 1 popped out / 0 docked afterwards (the change lands on the next frame), -1 for
+    /// no such open panel or an older engine. Any thread.
+    /// </summary>
+    public int SetPanelPopOut(string key, RynthPanelPopOut mode) => CallWithKey(_api.SetPanelPopOutFn, key, (int)mode);
+
+    /// <summary>
+    /// v90: steps the panel <paramref name="key"/>'s text size by <paramref name="delta"/> (0 = just ask)
+    /// and returns it as a percentage of normal (100 to 250); -1 for no such panel or an older engine.
+    /// The fonts re-bake a moment later. Any thread.
+    /// </summary>
+    public int PanelTextSize(string key, int delta) => CallWithKey(_api.PanelTextSizeFn, key, delta);
+
+    /// <summary>
+    /// v90: how big the frameless window <paramref name="key"/> draws itself, in percent of normal
+    /// (30-250; Settings > Interface > In The Retail Toolbar's Place sets it too): <paramref name="percent"/> 0 asks, -1 goes back to
+    /// following the text size, 30-250 sets it. Returns it now: 0 = follow the text size (draw at the
+    /// fonts' size), -1 on an older engine. Any thread; cheap to ask every frame.
+    /// </summary>
+    public int PanelScale(string key, int percent = 0) =>
+        _api.Version >= 90 && _api.PanelScaleFn != IntPtr.Zero ? CallWithKey(_api.PanelScaleFn, key, percent) : -1;
+
+    /// <summary>
+    /// v90: draws the body of one of the dashboard drawers that show Settings rows, which are still
+    /// RynthCore's (the Settings panel hasn't moved to RynthAi): "ranges" (the selected monster and the
+    /// key ranges), "patrol" (the Dungeon Patrol settings, hazards and routes) or "pinned" (My settings;
+    /// <paramref name="openPinList"/> opens its list of settings to pin). At ImGui's cursor in the window
+    /// being drawn, <paramref name="width"/> pixels wide and at most <paramref name="room"/> tall (0 = its
+    /// own height). Returns the height it wants (pixels), or -1 for another key, an older engine, or a
+    /// call outside a docked window's RynthPluginRenderEmbed on AC's render thread.
+    /// 2026-10-27 (engines with v91): also "nameplates" and "combattext", the Vision window's tabs for
+    /// RynthCore's nameplates and combat text (RynthVision's own Vision window), docked or popped out.
+    /// </summary>
+    public float RenderSettingsDrawer(string key, float width, float room, bool openPinList = false)
+    {
+        if (!HasSettingsDrawers || string.IsNullOrEmpty(key) || key.Length > 64) return -1f;
+        Span<byte> utf8 = stackalloc byte[260];
+        int n = System.Text.Encoding.UTF8.GetBytes(key, utf8[..^1]);
+        utf8[n] = 0;
+        fixed (byte* p = utf8)
+            return ((delegate* unmanaged[Cdecl]<byte*, float, float, int, float>)_api.RenderSettingsDrawerFn)(p, width, room, openPinList ? 1 : 0);
+    }
+
+    /// <summary>
+    /// v90: the player's 18 shortcut slots (AC's own: what the retail toolbar shows and its keys
+    /// use): each slot's object id (0 = empty) and spell id. Returns 18, or 0 out of the world or on
+    /// an older engine. Any thread.
+    /// </summary>
+    public int GetShortcuts(Span<uint> objectIds, Span<uint> spellIds)
+    {
+        if (!HasShortcuts) return 0;
+        int max = Math.Min(objectIds.Length, spellIds.Length);
+        fixed (uint* o = objectIds)
+        fixed (uint* s = spellIds)
+            return ((delegate* unmanaged[Cdecl]<uint*, uint*, int, int>)_api.GetShortcutsFn)(o, s, max);
+    }
+
+    /// <summary>
+    /// v90: uses shortcut slot <paramref name="slot"/> (0-17) as its key would, puts
+    /// <paramref name="objectId"/> in it, or empties it: through the retail toolbar's own functions
+    /// on AC's game thread, so the server, the retail toolbar and the keys all follow. True when
+    /// queued. Any thread.
+    /// </summary>
+    public bool ShortcutAction(RynthShortcutOp op, int slot, uint objectId = 0)
+    {
+        if (!HasShortcuts) return false;
+        return ((delegate* unmanaged[Cdecl]<int, int, uint, int>)_api.ShortcutActionFn)((int)op, slot, objectId) == 1;
+    }
+
+    /// <summary>
+    /// v90: AC's keys for keymap action <paramref name="action"/> (e.g. "UseQuickSlot_1") as the player
+    /// reads them, "1, Ctrl+1", or the engine hotkeys running a chat command ("/rdef use 2"); "" when
+    /// unbound, unknown, or on an older engine. Any thread.
+    /// </summary>
+    public string GetActionKeys(string action)
+    {
+        if (!HasShortcuts || string.IsNullOrEmpty(action) || action.Length > 64) return string.Empty;
+        Span<byte> name = stackalloc byte[260];
+        int n = System.Text.Encoding.UTF8.GetBytes(action, name[..^1]);
+        name[n] = 0;
+        Span<byte> text = stackalloc byte[256];
+        int len;
+        fixed (byte* a = name)
+        fixed (byte* t = text)
+            len = ((delegate* unmanaged[Cdecl]<byte*, byte*, int, int>)_api.GetActionKeysFn)(a, t, text.Length);
+        if (len <= 0) return string.Empty;
+        return System.Text.Encoding.UTF8.GetString(text[..Math.Min(len, text.Length - 1)]);
+    }
+
+    /// <summary>
+    /// v90: an item's (kind Object: its icon with underlay and overlay), a spell's or an icon id's
+    /// picture as an ImGui texture id for ImGui.Image; IntPtr.Zero while it is being made (ask again
+    /// next frame). AC's render thread, inside a docked window's draw.
+    /// </summary>
+    public IntPtr GetIconTexture(RynthIconKind kind, uint id)
+    {
+        if (!HasShortcuts || id == 0) return IntPtr.Zero;
+        return ((delegate* unmanaged[Cdecl]<int, uint, IntPtr>)_api.GetIconTextureFn)((int)kind, id);
+    }
+
+    /// <summary>v90: changing keys: <see cref="BeginKeyCapture"/> ("press a key") and <see cref="BindActionKey"/>.</summary>
+    public bool HasKeyBinding => _api.Version >= 90 && _api.KeyCaptureFn != IntPtr.Zero && _api.SetActionKeyFn != IntPtr.Zero;
+
+    /// <summary>
+    /// v90: waits for the next key the player presses (with Ctrl/Alt/Shift held); it never reaches AC, and
+    /// Esc cancels. Ask with <see cref="PollKeyCapture"/> each frame. AC's main thread (a window's draw).
+    /// </summary>
+    public void BeginKeyCapture()
+    {
+        if (HasKeyBinding) ((delegate* unmanaged[Cdecl]<int, byte*, int, int>)_api.KeyCaptureFn)(0, null, 0);
+    }
+
+    /// <summary>v90: stops waiting for a key.</summary>
+    public void CancelKeyCapture()
+    {
+        if (HasKeyBinding) ((delegate* unmanaged[Cdecl]<int, byte*, int, int>)_api.KeyCaptureFn)(2, null, 0);
+    }
+
+    /// <summary>
+    /// v90: the key capture: still waiting (<paramref name="text"/>: why the last key couldn't be taken, or
+    /// ""), pressed (<paramref name="text"/>: its name, "Ctrl+F5") or cancelled. AC's main thread.
+    /// </summary>
+    public RynthKeyCapture PollKeyCapture(out string text)
+    {
+        text = string.Empty;
+        if (!HasKeyBinding) return RynthKeyCapture.Cancelled;
+        Span<byte> buf = stackalloc byte[128];
+        int r;
+        fixed (byte* b = buf)
+            r = ((delegate* unmanaged[Cdecl]<int, byte*, int, int>)_api.KeyCaptureFn)(1, b, buf.Length);
+        int n = buf.IndexOf((byte)0);
+        text = System.Text.Encoding.UTF8.GetString(buf[..(n < 0 ? buf.Length : n)]);
+        return r switch { 1 => RynthKeyCapture.Pressed, 0 => RynthKeyCapture.Waiting, _ => RynthKeyCapture.Cancelled };
+    }
+
+    /// <summary>
+    /// v90: what binding <paramref name="key"/> ("Ctrl+F5") to <paramref name="action"/> would take from
+    /// others. The action is AC's keymap action ("UseQuickSlot_5": AC's own keys, the retail toolbar's) or a
+    /// chat command for an engine hotkey ("/rdef use 2"). <paramref name="message"/> names what has the key
+    /// now, or why it can't be bound. Any thread.
+    /// </summary>
+    public RynthKeyCheck CheckActionKey(string action, string key, out string message) =>
+        (RynthKeyCheck)Math.Clamp(CallSetActionKey(action, key, 0, out message), -1, 1);
+
+    /// <summary>
+    /// v90: binds <paramref name="key"/> to <paramref name="action"/> (see <see cref="CheckActionKey"/>): it
+    /// comes off everything else that had it, in AC's keymap and RynthCore's hotkeys, and every running
+    /// client follows within a second. Done on AC's game thread; the result goes to chat. False (why in
+    /// <paramref name="message"/>) when it can't be. Any thread.
+    /// </summary>
+    public bool BindActionKey(string action, string key, out string message) => CallSetActionKey(action, key, 1, out message) == 1;
+
+    /// <summary>
+    /// v90: removes <paramref name="key"/> from <paramref name="action"/>; the key may be one of the names
+    /// <see cref="GetActionKeys"/> gave ("Ctrl+1", "Mouse4"). Queued like <see cref="BindActionKey"/>.
+    /// </summary>
+    public bool UnbindActionKey(string action, string key, out string message) => CallSetActionKey(action, key, 2, out message) == 1;
+
+    /// <summary>v92: <see cref="BindCommandKeyOnly"/> works (SetActionKey op 3).</summary>
+    public bool HasCommandKeyOnly => HasKeyBinding && _api.Version >= 92;
+
+    /// <summary>
+    /// Binds <paramref name="key"/> ("Ctrl+F5") to a RynthCore chat command (<paramref name="command"/>, starting
+    /// with '/': "/rdef use 3") as an engine hotkey only, for a bar whose slots are its own: the key comes off
+    /// RynthCore's other hotkeys, but AC's keymap is not edited and no client reloads its keys. AC keeps any
+    /// action it has on that key; RynthCore's hotkey takes the key before AC sees it. Done on AC's game thread;
+    /// the result goes to chat. Needs plugin API v92 (SetActionKey op 3, after release 2026.10.27.1): an older
+    /// engine refuses it, and this returns false (why in <paramref name="message"/>), never falling back to
+    /// <see cref="BindActionKey"/>. False too for an action that isn't a command. Any thread.
+    /// </summary>
+    public bool BindCommandKeyOnly(string command, string key, out string message)
+    {
+        if (string.IsNullOrEmpty(command) || command[0] != '/') { message = "Not a RynthCore command (\"/rdef use 3\")."; return false; }
+        if (!HasCommandKeyOnly) { message = "This RynthCore can't bind a command's key on its own (it needs a newer engine)."; return false; }
+        int r = CallSetActionKey(command, key, 3, out message);
+        if (r != 1 && message == "Unknown op.") message = "This RynthCore can't bind a command's key on its own (it needs a newer engine).";
+        return r == 1;
+    }
+
+    /// <summary>
+    /// Removes <paramref name="key"/> from a RynthCore chat command's engine hotkeys (<paramref name="command"/>,
+    /// starting with '/'), the other half of <see cref="BindCommandKeyOnly"/>: AC's keymap is never touched.
+    /// An engine command's unbind has never touched AC's keymap, so this works on any v90 engine (it is
+    /// <see cref="UnbindActionKey"/> for a command); false for an action that isn't a command, or when it
+    /// can't be (why in <paramref name="message"/>). Queued like <see cref="BindActionKey"/>. Any thread.
+    /// </summary>
+    public bool UnbindCommandKeyOnly(string command, string key, out string message)
+    {
+        if (string.IsNullOrEmpty(command) || command[0] != '/') { message = "Not a RynthCore command (\"/rdef use 3\")."; return false; }
+        return CallSetActionKey(command, key, 2, out message) == 1;
+    }
+
+    /// <summary>v90: items dragged out of AC's UI can be dropped on a plugin window (<see cref="DropTarget"/>).</summary>
+    public bool HasDropTargets => _api.Version >= 90 && _api.DropTargetFn != IntPtr.Zero;
+
+    /// <summary>
+    /// v90: the plugin window <paramref name="window"/> (its panel title) takes items dragged out of AC's
+    /// UI (a pack, the inventory) and let go over <paramref name="min"/>-<paramref name="max"/> (ImGui
+    /// screen coordinates). Call it every frame the window draws; <paramref name="accepting"/> false =
+    /// drawn but a drop isn't wanted now (it goes to AC as usual). A drop taken never reaches AC: the item
+    /// stays where it was. Returns the object dropped since the last call (0 = none);
+    /// <paramref name="dragging"/>: an item is being dragged now. AC's main thread, in the window's draw.
+    /// </summary>
+    public uint DropTarget(string window, System.Numerics.Vector2 min, System.Numerics.Vector2 max, bool accepting, out bool dragging)
+    {
+        dragging = false;
+        if (!HasDropTargets || string.IsNullOrEmpty(window) || window.Length > 64) return 0;
+        Span<byte> utf8 = stackalloc byte[260];
+        int n = System.Text.Encoding.UTF8.GetBytes(window, utf8[..^1]);
+        utf8[n] = 0;
+        int drag = 0;
+        uint item;
+        fixed (byte* p = utf8)
+            item = ((delegate* unmanaged[Cdecl]<byte*, float, float, float, float, int, int*, uint>)_api.DropTargetFn)(
+                p, min.X, min.Y, max.X, max.Y, accepting ? 1 : 0, &drag);
+        dragging = drag != 0;
+        return item;
+    }
+
+    /// <summary>v90: AC's own panels (<see cref="IsAcPanelOpen"/>, <see cref="AcPanel"/>).</summary>
+    public bool HasAcPanels => _api.Version >= 90 && _api.AcPanelFn != IntPtr.Zero;
+
+    /// <summary>
+    /// v90: whether AC's panel is open: true, false, or null when this client has no such panel or the
+    /// engine can't tell. AC's main thread (a window's draw); cheap to ask every frame.
+    /// </summary>
+    public bool? IsAcPanelOpen(RynthAcPanel panel)
+    {
+        if (!HasAcPanels) return null;
+        int r = ((delegate* unmanaged[Cdecl]<int, int, int>)_api.AcPanelFn)((int)panel, 0);
+        return r < 0 ? null : r == 1;
+    }
+
+    /// <summary>
+    /// v90: opens, closes or toggles AC's own panel, the way AC's toolbar buttons and keys do (one main
+    /// panel shows at a time, as in AC). Done on AC's game thread; true when queued. Any thread.
+    /// </summary>
+    public bool AcPanel(RynthAcPanel panel, RynthAcPanelOp op = RynthAcPanelOp.Toggle)
+    {
+        if (!HasAcPanels) return false;
+        return ((delegate* unmanaged[Cdecl]<int, int, int>)_api.AcPanelFn)((int)panel, (int)op) == 1;
+    }
+
+    /// <summary>
+    /// v91: <see cref="SetAmbientLightFloor"/> and <see cref="TryGetAmbientLight"/> (a floor under the
+    /// world's ambient light). True on an engine that has the call; whether its hook is live is what
+    /// SetAmbientLightFloor returns.
+    /// </summary>
+    public bool HasAmbientLight => _api.Version >= 91 && _api.SetAmbientLightFloorFn != IntPtr.Zero && _api.GetAmbientLightFn != IntPtr.Zero;
+
+    /// <summary>
+    /// v91: the least ambient light AC may draw the world with, 0x00RRGGBB (alpha ignored), 0 = none (AC's
+    /// own). Per channel the brighter of AC's and this, from the next frame; drawing only, in this client
+    /// (nothing goes to the server). AC lights dungeons at 0x333333 (20 %), outdoors from the sky. One floor
+    /// for all plugins (the last call wins); the engine clears it when the plugins unload, so a plugin
+    /// clears it itself when it stops wanting it (and in Shutdown). Returns true when the engine's hook is
+    /// live, false when it isn't (an older engine, not installed, or switched off with /rc hooks). Any thread.
+    /// </summary>
+    public bool SetAmbientLightFloor(uint rgb)
+    {
+        if (!HasAmbientLight) return false;
+        return ((delegate* unmanaged[Cdecl]<uint, int>)_api.SetAmbientLightFloorFn)(rgb & 0x00FFFFFFu) == 1;
+    }
+
+    /// <summary>
+    /// v91: the ambient colour AC last asked for (<paramref name="client"/>) and the one drawn
+    /// (<paramref name="applied"/>), 0xAARRGGBB, 0 before the first frame. False when the hook isn't live
+    /// (or the engine is older). Any thread.
+    /// </summary>
+    public bool TryGetAmbientLight(out uint client, out uint applied)
+    {
+        client = 0;
+        applied = 0;
+        if (!HasAmbientLight) return false;
+        uint c = 0, a = 0;
+        int r = ((delegate* unmanaged[Cdecl]<uint*, uint*, int>)_api.GetAmbientLightFn)(&c, &a);
+        client = c;
+        applied = a;
+        return r == 1;
+    }
+
+    /// <summary>
+    /// v93: <see cref="TryGetMonsterHealth"/> (the monster plates' last server health reading per object).
+    /// </summary>
+    public bool HasMonsterHealth => _api.Version >= 93 && _api.GetMonsterHealthFn != IntPtr.Zero;
+
+    /// <summary>
+    /// v93: the last health ratio (0..1) the server sent for <paramref name="id"/>, as the engine's monster
+    /// plates keep it, and how many ms ago (<paramref name="ageMs"/>). The plates ask the server for the
+    /// monsters around the player round-robin (about one a second; ones in a fight every 2 s, quiet ones
+    /// every 12 s), so this covers monsters whose health the server streams to nobody else here. Those
+    /// probe replies never arrive as UpdateHealth events (a plugin must not count someone else's hit as
+    /// its own): use this for ranking, not for kill or damage tracking. Never the plates' estimates from
+    /// the player's hits. False when the server never sent this object's health, or on an older engine.
+    /// Read-only, any thread.
+    /// </summary>
+    public bool TryGetMonsterHealth(uint id, out float ratio, out uint ageMs)
+    {
+        ratio = -1f;
+        ageMs = uint.MaxValue;
+        if (!HasMonsterHealth || id == 0) return false;
+        float r = -1f;
+        uint age = uint.MaxValue;
+        int ok = ((delegate* unmanaged[Cdecl]<uint, float*, uint*, int>)_api.GetMonsterHealthFn)(id, &r, &age);
+        if (ok != 1 || float.IsNaN(r) || r < 0f) return false;
+        ratio = Math.Min(r, 1f);
+        ageMs = age;
+        return true;
+    }
+
+    // ── v99: AC's camera ─────────────────────────────────────────────────────
+
+    /// <summary>v99: <see cref="CameraAction"/>. True only on an engine at API 99 or newer that fills it.</summary>
+    public bool HasCameraAction => _api.Version >= 99 && _api.CameraActionFn != IntPtr.Zero;
+
+    /// <summary>
+    /// v99: presses (<paramref name="pressed"/> true) or lets go of AC's own camera key for
+    /// <paramref name="action"/>, on AC's game thread before its tick. The turns, raise, lower, closer and
+    /// farther go on while pressed, as the keys do, until let go; Home (the default view behind the character)
+    /// and FirstPerson act on the press. True when queued. Any thread.
+    /// </summary>
+    public bool CameraAction(RynthCameraAction action, bool pressed)
+    {
+        if (!HasCameraAction) return false;
+        return ((delegate* unmanaged[Cdecl]<int, int, int>)_api.CameraActionFn)((int)action, pressed ? 1 : 0) == 1;
+    }
+
+    // ── v100: what the player picked; a creature's assessed attributes ─────────
+
+    /// <summary>v100: <see cref="GetPlayerPick"/>. True only on an engine at API 100 or newer that fills it.</summary>
+    public bool HasPlayerPick => _api.Version >= 100 && _api.GetPlayerPickFn != IntPtr.Zero;
+
+    /// <summary>
+    /// v101: <see cref="GetPlayerPick"/> reports <see cref="RynthPickKind.Hotkey"/>, the player's "Appraise the selected /
+    /// hovered object" hotkey (Settings > Hotkeys). Before v101 the key doesn't exist, so a plugin shouldn't send the
+    /// player to it there.
+    /// </summary>
+    public bool HasAppraiseHotkey => _api.Version >= 101 && HasPlayerPick;
+
+    /// <summary>
+    /// v100: the player's last pick: <see cref="RynthPickKind.Selected"/>, a selection of their own (a click in
+    /// the world or a pack, the selection keys, a click on a radar dot or nameplate; never a select through this
+    /// API, so never a bot's), <see cref="RynthPickKind.MiddleClick"/>, a middle-click on the 3D view (the
+    /// object under the cursor; the selection does not change), or <see cref="RynthPickKind.Hotkey"/>, the
+    /// player's Appraise hotkey (the object under the mouse, else the selection; v101+, see HasAppraiseHotkey). Returns the pick's sequence number, which grows
+    /// with every pick (the same object again too): compare it with the last one seen. 0 = no pick yet (or an
+    /// engine before v100). Any thread.
+    /// </summary>
+    public int GetPlayerPick(out uint objectId, out RynthPickKind kind)
+    {
+        objectId = 0;
+        kind = RynthPickKind.None;
+        if (!HasPlayerPick) return 0;
+        uint id = 0, k = 0;
+        int seq = ((delegate* unmanaged[Cdecl]<uint*, uint*, int>)_api.GetPlayerPickFn)(&id, &k);
+        objectId = id;
+        kind = (RynthPickKind)k;
+        return seq;
+    }
+
+    /// <summary>v100: <see cref="TryGetCreatureAttributes"/>. True only on an engine at API 100 or newer that fills it.</summary>
+    public bool HasCreatureAttributes => _api.Version >= 100 && _api.GetCreatureAttributesFn != IntPtr.Zero;
+
+    /// <summary>
+    /// v100: a creature's Strength, Endurance, Quickness, Coordination, Focus and Self (in that order, AC's
+    /// attribute ids 1-6) from its last successful assess, and the assess's enchantment bits (low 9: that
+    /// attribute or vital is enchanted, in the same order then Health, Stamina, Mana; bits 16..24: upward).
+    /// False when the engine has none (never assessed, or only failed rolls). Any thread.
+    /// </summary>
+    public bool TryGetCreatureAttributes(uint objectId, Span<uint> values, out uint enchantBits)
+    {
+        enchantBits = 0;
+        if (!HasCreatureAttributes || values.Length < 6) return false;
+        uint bits = 0;
+        int ok;
+        fixed (uint* p = values)
+            ok = ((delegate* unmanaged[Cdecl]<uint, uint*, uint*, int>)_api.GetCreatureAttributesFn)(objectId, p, &bits);
+        enchantBits = bits;
+        return ok == 1;
+    }
+
+    // ── v102: movement at a fraction of full speed ───────────────────────────
+
+    /// <summary>v102: <see cref="SetMotionSpeed"/>. True only on an engine at API 102 or newer that fills it.</summary>
+    public bool HasSetMotionSpeed => _api.Version >= 102 && _api.SetMotionSpeedFn != IntPtr.Zero;
+
+    /// <summary>
+    /// v102: starts (<paramref name="enabled"/>) or stops a movement motion at <paramref name="speed"/> (0 to 1 of
+    /// full; 1.0 is what SetMotion does) - the analog stick. The motion ids are SetMotion's: turn right 0x6500000D, turn
+    /// left 0x6500000E, walk forward 0x45000005, walk back 0x45000006, sidestep right 0x6500000F, sidestep left 0x65000010.
+    /// Called again while held it changes the speed. <paramref name="hold"/> 0 = AC's own walk/run choice, 1 walk, 2 run
+    /// (a forward at hold 2 runs at up to the run speed). On AC's game thread before its tick. True when queued. Any thread.
+    /// </summary>
+    public bool SetMotionSpeed(uint motion, bool enabled, float speed, int hold = 0)
+    {
+        if (!HasSetMotionSpeed) return false;
+        return ((delegate* unmanaged[Cdecl]<uint, int, float, int, int>)_api.SetMotionSpeedFn)(motion, enabled ? 1 : 0, speed, hold) == 1;
+    }
+
+    /// <summary>v103: <see cref="GetClientDataFolder"/>. True only on a host at API 103 or newer that fills it.</summary>
+    public bool HasClientDataFolder => _api.Version >= 103 && _api.GetClientDataFolderFn != IntPtr.Zero;
+
+    /// <summary>
+    /// v103: the folder holding the client's .dat files (client_portal.dat, client_cell_1.dat). In the game that is
+    /// acclient.exe's folder; in rynth-host the folder the link client named (datDir), else rynth-host's --ac-folder or
+    /// the default install. "" when unknown or on an older host: then fall back to your own search. Any thread.
+    /// </summary>
+    public string GetClientDataFolder()
+    {
+        if (!HasClientDataFolder) return string.Empty;
+        var fn = (delegate* unmanaged[Cdecl]<byte*, int, int>)_api.GetClientDataFolderFn;
+        byte[] buffer = new byte[520];
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            int needed;
+            fixed (byte* b = buffer) needed = fn(b, buffer.Length);
+            if (needed <= 0) return string.Empty;
+            if (needed < buffer.Length) return System.Text.Encoding.UTF8.GetString(buffer, 0, needed);
+            buffer = new byte[needed + 1];
+        }
+        return string.Empty;
+    }
+
+    /// <summary>
+    /// v104: <see cref="CreateTexture"/> / <see cref="ReleaseTexture"/>. True only on a host at API 104 or newer that
+    /// fills them: rynth-host. In acclient.exe there is <see cref="D3DDevice"/> instead (it is zero in rynth-host).
+    /// </summary>
+    public bool HasCreateTexture => _api.Version >= 104 && _api.CreateTextureFn != IntPtr.Zero && _api.ReleaseTextureFn != IntPtr.Zero;
+
+    /// <summary>
+    /// A picture from RGBA pixels (<paramref name="width"/> x <paramref name="height"/> x 4 bytes) as an ImGui texture id
+    /// for ImGui.Image, or IntPtr.Zero (no <see cref="HasCreateTexture"/>, or too big: 16 MB at most). Keep it and
+    /// <see cref="ReleaseTexture"/> it when done. The draw thread.
+    /// </summary>
+    public IntPtr CreateTexture(ReadOnlySpan<byte> rgba, int width, int height)
+    {
+        if (!HasCreateTexture || width <= 0 || height <= 0 || rgba.Length < (long)width * height * 4) return IntPtr.Zero;
+        fixed (byte* p = rgba)
+            return ((delegate* unmanaged[Cdecl]<byte*, int, int, IntPtr>)_api.CreateTextureFn)(p, width, height);
+    }
+
+    /// <summary>Lets a <see cref="CreateTexture"/> picture go.</summary>
+    public void ReleaseTexture(IntPtr texture)
+    {
+        if (!HasCreateTexture || texture == IntPtr.Zero) return;
+        ((delegate* unmanaged[Cdecl]<IntPtr, void>)_api.ReleaseTextureFn)(texture);
+    }
+
+    // ── v105: an object's model and size, the character's option flags ───────
+
+    /// <summary>v105: <see cref="TryGetObjectBody"/>. True only on a host at API 105 or newer that fills it (the engine).</summary>
+    public bool HasObjectBody => _api.Version >= 105 && _api.GetObjectBodyFn != IntPtr.Zero;
+
+    /// <summary>
+    /// v105: an object's model (setup id, 0x02......; 0 when the client made it around a single part) and its height and
+    /// radius in metres, scale included, as AC's physics has them. The server aims by the same height: an arrow at a
+    /// target's middle, a bolt at two thirds of it. Up to 0.5 s old. False when not known (yet). Any thread.
+    /// </summary>
+    public bool TryGetObjectBody(uint objectId, out uint setupId, out float height, out float radius)
+    {
+        setupId = 0; height = radius = 0f;
+        if (!HasObjectBody) return false;
+        uint s = 0; float h = 0, r = 0;
+        if (((delegate* unmanaged[Cdecl]<uint, uint*, float*, float*, int>)_api.GetObjectBodyFn)(objectId, &s, &h, &r) != 1) return false;
+        setupId = s; height = h; radius = r;
+        return true;
+    }
+
+    /// <summary>v105: <see cref="TryGetCharacterOptions"/>. True only on a host at API 105 or newer that fills it (the engine).</summary>
+    public bool HasCharacterOptions => _api.Version >= 105 && _api.GetCharacterOptionsFn != IntPtr.Zero;
+
+    /// <summary>v105: the character's option flags as the client has them (Use Fast Missiles is 0x10000 of <paramref name="options2"/>). False when not in the world. Any thread.</summary>
+    public bool TryGetCharacterOptions(out uint options1, out uint options2)
+    {
+        options1 = options2 = 0;
+        if (!HasCharacterOptions) return false;
+        uint one = 0, two = 0;
+        if (((delegate* unmanaged[Cdecl]<uint*, uint*, int>)_api.GetCharacterOptionsFn)(&one, &two) != 1) return false;
+        options1 = one; options2 = two;
+        return true;
+    }
+
+    // ── v94: a web panel over the game window (number provisional) ───────────
+
+    /// <summary>
+    /// v94: <see cref="OpenWebPanel"/>, <see cref="NavigateWebPanel"/>, <see cref="CloseWebPanel"/> and
+    /// <see cref="GetWebPanelState"/>. True only on an engine at API 94 or newer that fills all four.
+    /// </summary>
+    public bool HasWebPanel => _api.Version >= 94 && _api.WebPanelOpenFn != IntPtr.Zero && _api.WebPanelNavigateFn != IntPtr.Zero
+                            && _api.WebPanelCloseFn != IntPtr.Zero && _api.WebPanelGetStateFn != IntPtr.Zero;
+
+    /// <summary>
+    /// v94: opens the web panel over the game window (a second call replaces the first). Returns a handle
+    /// &gt; 0, or a <see cref="WebPanelResult"/> (BadArgs for an empty URL or allowlist, more than 16
+    /// entries or a newline inside one; Unavailable on an older engine). Never blocks; the panel loads
+    /// after this returns - poll <see cref="GetWebPanelState"/>. Any thread.
+    /// </summary>
+    public int OpenWebPanel(WebPanelOptions options)
+    {
+        if (options == null || string.IsNullOrEmpty(options.Url) || options.Allowlist == null
+            || options.Allowlist.Count < 1 || options.Allowlist.Count > 16)
+            return (int)WebPanelResult.BadArgs;
+        foreach (string entry in options.Allowlist)
+            if (string.IsNullOrEmpty(entry) || entry.Contains('\n')) return (int)WebPanelResult.BadArgs;
+        if (!HasWebPanel) return (int)WebPanelResult.Unavailable;
+
+        string allowlist = string.Join("\n", options.Allowlist);
+        string profile = options.ProfileKey ?? "";
+        string title = options.Title ?? "";
+        var enc = System.Text.Encoding.UTF8;
+        int nUrl = enc.GetByteCount(options.Url), nAllow = enc.GetByteCount(allowlist);
+        int nProfile = enc.GetByteCount(profile), nTitle = enc.GetByteCount(title);
+        int total = nUrl + nAllow + nProfile + nTitle + 4;
+
+        byte[]? rented = null;
+        Span<byte> buf = total <= 1024 ? stackalloc byte[total] : (rented = System.Buffers.ArrayPool<byte>.Shared.Rent(total)).AsSpan(0, total);
+        try
+        {
+            int o = 0;
+            int oUrl = o; o += enc.GetBytes(options.Url, buf[o..]); buf[o++] = 0;
+            int oAllow = o; o += enc.GetBytes(allowlist, buf[o..]); buf[o++] = 0;
+            int oProfile = o; o += enc.GetBytes(profile, buf[o..]); buf[o++] = 0;
+            int oTitle = o; o += enc.GetBytes(title, buf[o..]); buf[o++] = 0;
+            fixed (byte* b = buf)
+            {
+                var open = new WebPanelOpenNative
+                {
+                    Size = (uint)sizeof(WebPanelOpenNative),
+                    Flags = (uint)options.Flags,
+                    Url = b + oUrl,
+                    Allowlist = b + oAllow,
+                    ProfileKey = nProfile == 0 ? null : b + oProfile,
+                    Title = nTitle == 0 ? null : b + oTitle,
+                    WidthPercent = options.WidthPercent,
+                    HeightPercent = options.HeightPercent,
+                };
+                return ((delegate* unmanaged[Cdecl]<WebPanelOpenNative*, int>)_api.WebPanelOpenFn)(&open);
+            }
+        }
+        finally
+        {
+            if (rented != null) System.Buffers.ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    /// <summary>
+    /// v94: points the panel <paramref name="handle"/> at <paramref name="url"/>. 1 queued; -2
+    /// (UrlNotAllowed) when it is off the allowlist (the engine opens it in the system browser when that is
+    /// safe); -6 (StaleHandle) when the handle is not the live panel. Never blocks. Any thread.
+    /// </summary>
+    public int NavigateWebPanel(int handle, string url)
+    {
+        if (string.IsNullOrEmpty(url)) return (int)WebPanelResult.BadArgs;
+        if (!HasWebPanel) return (int)WebPanelResult.Unavailable;
+        int n = System.Text.Encoding.UTF8.GetByteCount(url);
+        byte[]? rented = null;
+        Span<byte> buf = n + 1 <= 1024 ? stackalloc byte[n + 1] : (rented = System.Buffers.ArrayPool<byte>.Shared.Rent(n + 1)).AsSpan(0, n + 1);
+        try
+        {
+            System.Text.Encoding.UTF8.GetBytes(url, buf);
+            buf[n] = 0;
+            fixed (byte* p = buf)
+                return ((delegate* unmanaged[Cdecl]<int, byte*, int>)_api.WebPanelNavigateFn)(handle, p);
+        }
+        finally
+        {
+            if (rented != null) System.Buffers.ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    /// <summary>v94: closes the panel <paramref name="handle"/>. 1 queued, 0 already closed, -6 stale handle. Never blocks. Any thread.</summary>
+    public int CloseWebPanel(int handle)
+    {
+        if (!HasWebPanel) return (int)WebPanelResult.Unavailable;
+        return ((delegate* unmanaged[Cdecl]<int, int>)_api.WebPanelCloseFn)(handle);
+    }
+
+    /// <summary>
+    /// v94: where the panel <paramref name="handle"/> is. A handle that is not the live panel reads
+    /// Superseded. None (and a default <paramref name="state"/>) on an older engine or bad arguments.
+    /// Any thread.
+    /// </summary>
+    public WebPanelStatus GetWebPanelState(int handle, out WebPanelState state)
+    {
+        state = default;
+        if (!HasWebPanel) return WebPanelStatus.None;
+        WebPanelStateNative native = default;
+        native.Size = (uint)sizeof(WebPanelStateNative);
+        int r = ((delegate* unmanaged[Cdecl]<int, WebPanelStateNative*, int>)_api.WebPanelGetStateFn)(handle, &native);
+        if (r < 0) return WebPanelStatus.None;
+        var status = (WebPanelStatus)native.Status;
+        state = new WebPanelState(native.Handle, status, (WebPanelStateFlags)native.Flags, (WebPanelResult)native.Error, native.LastHttpStatus, native.NavigationCount);
+        return status;
+    }
+
+    private int CallSetActionKey(string action, string key, int op, out string message)
+    {
+        message = string.Empty;
+        if (!HasKeyBinding) { message = "This RynthCore can't change keys."; return -1; }
+        if (string.IsNullOrEmpty(action) || action.Length > 64 || string.IsNullOrEmpty(key) || key.Length > 40) { message = "No action or key."; return -1; }
+        Span<byte> a = stackalloc byte[260];
+        Span<byte> k = stackalloc byte[164];
+        Span<byte> msg = stackalloc byte[512];
+        int an = System.Text.Encoding.UTF8.GetBytes(action, a[..^1]);
+        a[an] = 0;
+        int kn = System.Text.Encoding.UTF8.GetBytes(key, k[..^1]);
+        k[kn] = 0;
+        int r;
+        fixed (byte* ap = a)
+        fixed (byte* kp = k)
+        fixed (byte* mp = msg)
+            r = ((delegate* unmanaged[Cdecl]<byte*, byte*, int, byte*, int, int>)_api.SetActionKeyFn)(ap, kp, op, mp, msg.Length);
+        int n = msg.IndexOf((byte)0);
+        message = System.Text.Encoding.UTF8.GetString(msg[..(n < 0 ? msg.Length : n)]);
+        return r;
+    }
+
+    private int CallWithKey(IntPtr fn, string key, int arg)
+    {
+        if (!HasFramelessWindows || fn == IntPtr.Zero || string.IsNullOrEmpty(key) || key.Length > 64) return -1;
+        Span<byte> utf8 = stackalloc byte[260];
+        int n = System.Text.Encoding.UTF8.GetBytes(key, utf8[..^1]);
+        utf8[n] = 0;
+        fixed (byte* p = utf8)
+            return ((delegate* unmanaged[Cdecl]<byte*, int, int>)fn)(p, arg);
     }
 
     public bool InvokeChatParser(string text)

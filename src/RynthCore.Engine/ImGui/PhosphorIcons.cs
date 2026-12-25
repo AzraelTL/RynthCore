@@ -104,10 +104,12 @@ internal static unsafe class PhosphorIcons
     public const string MapTrifold = "\uE31A";
     public const string Minus = "\uE32A";
     public const string Monitor = "\uE32E";
+    public const string Moon = "\uE330";   // baked for plugins: RynthDefective's Day/Night timer (2026-11-04)
     public const string NavigationArrow = "\uEADE";
     public const string Path = "\uE39C";
     public const string PencilSimple = "\uE3B4";
     public const string PersonSimpleRun = "\uE730";
+    public const string Pause = "\uE39E";
     public const string Play = "\uE3D0";
     public const string Package = "\uE390";
     public const string Plus = "\uE3D4";
@@ -172,7 +174,12 @@ internal static unsafe class PhosphorIcons
         + Binoculars + Crown + Sun
         + CastleTurret + ClockCounterClockwise + GlobeHemisphereWest + Path + Star + Target + User
         + TextAa + Leaf + Keyboard
-        + PushPin + SlidersHorizontal + Wrench;
+        + Pause + PersonSimpleRun
+        + PushPin + SlidersHorizontal + Wrench
+        + Scroll
+        + Moon
+        + XCircle
+        + ArrowUUpLeft + CheckCircle + FolderOpen;   // the Nav panel (2026-11-29): There and back, Checkpoint, the route file
 
     /// <summary>
     /// Draws <paramref name="glyph"/> (one icon) centred in the box at

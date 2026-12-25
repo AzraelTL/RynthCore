@@ -2,15 +2,17 @@
 //  RynthCore.Engine - ImGui/Panels/WorldMapFace.cs
 //  The World Map: an interactive map of Dereth, opened from the RynthNav panel's Map button.
 //  The map itself is WorldMapView (also the Mini Map's); this face is the toolbar around it:
-//    Follow   keeps you centred (a drag, or Fit, turns it off; a double click on the map turns it on)
+//    Follow   keeps you centred (a drag, Fit or Find turns it off; a double click on the map turns it on).
+//             It is on again each time the map opens (2026-11-19, a player: "always have to click that").
 //    Rotate   turns the map so the way you face is up
 //    - + Fit  zoom out / in / the whole world
 //    Show     which kinds of place, and the labels / route / path / grid / characters / buildings layers
+//    Edit route  plan RynthAi's nav route on the map (WorldMapView.AiRoute.cs)
 //    Find     a place by name (the Atlas's surface places, towns and dungeons first): Enter or a click
 //             centres on it, zooms in and rings it
 //  and, over the map's top-left, what is under the cursor: its coordinates, the place's name, and how
 //  far and which way it is from you.
-//  Settings (zoom, Follow, Rotate, the layers) last across sessions (WorldMapSettings).
+//  Settings (zoom, Rotate, the layers) last across sessions (WorldMapSettings); Follow starts on at each open.
 // ============================================================================
 
 using System;
@@ -59,6 +61,31 @@ internal static class WorldMapFeeds
         if (subscribed) UiSources.Characters.Unsubscribe();
         subscribed = false;
     }
+
+    /// <summary>RynthAi's nav route (WorldMapView.AiRoute.cs) is polled only while Edit route is on.</summary>
+    public static void SyncRoute(bool editing, ref bool subscribed)
+    {
+        if (editing == subscribed) return;
+        subscribed = editing;
+        if (editing) { UiSources.Nav.Subscribe(); UiSources.Nav.RequestRefresh(); }
+        else UiSources.Nav.Unsubscribe();
+    }
+
+    /// <summary>The Mobs layer's feed (MobLocationSource) is polled only while the layer is on.</summary>
+    public static void SyncMobs(ref bool subscribed)
+    {
+        bool want = WorldMapSettings.Mobs;
+        if (want == subscribed) return;
+        subscribed = want;
+        if (want) { UiSources.MobLocations.Subscribe(); UiSources.MobLocations.RequestRefresh(); }
+        else UiSources.MobLocations.Unsubscribe();
+    }
+
+    public static void ReleaseMobs(ref bool subscribed)
+    {
+        if (subscribed) UiSources.MobLocations.Unsubscribe();
+        subscribed = false;
+    }
 }
 
 internal sealed class WorldMapFace : IImGuiPanel
@@ -75,25 +102,35 @@ internal sealed class WorldMapFace : IImGuiPanel
     }
 
     private readonly WorldMapView _view = new(mini: false);
-    private bool _charsSub;
+    private bool _charsSub, _mobsSub, _routeSub;
     private readonly byte[] _find = new byte[64];
     private string _findText = "";
     private List<NavPlace> _found = new();
     private bool _findOpen;
     private Vector2 _findBoxMin, _findBoxMax;
 
-    public void OnShown() => WorldMapFeeds.Subscribe();
+    public void OnShown()
+    {
+        WorldMapFeeds.Subscribe();
+        // A drag or a Find turned Follow off for that look around; opening the map again follows you.
+        _view.Follow = true;
+    }
 
     public void OnHidden()
     {
         WorldMapFeeds.Unsubscribe();
         WorldMapFeeds.ReleaseCharacters(ref _charsSub);
+        WorldMapFeeds.ReleaseMobs(ref _mobsSub);
+        _view.EditAiRoute = false;   // a reopened map is for looking again
+        WorldMapFeeds.SyncRoute(false, ref _routeSub);
         _findOpen = false;
     }
 
     public void Draw()
     {
         WorldMapFeeds.SyncCharacters(ref _charsSub);
+        WorldMapFeeds.SyncMobs(ref _mobsSub);
+        WorldMapFeeds.SyncRoute(_view.EditAiRoute, ref _routeSub);
         float w = Begin(out Vector2 origin, out Vector2 size);
         ImGuiNET.ImGui.PushFont(ImGuiFonts.Get(UiFont.Ui11));
         try
@@ -104,7 +141,7 @@ internal sealed class WorldMapFace : IImGuiPanel
             CharacterRow[]? chars = WorldMapSettings.Characters ? UiSources.Characters.Current?.Value?.Rows : null;
 
             Vector2 barPos = ImGuiNET.ImGui.GetCursorScreenPos();
-            float canvasTop = DrawToolbar(barPos, w, pl.Known);
+            float canvasTop = DrawToolbar(barPos, w, pl.Known, st);
             var canvasMin = new Vector2(origin.X + 1, canvasTop);
             var canvasMax = new Vector2(origin.X + size.X - 1, origin.Y + size.Y - 1);
 
@@ -143,7 +180,7 @@ internal sealed class WorldMapFace : IImGuiPanel
     }
 
     // ── Toolbar ──────────────────────────────────────────────────────────
-    private float DrawToolbar(Vector2 pos, float width, bool canFollow)
+    private float DrawToolbar(Vector2 pos, float width, bool canFollow, RynthNavStatus? st)
     {
         float x = pos.X, y = pos.Y;
         const float h = 22f;
@@ -155,6 +192,8 @@ internal sealed class WorldMapFace : IImGuiPanel
         if (Button("##wm_rotate", "Rotate", new Vector2(x, y), new Vector2(52, h), rotate ? Teal : Text, rotate ? Selected : BtnFill,
                 enabled: canFollow, border: rotate ? Teal : 0))
             _view.Rotate = !rotate;
+        SafeImGui.SetItemTooltip(rotate ? "On: the way you face is up; the compass shows north. Click for north up."
+            : "North up. Click to turn the map so the way you face is up.");
         x += 56;
         if (Button("##wm_out", "-", new Vector2(x, y), new Vector2(24, h), Text, BtnFill)) _view.ZoomBy(1f / 1.5f);
         x += 28;
@@ -165,6 +204,32 @@ internal sealed class WorldMapFace : IImGuiPanel
         if (Button("##wm_show", "Show", new Vector2(x, y), new Vector2(46, h), Text, BtnFill)) ImGuiNET.ImGui.OpenPopup("##wm_show_pop");
         var showMenuAt = new Vector2(x, y + h + 2);
         x += 50;
+        // While RynthNav walks a trip: Pause (the route stays drawn; drive by hand) / Resume, and Stop.
+        if (st?.Goto == true)
+        {
+            bool paused = st.Paused;
+            if (IconButton("##wm_pause", paused ? PhosphorIcons.Play : PhosphorIcons.Pause, new Vector2(x, y), new Vector2(24, h),
+                    paused ? Amber : Text, paused ? Selected : BtnFill, border: paused ? Amber : 0, font: UiFont.Ui11))
+                RynthNavCommands.Command(paused ? "resume" : "pause");
+            SafeImGui.SetItemTooltip(paused ? "Resume the trip from here" : "Pause the trip: stop walking, keep the route on the map");
+            x += 28;
+            if (IconButton("##wm_stop", PhosphorIcons.Stop, new Vector2(x, y), new Vector2(24, h), Text, StopBg, font: UiFont.Ui11))
+                RynthNavCommands.Move(5);
+            SafeImGui.SetItemTooltip("Stop walking (ends the trip)");
+            x += 28;
+        }
+
+        // Edit route: click the map to add RynthAi nav points, drag one to move it, right-click one to delete it.
+        // After Pause / Stop, which must stay on the first row; a narrow window puts it (and Find) on a second.
+        if (x + 72 > pos.X + width) { x = pos.X; y += h + 4; }
+        bool editing = _view.EditAiRoute;
+        if (Button("##wm_editroute", "Edit route", new Vector2(x, y), new Vector2(72, h), editing ? Amber : Text, editing ? Selected : BtnFill,
+                border: editing ? Amber : 0))
+            _view.EditAiRoute = !editing;
+        SafeImGui.SetItemTooltip(editing
+            ? "Editing RynthAi's nav route: click to add a point (after the selected one, else at the end), click a point to select it, drag it to move it, right-click a point to delete it.\nDrag empty map to pan. Click here to stop."
+            : "Plan RynthAi's nav route on the map: click to add points, drag them, right-click to delete.\nIt is the route RynthAi walks.");
+        x += 76;
 
         ImGuiNET.ImGui.SetNextWindowPos(showMenuAt);
         if (ImGuiNET.ImGui.BeginPopup("##wm_show_pop"))
@@ -188,6 +253,7 @@ internal sealed class WorldMapFace : IImGuiPanel
             if (ImGuiNET.ImGui.Checkbox("Grid", ref WorldMapSettings.Grid)) WorldMapSettings.MarkDirty();
             if (ImGuiNET.ImGui.Checkbox("Other characters", ref WorldMapSettings.Characters)) WorldMapSettings.MarkDirty();
             if (ImGuiNET.ImGui.Checkbox("Buildings and roads", ref WorldMapSettings.Buildings)) WorldMapSettings.MarkDirty();
+            DrawMobsMenu();
             ImGuiNET.ImGui.EndPopup();
         }
 
@@ -260,5 +326,49 @@ internal sealed class WorldMapFace : IImGuiPanel
             if (clicked) pick = p;
         }
         if (pick != null) PickFound(pick);
+    }
+
+    /// <summary>
+    /// Show > Mobs: where RynthAi's monster location tracker has seen monsters on this server (off by
+    /// default), coloured by creature type or by real level, with names or colour only, and which types.
+    /// </summary>
+    private static void DrawMobsMenu()
+    {
+        ImGuiNET.ImGui.Separator();
+        if (ImGuiNET.ImGui.Checkbox("Mobs", ref WorldMapSettings.Mobs)) WorldMapSettings.MarkDirty();
+        SafeImGui.SetItemTooltip("Where monsters were first seen on this server (RynthAi: Settings > Navigation > Track Monster Locations)");
+        if (!WorldMapSettings.Mobs) return;
+        MobMapSnapshot? snap = UiSources.MobLocations.Current?.Value;
+        ImGuiNET.ImGui.Indent();
+        SafeImGui.TextDisabled(snap == null ? "Reading..." : snap.Path.Length == 0 ? "Not logged in, or RynthAi is older than the tracker." : snap.Status);
+        if (ImGuiNET.ImGui.RadioButton("Colour by type", !WorldMapSettings.MobColourByLevel)) { WorldMapSettings.MobColourByLevel = false; WorldMapSettings.MarkDirty(); }
+        ImGuiNET.ImGui.SameLine();
+        if (ImGuiNET.ImGui.RadioButton("By level", WorldMapSettings.MobColourByLevel)) { WorldMapSettings.MobColourByLevel = true; WorldMapSettings.MarkDirty(); }
+        SafeImGui.SetItemTooltip(snap?.HasLevels == true ? "Green (low) to red (200+); grey where no level was seen (appraise a monster to learn it)"
+            : "No levels known yet: appraise a monster to learn its level. Unknown levels are grey.");
+        if (ImGuiNET.ImGui.RadioButton("Names", WorldMapSettings.MobNames)) { WorldMapSettings.MobNames = true; WorldMapSettings.MarkDirty(); }
+        ImGuiNET.ImGui.SameLine();
+        if (ImGuiNET.ImGui.RadioButton("Colour only", !WorldMapSettings.MobNames)) { WorldMapSettings.MobNames = false; WorldMapSettings.MarkDirty(); }
+        if (snap != null && snap.Types.Length > 0 && ImGuiNET.ImGui.BeginMenu("Types"))
+        {
+            if (ImGuiNET.ImGui.Selectable("Show all", false, ImGuiSelectableFlags.NoAutoClosePopups)) { WorldMapSettings.MobHiddenTypes.Clear(); WorldMapSettings.MarkDirty(); }
+            if (ImGuiNET.ImGui.Selectable("Hide all", false, ImGuiSelectableFlags.NoAutoClosePopups))
+            {
+                foreach (int t in snap.Types) WorldMapSettings.MobHiddenTypes.Add(t);
+                WorldMapSettings.MarkDirty();
+            }
+            ImGuiNET.ImGui.Separator();
+            foreach (int t in snap.Types)
+            {
+                bool on = !WorldMapSettings.MobHiddenTypes.Contains(t);
+                if (ImGuiNET.ImGui.Checkbox(MobLocationData.TypeName(t) + "##mobtype" + t, ref on))
+                {
+                    if (on) WorldMapSettings.MobHiddenTypes.Remove(t); else WorldMapSettings.MobHiddenTypes.Add(t);
+                    WorldMapSettings.MarkDirty();
+                }
+            }
+            ImGuiNET.ImGui.EndMenu();
+        }
+        ImGuiNET.ImGui.Unindent();
     }
 }

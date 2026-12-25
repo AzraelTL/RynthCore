@@ -32,6 +32,9 @@ internal static class EngineSettings
     private static bool _enableHangMinidump = true;
     private static bool _preventIdleLogoff = true;
     private static bool _closeOnServerDisconnect = true;
+    // "FitGameViewToWindow": AC's 3D view put back to the full frame when a saved layout keeps it
+    // smaller (D3D9/GameViewFit; default on; Settings > Game Client).
+    private static bool _fitGameViewToWindow = true;
     private static string _loggingLevel = "Info";
     private static DecalBridgeMode _decalBridgeMode = DecalBridgeMode.Auto;
     private static bool _decalInGameImGui = true;
@@ -41,11 +44,15 @@ internal static class EngineSettings
     private static bool _serverMessageStream = true;
     private static bool _flightRecorder = true;
     private static bool _insertReleasesUi;
-    // Settings > Display: strip AC window chrome while windowed (default off).
+    // Settings > Game Client: strip AC window chrome while windowed (default off).
     private static bool _borderlessWindowed;
-    // Settings > Display: reopen Rynth panels where they were (default on: panels have always been remembered).
+    // Settings > Interface: reopen Rynth panels where they were (default on: panels have always been remembered).
     private static bool _rememberWindowLayout = true;
-    // Settings > Display: save and restore the AC window's own position and size (default off, opt-in).
+    // Settings > Interface: each character keeps its own panel layout (default on; off = the one shared layout).
+    private static bool _panelLayoutPerCharacter = true;
+    // Settings > Interface: a pop-out after a dock opens at its last pop-out spot (default on).
+    private static bool _popOutReturnsToLastSpot = true;
+    // Settings > Game Client: save and restore the AC window's own position and size (default off, opt-in).
     private static bool _rememberAcWindowPosition;
     // "LoadAllServerPlugins": hand-set only, written back only when true (PluginManifestGate).
     private static bool _loadAllServerPlugins;
@@ -55,6 +62,11 @@ internal static class EngineSettings
     // leaves the world, for at most _holdReloadInWorldMaxMinutes (ReloadInWorldGate).
     private static bool _holdReloadInWorld;
     private static int _holdReloadInWorldMaxMinutes = ReloadInWorldGate.DefaultMaxMinutes;
+    // Settings > Diagnostics: the UI frame cost breakdown (ImGui/UiCost.cs; default on, 50 ms).
+    private static bool _uiCostLog = true;
+    private static int _uiCostThresholdMs = ImGuiBackend.UiCostModel.DefaultThresholdMs;
+    // "InterfaceTextSize": the interface text size in percent (UI/InterfaceTextSize; default 100).
+    private static int _interfaceTextSize = UI.InterfaceTextSize.DefaultPercent;
     // "IltServerNames" / "IltHosts": what counts as Infinite Leaftide (Compatibility/IltInfo.cs).
     // null = not in the file: IltDetect's defaults.
     private static List<string>? _iltServerNames;
@@ -65,6 +77,8 @@ internal static class EngineSettings
     private static Compatibility.AutoIdMode _autoIdMode = Compatibility.AutoIdPolicy.DefaultMode;
     // "TransitionGate": default true. False = queued game actions are never held for a death / portal.
     private static bool _transitionGate = true;
+    // "WebPanel": default true. False = the v94 web panel calls answer Unavailable (plugins open the system browser).
+    private static bool _webPanel = true;
     private static bool _loaded;
 
     public static IReadOnlyList<string> PluginPaths
@@ -281,7 +295,7 @@ internal static class EngineSettings
     /// its "The server has disconnected" screen (UIFlow mode Disconnected, only a Quit Game
     /// button), the engine closes the client a few seconds later the way the window's close
     /// button does (Compatibility/ServerDisconnectClose.cs), so a launcher's auto-relaunch can
-    /// bring it back. Off: the client stays on that screen. Set in game in Settings > Misc.</summary>
+    /// bring it back. Off: the client stays on that screen. Set in game in Settings > Game Client.</summary>
     public static bool CloseOnServerDisconnect
     {
         get
@@ -295,6 +309,27 @@ internal static class EngineSettings
             if (_closeOnServerDisconnect == value) return;
             _closeOnServerDisconnect = value;
             Save("CloseOnServerDisconnect");
+        }
+    }
+
+    /// <summary>"FitGameViewToWindow" in engine.json (default true, 2026-12-04): when a character's
+    /// saved screen layout keeps AC's 3D view smaller than the game window (the 800x600 corner after
+    /// another client went exclusive full screen), D3D9/GameViewFit loads a one-line layout at the
+    /// window's size with AC's own @loadui. Off (Settings > Game Client > Fit 3D View to Window,
+    /// since 2026-12-11) leaves AC's view alone.</summary>
+    public static bool FitGameViewToWindow
+    {
+        get
+        {
+            EnsureLoaded();
+            return _fitGameViewToWindow;
+        }
+        set
+        {
+            EnsureLoaded();
+            if (_fitGameViewToWindow == value) return;
+            _fitGameViewToWindow = value;
+            Save("FitGameViewToWindow");
         }
     }
 
@@ -409,7 +444,7 @@ internal static class EngineSettings
     /// <summary>"InsertReleasesUi" in engine.json (default false, 2026-10-08): Insert hands the
     /// mouse to the game (the UI/GAME toggle, Win32Backend), for clicking through a Rynth window.
     /// Off, Insert does nothing: a stray press left every Rynth text box unable to keep the
-    /// keyboard, which read as "can't type in Rynth". Set in game in Settings > Display.</summary>
+    /// keyboard, which read as "can't type in Rynth". Set in game in Settings > Hotkeys.</summary>
     public static bool InsertReleasesUi
     {
         get
@@ -429,7 +464,7 @@ internal static class EngineSettings
     /// <summary>"BorderlessWindowed" in engine.json (default false, 2026-10-18): strip the AC
     /// window caption and thick frame while staying windowed. Exclusive fullscreen is left alone,
     /// and chrome is only ever given back to a window this setting stripped (AcWindowChrome).
-    /// Set in game in Settings > Display. From SilentKelpie's PR 6.</summary>
+    /// Set in game in Settings > Game Client. From SilentKelpie's PR 6.</summary>
     public static bool BorderlessWindowed
     {
         get
@@ -451,7 +486,7 @@ internal static class EngineSettings
     /// <summary>"RememberWindowLayout" in engine.json (default true: Rynth panels have always been
     /// remembered). Off: panel_state.txt is not overwritten and open panels are not reopened from
     /// the last session. Does not touch the AC window itself (RememberAcWindowPosition).
-    /// Set in game in Settings > Display.</summary>
+    /// Set in game in Settings > Interface.</summary>
     public static bool RememberWindowLayout
     {
         get
@@ -468,9 +503,51 @@ internal static class EngineSettings
         }
     }
 
+    /// <summary>"PanelLayoutPerCharacter" in engine.json (default true): in the world each character
+    /// uses its own panel layout (%LOCALAPPDATA%\RynthCore\layouts\&lt;server&gt;\&lt;character&gt;\
+    /// panel_state.txt and imgui.ini, UI/PanelLayout), so clients on one PC don't move each other's
+    /// panels. Off: every client uses the one PC-wide layout, as before. Set in game in Settings >
+    /// Display: the client it is set in switches at once, the others as they start.</summary>
+    public static bool PanelLayoutPerCharacter
+    {
+        get
+        {
+            EnsureLoaded();
+            return _panelLayoutPerCharacter;
+        }
+        set
+        {
+            EnsureLoaded();
+            if (_panelLayoutPerCharacter == value) return;
+            _panelLayoutPerCharacter = value;
+            Save("PanelLayoutPerCharacter");
+        }
+    }
+
+    /// <summary>"PopOutReturnsToLastSpot" in engine.json (default true): a panel popped out again after
+    /// it was docked opens where it last was popped out (its saved screen spot, per character with the
+    /// layout), not over the spot it was docked at. Off: a manual pop-out opens where the panel sits,
+    /// as before. Settings > Interface > Window Layout (UI/PopOutPlacement.OpensAtSavedSpot).</summary>
+    public static bool PopOutReturnsToLastSpot
+    {
+        get
+        {
+            EnsureLoaded();
+            return _popOutReturnsToLastSpot;
+        }
+        set
+        {
+            EnsureLoaded();
+            if (_popOutReturnsToLastSpot == value) return;
+            _popOutReturnsToLastSpot = value;
+            Save("PopOutReturnsToLastSpot");
+        }
+    }
+
     /// <summary>"RememberAcWindowPosition" in engine.json (default false, opt-in): save the Asheron's
-    /// Call window's position and size per character and put it back at the next login.
-    /// Set in game in Settings > Display.</summary>
+    /// Call window's position per character and put it back at the next login (UI/AcWindowChrome).
+    /// Set in game in Settings > Game Client. Since 2026-11-15 (R-20261115-160655-1201) never its
+    /// size; while it is on, the launcher leaves the window's position alone (it reads this key).</summary>
     public static bool RememberAcWindowPosition
     {
         get
@@ -507,7 +584,7 @@ internal static class EngineSettings
     /// the player logs out / reaches character select instead of reloading mid-session, for at most
     /// <see cref="HoldReloadInWorldMaxMinutes"/>. A reload asked for by hand (ERl, the bar RL button,
     /// /rc rl, the hotkey) is never held. A workaround for CoreCLR re-init crashes on stacked
-    /// mid-session reloads. Only a true is written to the file. Set in game in Settings > Misc.</summary>
+    /// mid-session reloads. Only a true is written to the file. Set in game in Settings > Game Client.</summary>
     public static bool HoldReloadInWorld
     {
         get
@@ -542,6 +619,69 @@ internal static class EngineSettings
             if (_holdReloadInWorldMaxMinutes == v) return;
             _holdReloadInWorldMaxMinutes = v;
             Save("HoldReloadInWorldMaxMinutes");
+        }
+    }
+
+    /// <summary>"UiCostLog" in engine.json (default true): time the parts of each UI frame (panels by
+    /// title, plugin callbacks, the monster HUD, pop-outs, the ImGui submit; ImGui/UiCost.cs) and log one
+    /// "[UiCost]" line for a frame at or over <see cref="UiCostThresholdMs"/>, at most every 5 s. Off: no
+    /// timing at all. Only a false is written to the file. Settings > Diagnostics, /rc uicost on|off.</summary>
+    public static bool UiCostLog
+    {
+        get
+        {
+            EnsureLoaded();
+            return _uiCostLog;
+        }
+        set
+        {
+            EnsureLoaded();
+            if (_uiCostLog == value) return;
+            _uiCostLog = value;
+            Save("UiCostLog");
+        }
+    }
+
+    /// <summary>"InterfaceTextSize" in engine.json (default 100, a whole percent 75-200 in steps; UI/InterfaceTextSize):
+    /// multiplies the UI scale of every ImGui window (the DPI scale times this), so all the text and the
+    /// windows' own metrics grow or shrink together. A value between steps snaps to the nearest. Only a
+    /// non-default value is written. Settings > Interface > Text Size. Applies to all your clients; a client
+    /// already running picks a change up when it is set in that client, others when they start.</summary>
+    public static int InterfaceTextSize
+    {
+        get
+        {
+            EnsureLoaded();
+            return _interfaceTextSize;
+        }
+        set
+        {
+            EnsureLoaded();
+            int v = UI.InterfaceTextSize.Clamp(value);
+            if (_interfaceTextSize == v) return;
+            _interfaceTextSize = v;
+            Save("InterfaceTextSize");
+        }
+    }
+
+    /// <summary>"UiCostThresholdMs" in engine.json (default 50, valid 5-2000): a UI frame this slow is
+    /// logged with its breakdown (<see cref="UiCostLog"/>), and the heartbeat names the top parts while
+    /// its ui p95 is over it. Clamped; only a non-default value is written. Settings > Diagnostics,
+    /// /rc uicost &lt;ms&gt;.</summary>
+    public static int UiCostThresholdMs
+    {
+        get
+        {
+            EnsureLoaded();
+            return _uiCostThresholdMs;
+        }
+        set
+        {
+            EnsureLoaded();
+            int v = ImGuiBackend.UiCostModel.ClampThresholdMs(value);
+            if (_uiCostThresholdMs == v) return;
+            _uiCostThresholdMs = v;
+            Save("UiCostThresholdMs");
         }
     }
 
@@ -644,6 +784,26 @@ internal static class EngineSettings
             if (_transitionGate == value) return;
             _transitionGate = value;
             Save("TransitionGate");
+        }
+    }
+
+    /// <summary>"WebPanel" in engine.json (default true): the v94 web panel (WebPanel\WebPanelHost.cs, a
+    /// WebView2 window over the game for DreamWeave's market and tools; CoreCLR engine only). False is the
+    /// kill switch: WebPanelOpen answers Unavailable and plugins open the page in the system browser
+    /// instead. A panel already open stays until it is closed.</summary>
+    public static bool WebPanel
+    {
+        get
+        {
+            EnsureLoaded();
+            return _webPanel;
+        }
+        set
+        {
+            EnsureLoaded();
+            if (_webPanel == value) return;
+            _webPanel = value;
+            Save("WebPanel");
         }
     }
 
@@ -807,6 +967,14 @@ internal static class EngineSettings
                 (rwlEl.ValueKind == JsonValueKind.True || rwlEl.ValueKind == JsonValueKind.False))
                 _rememberWindowLayout = rwlEl.GetBoolean();
 
+            if (doc.RootElement.TryGetProperty("PanelLayoutPerCharacter", out var plpcEl) &&
+                (plpcEl.ValueKind == JsonValueKind.True || plpcEl.ValueKind == JsonValueKind.False))
+                _panelLayoutPerCharacter = plpcEl.GetBoolean();
+
+            if (doc.RootElement.TryGetProperty("PopOutReturnsToLastSpot", out var porEl) &&
+                (porEl.ValueKind == JsonValueKind.True || porEl.ValueKind == JsonValueKind.False))
+                _popOutReturnsToLastSpot = porEl.GetBoolean();
+
             if (doc.RootElement.TryGetProperty("RememberAcWindowPosition", out var rapEl) &&
                 (rapEl.ValueKind == JsonValueKind.True || rapEl.ValueKind == JsonValueKind.False))
                 _rememberAcWindowPosition = rapEl.GetBoolean();
@@ -825,6 +993,20 @@ internal static class EngineSettings
                 hrimEl.TryGetInt32(out int hrim))
                 _holdReloadInWorldMaxMinutes = ReloadInWorldGate.ClampMaxMinutes(hrim);
 
+            if (doc.RootElement.TryGetProperty("UiCostLog", out var uclEl) &&
+                (uclEl.ValueKind == JsonValueKind.True || uclEl.ValueKind == JsonValueKind.False))
+                _uiCostLog = uclEl.GetBoolean();
+
+            if (doc.RootElement.TryGetProperty("UiCostThresholdMs", out var uctEl) &&
+                uctEl.ValueKind == JsonValueKind.Number &&
+                uctEl.TryGetInt32(out int uct))
+                _uiCostThresholdMs = ImGuiBackend.UiCostModel.ClampThresholdMs(uct);
+
+            if (doc.RootElement.TryGetProperty("InterfaceTextSize", out var itsEl) &&
+                itsEl.ValueKind == JsonValueKind.Number &&
+                itsEl.TryGetInt32(out int its))
+                _interfaceTextSize = UI.InterfaceTextSize.Clamp(its);
+
             if (doc.RootElement.TryGetProperty("ReportEndpoint", out var repEl) &&
                 repEl.ValueKind == JsonValueKind.String &&
                 repEl.GetString() is { Length: > 0 } rep)
@@ -839,11 +1021,19 @@ internal static class EngineSettings
                 (tgEl.ValueKind == JsonValueKind.True || tgEl.ValueKind == JsonValueKind.False))
                 _transitionGate = tgEl.GetBoolean();
 
+            if (doc.RootElement.TryGetProperty("WebPanel", out var wpEl) &&
+                (wpEl.ValueKind == JsonValueKind.True || wpEl.ValueKind == JsonValueKind.False))
+                _webPanel = wpEl.GetBoolean();
+
             if (doc.RootElement.TryGetProperty("PreventIdleLogoff", out var pilEl) &&
                 (pilEl.ValueKind == JsonValueKind.True || pilEl.ValueKind == JsonValueKind.False))
             {
                 _preventIdleLogoff = pilEl.GetBoolean();
             }
+
+            if (doc.RootElement.TryGetProperty("FitGameViewToWindow", out var fgvEl) &&
+                (fgvEl.ValueKind == JsonValueKind.True || fgvEl.ValueKind == JsonValueKind.False))
+                _fitGameViewToWindow = fgvEl.GetBoolean();
 
             if (doc.RootElement.TryGetProperty("CloseOnServerDisconnect", out var cosdEl) &&
                 (cosdEl.ValueKind == JsonValueKind.True || cosdEl.ValueKind == JsonValueKind.False))
@@ -909,8 +1099,10 @@ internal static class EngineSettings
         "FlightRecorder", "InsertReleasesUi", "BorderlessWindowed", "RememberWindowLayout",
         "RememberAcWindowPosition", "IltServerNames", "IltHosts", "EnableLargeAddressAlignmentFix",
         "MaxHotReloads", "ReportEndpoint", "CloseOnServerDisconnect", "AutoIdMode", "EnablePluginOverlayWindows", "LoggingLevel",
-        "LoadAllServerPlugins", "TransitionGate",
+        "LoadAllServerPlugins", "TransitionGate", "WebPanel",
         "HoldReloadInWorld", "HoldReloadInWorldMaxMinutes",
+        "PanelLayoutPerCharacter", "PopOutReturnsToLastSpot",
+        "UiCostLog", "UiCostThresholdMs", "FitGameViewToWindow", "InterfaceTextSize",
     };
 
     // The engine.json keys this client changed this session. Every client keeps the whole settings
@@ -980,12 +1172,20 @@ internal static class EngineSettings
                     w.WriteBoolean("BorderlessWindowed", true);
                 if (!_rememberWindowLayout) // default true: leave the file as it was
                     w.WriteBoolean("RememberWindowLayout", false);
+                if (!_panelLayoutPerCharacter) // default true: leave the file as it was
+                    w.WriteBoolean("PanelLayoutPerCharacter", false);
+                if (!_popOutReturnsToLastSpot) // default true: leave the file as it was
+                    w.WriteBoolean("PopOutReturnsToLastSpot", false);
                 if (_rememberAcWindowPosition) // default false: leave the file as it was
                     w.WriteBoolean("RememberAcWindowPosition", true);
                 if (!_closeOnServerDisconnect)   // default true: leave the file as it was
                     w.WriteBoolean("CloseOnServerDisconnect", false);
+                if (!_fitGameViewToWindow)       // default true: only a hand-set false is written
+                    w.WriteBoolean("FitGameViewToWindow", false);
                 if (!_transitionGate)      // default true: only a hand-set false is written
                     w.WriteBoolean("TransitionGate", false);
+                if (!_webPanel)            // default true: only a hand-set false is written
+                    w.WriteBoolean("WebPanel", false);
                 if (_loadAllServerPlugins) // default false: only a hand-set true is written
                     w.WriteBoolean("LoadAllServerPlugins", true);
                 if (_maxHotReloads != ReloadCapNotice.DefaultMaxHotReloads)   // only a hand-set value is written
@@ -994,6 +1194,12 @@ internal static class EngineSettings
                     w.WriteBoolean("HoldReloadInWorld", true);
                 if (_holdReloadInWorldMaxMinutes != ReloadInWorldGate.DefaultMaxMinutes)   // only a non-default value is written
                     w.WriteNumber("HoldReloadInWorldMaxMinutes", _holdReloadInWorldMaxMinutes);
+                if (!_uiCostLog)   // default true: only a false is written
+                    w.WriteBoolean("UiCostLog", false);
+                if (_interfaceTextSize != UI.InterfaceTextSize.DefaultPercent)   // only a non-default value is written
+                    w.WriteNumber("InterfaceTextSize", _interfaceTextSize);
+                if (_uiCostThresholdMs != ImGuiBackend.UiCostModel.DefaultThresholdMs)   // only a non-default value is written
+                    w.WriteNumber("UiCostThresholdMs", _uiCostThresholdMs);
                 if (_reportEndpoint != null)   // only a hand-set value is written
                     w.WriteString("ReportEndpoint", _reportEndpoint);
                 WriteStringList(w, "IltServerNames", _iltServerNames);   // null (not in the file): left out

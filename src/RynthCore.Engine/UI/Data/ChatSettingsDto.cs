@@ -64,10 +64,22 @@ internal sealed class RynthChatSettingsDto
     // 2026-10-08: per-kind line colours (ChatLineColors), { "say": "#RRGGBB", "chan:General": ..., "tab:Chat": ... };
     // only the colours the user set, and absent while none is.
     [JsonPropertyName("lineColors")]      public Dictionary<string, string>? LineColors { get; set; }
+    // 2026-10-28: lines in AC's own colour for their kind (ChatLineColors.RetailColors); absent while on.
+    [JsonPropertyName("retailColors")]    public bool?  RetailColors    { get; set; }
     // 2026-10-11: how many lines the scrollback keeps (ChatHistory); absent at the default (2000).
     [JsonPropertyName("historyLines")]    public int?   HistoryLines    { get; set; }
+    // 2026-11-22: player lines kept past historyLines (ChatHistory.MergeKeep); absent at the default (5000).
+    [JsonPropertyName("playerHistoryLines")] public int? PlayerHistoryLines { get; set; }
+    // 2026-11-22: the Channels tab shows every player line (ChatPlayerText); absent while on.
+    [JsonPropertyName("channelsAllPlayerChat")] public bool? ChannelsAllPlayerChat { get; set; }
     // 2026-10-20: the tabs in a row across the top instead of the channels drawer; absent while off.
     [JsonPropertyName("tabsAcross")]      public bool?  TabsAcross      { get; set; }
+    // 2026-11-28: the chat windows in Minimal mode (ChatMinimal: "Chat", "Chat 2".."Chat 7"); absent while none is.
+    [JsonPropertyName("minimalWindows")]  public string[]? MinimalWindows { get; set; }
+    // 2026-12-11: damage lines shortened and coloured by element in the chat window (ChatCompact); absent while off.
+    [JsonPropertyName("compactCombat")]   public bool?  CompactCombat   { get; set; }
+    // 2026-12-11: a line again within seconds folds into its earlier copy with a count (ChatRepeats); absent while on.
+    [JsonPropertyName("collapseRepeats")] public bool?  CollapseRepeats { get; set; }
     [JsonPropertyName("customTabs")]      public string[]? CustomTabs   { get; set; }
     [JsonPropertyName("filters")]         public RynthChatFilterDto[]? Filters { get; set; }
     /// <summary>Standard filters' user state (RynthChatPresets); absent while none was changed.</summary>

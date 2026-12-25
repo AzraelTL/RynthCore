@@ -324,7 +324,7 @@ internal sealed partial class InventoryFace
                 if (TitleToggle("##inv_more", PhosphorIcons.DotsThree, At(lay.More), btn,
                         MiniRemoteOpen || RynthSortOpen || ItemCountOpen || GlobalInventoryOpen))
                     _openMore = true;
-                ImGuiNET.ImGui.SetItemTooltip("Mini Remote, RynthSort, Item Count, Global Inventory");
+                ImGuiNET.ImGui.SetItemTooltip("Use AC's own bags; Mini Remote, RynthSort, Item Count, Global Inventory");
                 break;
         }
         RelatedMenu();
@@ -334,6 +334,8 @@ internal sealed partial class InventoryFace
         ImGuiNET.ImGui.SetCursorScreenPos(o);
         ImGuiNET.ImGui.InvisibleButton("##inv_titledrag", new Vector2(dragW, h));
         ImGuiPanelHost.DragWindowWithLastItem();
+        if (ImGuiNET.ImGui.IsItemClicked(ImGuiMouseButton.Right)) _openMore = true;   // the menu, with Use AC's own bags
+        SafeImGui.SetItemTooltip(TitleMenuTip);
 
         // The title: centred on the bar when it fits, else against the left edge and cut with "...".
         float room = lay.TitleWidth - 4 * s;
@@ -739,6 +741,7 @@ internal sealed partial class InventoryFace
         PushMenuStyle();
         if (ImGuiNET.ImGui.BeginPopup("##vault_ctx"))
         {
+            ScaleMenu();
             VaultItem? it = _vaultCtx;
             if (it == null) ImGuiNET.ImGui.CloseCurrentPopup();
             else
@@ -870,12 +873,18 @@ internal sealed partial class InventoryFace
         float zh = h - 4, giveW = Math.Min(128 * s, w * 0.42f), dropW = 62 * s;
         var give = new Vector2(p.X + w - giveW - 2, p.Y + 2);
         var drop = new Vector2(give.X - dropW - 3, p.Y + 2);
+        // Chest, left of Drop, while house storage is open on the ground (InventoryView.OpenChest).
+        InventoryPack? chest = view.OpenChest;
+        var chestAt = new Vector2(drop.X - (chest != null ? dropW + 3 : 0), p.Y + 2);
+        if (chest != null)
+            Zone("##z_chest", DropKind.Chest, PhosphorIcons.TreasureChest, "Chest", chestAt, new Vector2(dropW, zh),
+                chest.Id, chest.Name, true, sel, ChestTip(chest));
         Zone("##z_drop", DropKind.Drop, PhosphorIcons.ArrowFatDown, _dropLabel, drop, new Vector2(dropW, zh), 0, "",
             InventoryModel.DropAvailable, sel, DropTip);
         Zone("##z_give", DropKind.Give, PhosphorIcons.Gift, _giveLabel, give, new Vector2(giveW, zh),
             target?.Id ?? 0, target?.Name ?? "", InventoryModel.GiveAvailable && target != null, sel,
             target?.ZoneTip ?? "Select a creature, NPC or player in the game to give to.");
-        StatusLine(new Vector2(p.X + 3, p.Y), Math.Max(10, drop.X - p.X - 6), h, view);
+        StatusLine(new Vector2(p.X + 3, p.Y), Math.Max(10, chestAt.X - p.X - 6), h, view);
     }
 
     // ── Pieces ──────────────────────────────────────────────────────────
@@ -917,6 +926,9 @@ internal sealed partial class InventoryFace
         }
         if (ImGuiNET.ImGui.IsMouseClicked(ImGuiMouseButton.Right))
             RightClickItem(it);
+        // A middle-click: appraise it for plugins without selecting it (PlayerPicks, API v100).
+        if (ImGuiNET.ImGui.IsMouseClicked(ImGuiMouseButton.Middle))
+            PlayerPicks.Record(it.Id, PlayerPicks.Kind.MiddleClick, "inventory middle-click");
     }
 
     /// <summary>
@@ -1076,8 +1088,11 @@ internal static class InventorySettingsStore
     /// <summary>The attribute filter's rules (InventoryAttributeFilter.Serialize); "" = none.</summary>
     public static string AttrFilter { get; private set; } = string.Empty;
 
-    private static string FilePath => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RynthCore", "inventory_settings.txt");
+    /// <summary>Another folder for inventory_settings.txt (rynth-host keeps its own copy); null in the engine.</summary>
+    internal static string? FolderOverride;
+
+    private static string FilePath => Path.Combine(FolderOverride ?? Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RynthCore"), "inventory_settings.txt");
 
     public static void Load()
     {
@@ -1152,7 +1167,7 @@ internal static class InventorySettingsStore
                     string path = FilePath;
                     string? dir = Path.GetDirectoryName(path);
                     if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-                    File.WriteAllText(path, text);
+                    AtomicFile.WriteAllText(path, text);
                 }
                 catch { /* non-fatal */ }
             }

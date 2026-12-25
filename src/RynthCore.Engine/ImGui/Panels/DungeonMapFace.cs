@@ -454,7 +454,7 @@ internal sealed class DungeonMapFace : IImGuiPanel
         RadarKind.Portal => true,
         RadarKind.Door => doors,
         RadarKind.Monster or RadarKind.Npc => creatures,
-        RadarKind.Player or RadarKind.Fellow or RadarKind.Pet or RadarKind.Vendor =>
+        RadarKind.Player or RadarKind.Killer or RadarKind.Ally or RadarKind.Fellow or RadarKind.Pet or RadarKind.Vendor =>
             creatures && UI.Panels.RadarSettingsStore.ShowKind(kind),
         RadarKind.Corpse or RadarKind.OwnCorpse => corpses && UI.Panels.RadarSettingsStore.ShowKind(kind),
         _ => UI.Panels.RadarSettingsStore.ShowKind(kind),
@@ -1228,11 +1228,7 @@ internal static class DungeonMapSettingsStore
     /// Per-kind marker size and name label (added 2026-10-15). The map has always named everything
     /// but items on the ground, so names start on for every other kind.
     /// </summary>
-    public static readonly MarkerStyleSettings Markers = new(new[]
-    {
-        true, true, true, true, true, true, true, true, true, true, true,
-        false, // item on the ground
-    });
+    public static readonly MarkerStyleSettings Markers = new(MarkerStyleSettings.AllNamesExcept(RadarKind.GroundItem));
 
     private static string FilePath
     {
@@ -1305,7 +1301,7 @@ internal static class DungeonMapSettingsStore
                     string path = FilePath;
                     string? dir = Path.GetDirectoryName(path);
                     if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-                    File.WriteAllText(path, text);
+                    AtomicFile.WriteAllText(path, text);
                 }
                 catch { /* non-fatal */ }
             }

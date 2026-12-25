@@ -27,8 +27,11 @@ internal static class ItemHudStore
     private sealed record Snap(string Key, ItemHudCharacter Data);
     private static Snap? _snap;
 
-    private static string FilePath =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RynthCore", "item_huds.txt");
+    /// <summary>Another folder for item_huds.txt (rynth-host keeps its own copy); null in the engine.</summary>
+    internal static string? FolderOverride;
+
+    private static string FilePath => Path.Combine(FolderOverride ??
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RynthCore"), "item_huds.txt");
 
     public static bool Loaded => _loaded;
 
@@ -121,7 +124,7 @@ internal static class ItemHudStore
             string path = FilePath;
             string? dir = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            File.WriteAllText(path, text);
+            AtomicFile.WriteAllText(path, text);
         }
         catch (Exception ex)
         {

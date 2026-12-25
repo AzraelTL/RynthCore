@@ -59,12 +59,27 @@ internal static class Program
             Run(nameof(SdkApiVersionCannotDrift), SdkApiVersionCannotDrift);
             Run(nameof(TrainingStructsMirror), TrainingStructsMirror);
             Run(nameof(ContainerOrderSlots), ContainerOrderSlots);
+            Run(nameof(WebPanelFieldsAppended), WebPanelFieldsAppended);
+            Run(nameof(CameraFieldAppended), CameraFieldAppended);
+            Run(nameof(PlayerPickFieldsAppended), PlayerPickFieldsAppended);
+            Run(nameof(AppraiseHotkeyNeedsV101), AppraiseHotkeyNeedsV101);
+            Run(nameof(MotionSpeedFieldAppended), MotionSpeedFieldAppended);
+            Run(nameof(MotionSpeedNeedsV102), MotionSpeedNeedsV102);
+            Run(nameof(ClientDataFolderAppended), ClientDataFolderAppended);
+            Run(nameof(PluginTexturesAppended), PluginTexturesAppended);
+            Run(nameof(ObjectBodyFieldsAppended), ObjectBodyFieldsAppended);
+            Run(nameof(EveryContractDelegateIsCdecl), EveryContractDelegateIsCdecl);
+            Run(nameof(WebPanelStructsMatch), WebPanelStructsMatch);
+            Run(nameof(WebPanelCodesMatch), WebPanelCodesMatch);
+            Run(nameof(HasWebPanel_FalseOnOldOrPartialTable), HasWebPanel_FalseOnOldOrPartialTable);
+            Run(nameof(ConfirmationLeaveBelow_SdkMatchesEngine), ConfirmationLeaveBelow_SdkMatchesEngine);
             Run(nameof(ManifestAttributeDrivesRuntimeMinimum), ManifestAttributeDrivesRuntimeMinimum);
             Run(nameof(DedupeSamePathTwice), DedupeSamePathTwice);
             Run(nameof(DedupeCaseAndSlashes), DedupeCaseAndSlashes);
             Run(nameof(DedupeSameNameTwoFolders), DedupeSameNameTwoFolders);
             Run(nameof(DedupeAgainstAlreadyLoaded), DedupeAgainstAlreadyLoaded);
             Run(nameof(DedupeKeepsOrderAndText), DedupeKeepsOrderAndText);
+            Run(nameof(PrefetchListOrderAndScope), PrefetchListOrderAndScope);
             foreach (string dll in args)
                 Run("Plugin " + Path.GetFileName(dll), () => CheckBuiltPlugin(dll));
         }
@@ -564,6 +579,7 @@ internal static class Program
     {
         Eq(RynthCoreHost.CurrentApiVersion, PluginContractVersion.Current, "RynthCoreHost.CurrentApiVersion");
         Check(RynthCoreHost.BaselineApiVersion <= RynthCoreHost.CurrentApiVersion, "baseline at or below current");
+        Check(PluginContractVersion.BarMenu <= PluginContractVersion.Current, "BarMenu (the barMenu manifest key's version) is at or below current");
 
         // The SDK's copy of the table must reach as far as the engine's (same field count, same size).
         int sdkFields = typeof(RynthCoreApiNative).GetFields().Length;
@@ -576,6 +592,320 @@ internal static class Program
         Match match = Regex.Match(File.ReadAllText(targets), @"<RynthCoreSdkApiVersion>(\d+)</RynthCoreSdkApiVersion>");
         Check(match.Success, "targets declare RynthCoreSdkApiVersion");
         Eq(match.Success ? uint.Parse(match.Groups[1].Value) : 0u, PluginContractVersion.Current, "RynthCoreSdkApiVersion in RynthCore.PluginSdk.targets");
+
+        // Release (shared-SDK) builds raise a minimum below the managed-plugin API to the SDK's API
+        // (Publish-Update.ps1 checks for this rule before building).
+        string targetsText = File.ReadAllText(targets);
+        Match managed = Regex.Match(targetsText, @"<RynthCoreManagedPluginApi>(\d+)</RynthCoreManagedPluginApi>");
+        Check(managed.Success && uint.Parse(managed.Groups[1].Value) == 88u, "targets: managed plugins need API 88 (RynthCoreManagedPluginApi)");
+        Check(targetsText.Contains("'$(RynthPluginSharedSdk)' == 'true'") &&
+              targetsText.Contains("MinEngineApi=\"$(_RynthPluginEffectiveMinEngineApi)\"") &&
+              targetsText.Contains("<_Parameter1>$(_RynthPluginEffectiveMinEngineApi)</_Parameter1>"),
+            "targets: the manifest and the runtime attribute both use the derived minimum");
+    }
+
+    // v94: the web panel's four slots are appended right after GetMonsterHealthFn, in order, on both sides.
+    private static void WebPanelFieldsAppended()
+    {
+        string[] slots = { "WebPanelOpenFn", "WebPanelNavigateFn", "WebPanelCloseFn", "WebPanelGetStateFn" };
+        string prev = "GetMonsterHealthFn";
+        foreach (string slot in slots)
+        {
+            Eq((int)Marshal.OffsetOf<RynthCore.Engine.Plugins.RynthCoreAPI>(slot),
+               (int)Marshal.OffsetOf<RynthCore.Engine.Plugins.RynthCoreAPI>(prev) + IntPtr.Size, "engine " + slot + " right after " + prev);
+            Eq((int)Marshal.OffsetOf<RynthCore.PluginSdk.RynthCoreApiNative>(slot),
+               (int)Marshal.OffsetOf<RynthCore.PluginSdk.RynthCoreApiNative>(prev) + IntPtr.Size, "SDK " + slot + " right after " + prev);
+            prev = slot;
+        }
+        // v99's CameraActionFn, v100's two, v102's SetMotionSpeedFn and v103's GetClientDataFolderFn follow the four (see CameraFieldAppended, PlayerPickFieldsAppended, MotionSpeedFieldAppended, ClientDataFolderAppended).
+        Eq(typeof(RynthCore.Engine.Plugins.RynthCoreAPI).GetFields().Select(f => f.Name).SkipLast(13).Last(), "GetMonsterHealthFn", "engine table: GetMonsterHealthFn precedes the four");
+        Eq(typeof(RynthCore.PluginSdk.RynthCoreApiNative).GetFields().Select(f => f.Name).SkipLast(13).Last(), "GetMonsterHealthFn", "SDK table: GetMonsterHealthFn precedes the four");
+    }
+
+    // v99: CameraActionFn is appended right after v94's WebPanelGetStateFn, on both sides (v100's two and v102's one follow it).
+    private static void CameraFieldAppended()
+    {
+        Eq((int)Marshal.OffsetOf<RynthCore.Engine.Plugins.RynthCoreAPI>("CameraActionFn"),
+           (int)Marshal.OffsetOf<RynthCore.Engine.Plugins.RynthCoreAPI>("WebPanelGetStateFn") + IntPtr.Size, "engine CameraActionFn right after WebPanelGetStateFn");
+        Eq((int)Marshal.OffsetOf<RynthCore.PluginSdk.RynthCoreApiNative>("CameraActionFn"),
+           (int)Marshal.OffsetOf<RynthCore.PluginSdk.RynthCoreApiNative>("WebPanelGetStateFn") + IntPtr.Size, "SDK CameraActionFn right after WebPanelGetStateFn");
+        Eq(typeof(RynthCore.Engine.Plugins.RynthCoreAPI).GetFields().Select(f => f.Name).SkipLast(8).Last(), "CameraActionFn", "engine table: CameraActionFn before v100's two, v102's one and v103's one");
+        Eq(typeof(RynthCore.PluginSdk.RynthCoreApiNative).GetFields().Select(f => f.Name).SkipLast(8).Last(), "CameraActionFn", "SDK table: CameraActionFn before v100's two, v102's one and v103's one");
+    }
+
+    // v100: GetPlayerPickFn and GetCreatureAttributesFn are appended right after v99's CameraActionFn and v102's SetMotionSpeedFn follows them.
+    private static void PlayerPickFieldsAppended()
+    {
+        string prev = "CameraActionFn";
+        foreach (string slot in new[] { "GetPlayerPickFn", "GetCreatureAttributesFn" })
+        {
+            Eq((int)Marshal.OffsetOf<RynthCore.Engine.Plugins.RynthCoreAPI>(slot),
+               (int)Marshal.OffsetOf<RynthCore.Engine.Plugins.RynthCoreAPI>(prev) + IntPtr.Size, "engine " + slot + " right after " + prev);
+            Eq((int)Marshal.OffsetOf<RynthCore.PluginSdk.RynthCoreApiNative>(slot),
+               (int)Marshal.OffsetOf<RynthCore.PluginSdk.RynthCoreApiNative>(prev) + IntPtr.Size, "SDK " + slot + " right after " + prev);
+            prev = slot;
+        }
+    }
+
+    // v102: SetMotionSpeedFn is appended right after v100's two slots; v103's GetClientDataFolderFn follows it.
+    private static void MotionSpeedFieldAppended()
+    {
+        Eq((int)Marshal.OffsetOf<RynthCore.Engine.Plugins.RynthCoreAPI>("SetMotionSpeedFn"),
+           (int)Marshal.OffsetOf<RynthCore.Engine.Plugins.RynthCoreAPI>("GetCreatureAttributesFn") + IntPtr.Size, "engine SetMotionSpeedFn right after GetCreatureAttributesFn");
+        Eq((int)Marshal.OffsetOf<RynthCore.PluginSdk.RynthCoreApiNative>("SetMotionSpeedFn"),
+           (int)Marshal.OffsetOf<RynthCore.PluginSdk.RynthCoreApiNative>("GetCreatureAttributesFn") + IntPtr.Size, "SDK SetMotionSpeedFn right after GetCreatureAttributesFn");
+        Eq(typeof(RynthCore.Engine.Plugins.RynthCoreAPI).GetFields().Select(f => f.Name).SkipLast(5).Last(), "SetMotionSpeedFn", "engine table: SetMotionSpeedFn before v103's one");
+        Eq(typeof(RynthCore.PluginSdk.RynthCoreApiNative).GetFields().Select(f => f.Name).SkipLast(5).Last(), "SetMotionSpeedFn", "SDK table: SetMotionSpeedFn before v103's one");
+    }
+
+    // v102: SetMotionSpeed is offered from API 102 only, and only when the engine filled the slot.
+    private static void MotionSpeedNeedsV102()
+    {
+        IntPtr x = (IntPtr)1;
+        RynthCoreHost Host(uint version, IntPtr fn) => new RynthCoreHost(new RynthCoreApiNative { Version = version, SetMotionSpeedFn = fn });
+        Check(!Host(101, x).HasSetMotionSpeed, "v101: no SetMotionSpeed");
+        Check(Host(102, x).HasSetMotionSpeed, "v102: SetMotionSpeed");
+        Check(!Host(102, IntPtr.Zero).HasSetMotionSpeed, "v102 with an empty slot: none");
+        Eq(PluginContractVersion.MotionSpeed, 102u, "MotionSpeed is 102");
+    }
+
+    // v101: no table change; GetPlayerPick's kind 3 (the Appraise hotkey) exists from v101 only.
+    private static void AppraiseHotkeyNeedsV101()
+    {
+        IntPtr x = (IntPtr)1;
+        RynthCoreHost Host(uint version, IntPtr pick) => new RynthCoreHost(new RynthCoreApiNative { Version = version, GetPlayerPickFn = pick });
+        Check(Host(100, x).HasPlayerPick, "v100: picks");
+        Check(!Host(100, x).HasAppraiseHotkey, "v100: no Appraise hotkey");
+        Check(Host(101, x).HasAppraiseHotkey, "v101: the Appraise hotkey");
+        Check(!Host(101, IntPtr.Zero).HasAppraiseHotkey, "v101 without GetPlayerPick: none");
+        Eq(PluginContractVersion.AppraiseHotkey, 101u, "AppraiseHotkey is 101");
+        Eq((uint)RynthPickKind.Hotkey, 3u, "kind 3 (ABI)");
+    }
+
+    // v103: GetClientDataFolderFn is appended right after v102's SetMotionSpeedFn (v104's two and v105's two follow it).
+    private static void ClientDataFolderAppended()
+    {
+        Eq((int)Marshal.OffsetOf<RynthCore.Engine.Plugins.RynthCoreAPI>("GetClientDataFolderFn"),
+           (int)Marshal.OffsetOf<RynthCore.Engine.Plugins.RynthCoreAPI>("SetMotionSpeedFn") + IntPtr.Size, "engine GetClientDataFolderFn right after SetMotionSpeedFn");
+        Eq((int)Marshal.OffsetOf<RynthCore.PluginSdk.RynthCoreApiNative>("GetClientDataFolderFn"),
+           (int)Marshal.OffsetOf<RynthCore.PluginSdk.RynthCoreApiNative>("SetMotionSpeedFn") + IntPtr.Size, "SDK GetClientDataFolderFn right after SetMotionSpeedFn");
+        Eq(typeof(RynthCore.Engine.Plugins.RynthCoreAPI).GetFields().Select(f => f.Name).SkipLast(4).Last(), "GetClientDataFolderFn", "engine table: GetClientDataFolderFn before v104's two and v105's two");
+        Eq(typeof(RynthCore.PluginSdk.RynthCoreApiNative).GetFields().Select(f => f.Name).SkipLast(4).Last(), "GetClientDataFolderFn", "SDK table: GetClientDataFolderFn before v104's two and v105's two");
+        Eq(PluginContractVersion.ClientDataFolder, 103u, "ClientDataFolder is 103");
+    }
+
+    // v104: CreateTextureFn and ReleaseTextureFn are appended right after v103's GetClientDataFolderFn (v105's two follow them);
+    // HasCreateTexture needs API 104 and both slots (rynth-host fills them, the engine leaves them empty).
+    private static void PluginTexturesAppended()
+    {
+        string prev = "GetClientDataFolderFn";
+        foreach (string slot in new[] { "CreateTextureFn", "ReleaseTextureFn" })
+        {
+            Eq((int)Marshal.OffsetOf<RynthCore.Engine.Plugins.RynthCoreAPI>(slot),
+               (int)Marshal.OffsetOf<RynthCore.Engine.Plugins.RynthCoreAPI>(prev) + IntPtr.Size, "engine " + slot + " right after " + prev);
+            Eq((int)Marshal.OffsetOf<RynthCore.PluginSdk.RynthCoreApiNative>(slot),
+               (int)Marshal.OffsetOf<RynthCore.PluginSdk.RynthCoreApiNative>(prev) + IntPtr.Size, "SDK " + slot + " right after " + prev);
+            prev = slot;
+        }
+        IntPtr x = (IntPtr)1;
+        RynthCoreHost Host(uint version, IntPtr create, IntPtr release) =>
+            new RynthCoreHost(new RynthCoreApiNative { Version = version, CreateTextureFn = create, ReleaseTextureFn = release });
+        Check(!Host(103, x, x).HasCreateTexture, "v103: no CreateTexture");
+        Check(Host(104, x, x).HasCreateTexture, "v104: CreateTexture");
+        Check(!Host(104, IntPtr.Zero, IntPtr.Zero).HasCreateTexture, "v104 with empty slots (the engine): none");
+        Check(!Host(104, x, IntPtr.Zero).HasCreateTexture, "v104 without ReleaseTexture: none");
+        Eq(Host(104, IntPtr.Zero, IntPtr.Zero).CreateTexture(new byte[16], 2, 2), IntPtr.Zero, "CreateTexture without the slots: Zero");
+        Eq(PluginContractVersion.PluginTextures, 104u, "PluginTextures is 104");
+    }
+
+    // v104's two (empty here; feature/acmaps-host-1223 fills them in rynth-host), then v105's GetObjectBodyFn and
+    // GetCharacterOptionsFn end the table, on both sides; each is offered from API 105 and only when filled.
+    private static unsafe void ObjectBodyFieldsAppended()
+    {
+        string prev = "GetClientDataFolderFn";
+        foreach (string slot in new[] { "CreateTextureFn", "ReleaseTextureFn", "GetObjectBodyFn", "GetCharacterOptionsFn" })
+        {
+            Eq((int)Marshal.OffsetOf<RynthCore.Engine.Plugins.RynthCoreAPI>(slot),
+               (int)Marshal.OffsetOf<RynthCore.Engine.Plugins.RynthCoreAPI>(prev) + IntPtr.Size, "engine " + slot + " right after " + prev);
+            Eq((int)Marshal.OffsetOf<RynthCore.PluginSdk.RynthCoreApiNative>(slot),
+               (int)Marshal.OffsetOf<RynthCore.PluginSdk.RynthCoreApiNative>(prev) + IntPtr.Size, "SDK " + slot + " right after " + prev);
+            prev = slot;
+        }
+        Eq(typeof(RynthCore.Engine.Plugins.RynthCoreAPI).GetFields().Select(f => f.Name).Last(), prev, "engine table ends with " + prev);
+        Eq(typeof(RynthCore.PluginSdk.RynthCoreApiNative).GetFields().Select(f => f.Name).Last(), prev, "SDK table ends with " + prev);
+
+        RynthCoreHost Host(uint version, IntPtr body, IntPtr options) =>
+            new RynthCoreHost(new RynthCoreApiNative { Version = version, GetObjectBodyFn = body, GetCharacterOptionsFn = options });
+        IntPtr bodyFn = (IntPtr)(delegate* unmanaged[Cdecl]<uint, uint*, float*, float*, int>)&FakeBody;
+        IntPtr optionsFn = (IntPtr)(delegate* unmanaged[Cdecl]<uint*, uint*, int>)&FakeOptions;
+        Check(!Host(104, bodyFn, optionsFn).HasObjectBody && !Host(104, bodyFn, optionsFn).HasCharacterOptions, "v104: neither");
+        Check(!Host(105, IntPtr.Zero, IntPtr.Zero).HasObjectBody && !Host(105, IntPtr.Zero, IntPtr.Zero).HasCharacterOptions, "v105 with empty slots (rynth-host): neither");
+        Check(!Host(105, IntPtr.Zero, IntPtr.Zero).TryGetObjectBody(7, out _, out _, out _), "an empty slot isn't called");
+        RynthCoreHost host = Host(105, bodyFn, optionsFn);
+        Check(host.TryGetObjectBody(7, out uint setup, out float height, out float radius), "v105: a known object");
+        Check(setup == 0x02000001u && height == 1.835f && radius == 0.4f, $"its model and size: 0x{setup:X8} {height} {radius}");
+        Check(!host.TryGetObjectBody(8, out setup, out height, out _) && setup == 0 && height == 0, "an unknown one: nothing");
+        Check(host.TryGetCharacterOptions(out uint one, out uint two) && one == 1 && two == 0x10000, "the option words, in order");
+        Eq(PluginContractVersion.ObjectBody, 105u, "ObjectBody is 105");
+        Eq(PluginContractVersion.Current, 105u, "API version 105");
+    }
+
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(System.Runtime.CompilerServices.CallConvCdecl) })]
+    private static unsafe int FakeBody(uint id, uint* setup, float* height, float* radius)
+    {
+        *setup = 0x02000001; *height = 1.835f; *radius = 0.4f;
+        return id == 7 ? 1 : 0;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(System.Runtime.CompilerServices.CallConvCdecl) })]
+    private static unsafe int FakeOptions(uint* one, uint* two) { *one = 1; *two = 0x10000; return 1; }
+
+    // Every function the engine and a plugin call through the contract is cdecl on both sides (the SDK calls with
+    // delegate* unmanaged[Cdecl]). A delegate without the attribute is stdcall on x86: GetClientDataFolder's was, and
+    // every 32-bit client running RynthAi died at start in 2026.12.15.1/.2 (the stack 8 bytes off). x64 can't show it.
+    private static void EveryContractDelegateIsCdecl()
+    {
+        var delegates = typeof(RynthCore.Engine.Plugins.RynthCoreAPI).Assembly.GetTypes()
+            .Where(t => t.IsSubclassOf(typeof(MulticastDelegate)) && t.Namespace == "RynthCore.Engine.Plugins" && t.Name.EndsWith("Delegate"))
+            .ToList();
+        Check(delegates.Count > 100, $"found the contract's delegates ({delegates.Count})");
+        foreach (Type d in delegates)
+        {
+            var a = (UnmanagedFunctionPointerAttribute?)Attribute.GetCustomAttribute(d, typeof(UnmanagedFunctionPointerAttribute));
+            Check(a != null && a.CallingConvention == CallingConvention.Cdecl, d.Name + " is Cdecl");
+        }
+    }
+
+    private static void StructMirror(Type engine, Type sdk, int size)
+    {
+        Eq(Marshal.SizeOf(engine), size, "engine " + engine.Name + " size");
+        Eq(Marshal.SizeOf(sdk), size, "SDK " + sdk.Name + " size");
+        var ef = engine.GetFields().Select(f => f.Name).ToArray();
+        var sf = sdk.GetFields().Select(f => f.Name).ToArray();
+        Check(ef.SequenceEqual(sf), engine.Name + " field names/order match: " + string.Join(",", ef) + " vs " + string.Join(",", sf));
+        foreach (string f in ef)
+            Eq((int)Marshal.OffsetOf(sdk, f), (int)Marshal.OffsetOf(engine, f), engine.Name + "." + f + " offset");
+    }
+
+    // v94: the SDK's WebPanelOpenNative/WebPanelStateNative are the engine's, byte for byte.
+    private static void WebPanelStructsMatch()
+    {
+        int p = IntPtr.Size;
+        StructMirror(typeof(RynthCore.Engine.Plugins.WebPanelOpenNative), typeof(RynthCore.PluginSdk.WebPanelOpenNative), 8 + 4 * p + 8 + 16);
+        StructMirror(typeof(RynthCore.Engine.Plugins.WebPanelStateNative), typeof(RynthCore.PluginSdk.WebPanelStateNative), 48);
+        Eq((int)Marshal.OffsetOf<RynthCore.Engine.Plugins.WebPanelOpenNative>("Reserved"), 8 + 4 * p + 8, "engine WebPanelOpenNative.Reserved offset (32 on x86)");
+        // The 32-bit AC client's contract: 48 bytes, Reserved at 32 (only checked when this run is x86).
+        if (IntPtr.Size == 4)
+        {
+            Eq(Marshal.SizeOf<RynthCore.Engine.Plugins.WebPanelOpenNative>(), 48, "x86 engine WebPanelOpenNative size");
+            Eq(Marshal.SizeOf<RynthCore.PluginSdk.WebPanelOpenNative>(), 48, "x86 SDK WebPanelOpenNative size");
+            Eq((int)Marshal.OffsetOf<RynthCore.Engine.Plugins.WebPanelOpenNative>("Reserved"), 32, "x86 engine WebPanelOpenNative.Reserved offset");
+            Eq((int)Marshal.OffsetOf<RynthCore.PluginSdk.WebPanelOpenNative>("Reserved"), 32, "x86 SDK WebPanelOpenNative.Reserved offset");
+            Eq(Marshal.SizeOf<RynthCore.Engine.Plugins.WebPanelStateNative>(), 48, "x86 engine WebPanelStateNative size");
+            Eq(Marshal.SizeOf<RynthCore.PluginSdk.WebPanelStateNative>(), 48, "x86 SDK WebPanelStateNative size");
+        }
+        Console.WriteLine($"  (WebPanelStructsMatch ran with IntPtr.Size={IntPtr.Size})");
+    }
+
+    // v94: every code value agrees between the engine's enums and the SDK's.
+    private static void WebPanelCodesMatch()
+    {
+        Dictionary<string, long> Vals(Type t) => Enum.GetNames(t).ToDictionary(n => n, n => Convert.ToInt64(Enum.Parse(t, n)));
+        var engine = Vals(typeof(RynthCore.Engine.Plugins.WebPanelCode));
+        var sdk = Vals(typeof(RynthCore.PluginSdk.WebPanelResult));
+        Eq(sdk.Count, engine.Count, "WebPanelCode vs WebPanelResult member count");
+        foreach (var kv in engine)
+            Check(sdk.TryGetValue(kv.Key, out long v) && v == kv.Value, "WebPanelResult." + kv.Key + " = " + kv.Value);
+        var es = Vals(typeof(RynthCore.Engine.Plugins.WebPanelStatusCode));
+        var ss = Vals(typeof(RynthCore.PluginSdk.WebPanelStatus));
+        Eq(ss.Count, es.Count, "WebPanelStatusCode vs WebPanelStatus member count");
+        foreach (var kv in es)
+            Check(ss.TryGetValue(kv.Key, out long v) && v == kv.Value, "WebPanelStatus." + kv.Key + " = " + kv.Value);
+        Eq((uint)RynthCore.PluginSdk.WebPanelStateFlags.Visible, 1u, "state flag Visible");
+        Eq((uint)RynthCore.PluginSdk.WebPanelStateFlags.Focused, 2u, "state flag Focused");
+        Eq((uint)RynthCore.PluginSdk.WebPanelStateFlags.OpenedInBrowser, 4u, "state flag OpenedInBrowser");
+        Eq((uint)RynthCore.PluginSdk.WebPanelFlags.FallbackToBrowser, 1u, "open flag FallbackToBrowser");
+        Eq((uint)RynthCore.PluginSdk.WebPanelFlags.PageKeepsEscape, 2u, "open flag PageKeepsEscape");
+    }
+
+    // v94: HasWebPanel needs Version >= 94 AND all four slots (an old engine's table is shorter and the
+    // runtime copies the full new-size struct, so slots past its end are garbage, not zero).
+    private static void HasWebPanel_FalseOnOldOrPartialTable()
+    {
+        IntPtr x = (IntPtr)0xDEAD;
+        RynthCoreHost Host(uint version, IntPtr a, IntPtr b, IntPtr c, IntPtr d)
+            => new RynthCoreHost(new RynthCoreApiNative { Version = version, WebPanelOpenFn = a, WebPanelNavigateFn = b, WebPanelCloseFn = c, WebPanelGetStateFn = d });
+        Check(!Host(93, x, x, x, x).HasWebPanel, "Version 93 with garbage slots: false");
+        Check(!Host(94, IntPtr.Zero, x, x, x).HasWebPanel, "Open zero: false");
+        Check(!Host(94, x, IntPtr.Zero, x, x).HasWebPanel, "Navigate zero: false");
+        Check(!Host(94, x, x, IntPtr.Zero, x).HasWebPanel, "Close zero: false");
+        Check(!Host(94, x, x, x, IntPtr.Zero).HasWebPanel, "GetState zero: false");
+        Check(Host(94, x, x, x, x).HasWebPanel, "Version 94, all four: true");
+        var old = Host(93, x, x, x, x);
+        Eq(old.OpenWebPanel(new WebPanelOptions { Url = "https://a.example/", Allowlist = new[] { "a.example" } }), (int)WebPanelResult.Unavailable, "Open without the API: Unavailable");
+        Eq(old.NavigateWebPanel(1, "https://a.example/"), (int)WebPanelResult.Unavailable, "Navigate without the API: Unavailable");
+        Eq(old.CloseWebPanel(1), (int)WebPanelResult.Unavailable, "Close without the API: Unavailable");
+        Eq(old.GetWebPanelState(1, out var st), WebPanelStatus.None, "GetState without the API: None");
+        Eq(st.Handle, 0, "GetState without the API: default state");
+        // Bad arguments are refused before the engine is called (the slots hold garbage, so a call would crash).
+        var live = Host(94, x, x, x, x);
+        Eq(live.OpenWebPanel(new WebPanelOptions { Url = "", Allowlist = new[] { "a" } }), (int)WebPanelResult.BadArgs, "empty URL: BadArgs");
+        Eq(live.OpenWebPanel(new WebPanelOptions { Url = "https://a/", Allowlist = Array.Empty<string>() }), (int)WebPanelResult.BadArgs, "empty allowlist: BadArgs");
+        Eq(live.OpenWebPanel(new WebPanelOptions { Url = "https://a/", Allowlist = new[] { "a\nb" } }), (int)WebPanelResult.BadArgs, "newline in an entry: BadArgs");
+        Eq(live.NavigateWebPanel(1, ""), (int)WebPanelResult.BadArgs, "navigate empty URL: BadArgs");
+    }
+
+    // v97: ArmConfirmation's leave-below flag (no table change). The SDK's flag is the engine's, the Has*
+    // needs Version >= 97 and both v85 slots, a bad minimum is refused before the engine is called, and an
+    // engine before v97 (v85's argument check) refuses the flag as bad arguments.
+    private static unsafe void ConfirmationLeaveBelow_SdkMatchesEngine()
+    {
+        Eq(RynthCoreHost.ConfirmationArmFlags.LeaveBelow, RynthCore.Engine.Compatibility.ConfirmationArmPolicy.ArmFlagLeaveBelow, "SDK flag = engine flag");
+        Eq(PluginContractVersion.ConfirmationLeaveBelow, 97u, "ConfirmationLeaveBelow is 97 (96 is reserved)");
+        Check(PluginContractVersion.ConfirmationLeaveBelow <= PluginContractVersion.Current, "ConfirmationLeaveBelow at or below current");
+
+        IntPtr x = (IntPtr)0xDEAD;
+        RynthCoreHost Host(uint version, IntPtr arm, IntPtr last)
+            => new RynthCoreHost(new RynthCoreApiNative { Version = version, ArmConfirmationFn = arm, GetLastConfirmationFn = last });
+        Check(Host(96, x, x).HasConfirmationAnswers, "v96: one-shot answers");
+        Check(!Host(96, x, x).HasConfirmationLeaveBelow, "v96: no leave-below");
+        Check(!Host(97, IntPtr.Zero, x).HasConfirmationLeaveBelow, "v97, Arm slot zero: false");
+        Check(!Host(97, x, IntPtr.Zero).HasConfirmationLeaveBelow, "v97, GetLast slot zero: false");
+        Check(Host(97, x, x).HasConfirmationLeaveBelow, "v97, both slots: true");
+        // Refused before the (garbage) slot is called.
+        Eq(Host(97, x, x).ArmConfirmationLeaveBelow(5, 0, 60_000), -3, "minimum 0: bad arguments");
+        Eq(Host(97, x, x).ArmConfirmationLeaveBelow(5, 101, 60_000), -3, "minimum 101: bad arguments");
+
+        IntPtr oldArm = (IntPtr)(delegate* unmanaged[Cdecl]<uint, int, int, int>)&OldEngineArm;
+        IntPtr newArm = (IntPtr)(delegate* unmanaged[Cdecl]<uint, int, int, int>)&NewEngineArm;
+        _lastArmMin = 0;
+        Eq(Host(96, oldArm, x).ArmConfirmationLeaveBelow(5, 100, 60_000), -3, "an engine before v97 refuses the flag");
+        Eq(Host(97, newArm, x).ArmConfirmationLeaveBelow(5, 100, 60_000), 1, "a v97 engine arms it");
+        Eq(_lastArmMin, 100 | 0x100, "the minimum reaches the engine with the flag");
+        Eq(Host(97, newArm, x).ArmConfirmation(5, 100, 15_000), 1, "a one-shot arm on a v97 engine, as before");
+        Eq(RynthCoreHost.ConfirmationOutcome.AcceptedSticky, 5, "outcome 5: the sticky arm's Yes (ABI)");
+        // The sticky disarm: the flag with timeout 0 on a v97 engine; nothing on an older one (whose disarm
+        // would clear the one-shot arm instead; the garbage slot shows it is not called).
+        _lastArmMin = 0;
+        Eq(Host(97, newArm, x).DisarmConfirmationLeaveBelow(5), 1, "v97: sticky disarm");
+        Eq(_lastArmMin, 0x100, "sent as the flag alone");
+        Eq(Host(96, x, x).DisarmConfirmationLeaveBelow(5), 0, "v96: not called");
+        Eq(Host(97, x, x).ArmConfirmationLeaveBelow(5, 100, 0), -3, "a zero timeout is not a disarm here");
+    }
+
+    private static int _lastArmMin;
+
+    // ConfirmationResponder.Arm's checks before v97.
+    [System.Runtime.InteropServices.UnmanagedCallersOnly(CallConvs = new[] { typeof(System.Runtime.CompilerServices.CallConvCdecl) })]
+    private static int OldEngineArm(uint type, int minPercent, int timeoutMs)
+        => timeoutMs <= 0 ? 1 : type == 0 || minPercent < 0 || minPercent > 100 || timeoutMs > 120_000 ? -3 : 1;
+
+    // v97: the engine's own check.
+    [System.Runtime.InteropServices.UnmanagedCallersOnly(CallConvs = new[] { typeof(System.Runtime.CompilerServices.CallConvCdecl) })]
+    private static int NewEngineArm(uint type, int minPercent, int timeoutMs)
+    {
+        _lastArmMin = minPercent;
+        return timeoutMs <= 0 ? 1 : RynthCore.Engine.Compatibility.ConfirmationArmPolicy.Validate(type, minPercent, timeoutMs, out _, out _);
     }
 
     // v79: the SDK's copies of the training structs must be the engine's, byte for byte.
@@ -591,11 +921,12 @@ internal static class Program
             Eq((int)Marshal.OffsetOf<RynthCore.PluginSdk.TrainingEntryNative>(f.Name), (int)Marshal.OffsetOf<RynthCore.Engine.Plugins.TrainingEntryNative>(f.Name), "TrainingEntryNative." + f.Name + " offset");
         Eq(RynthCore.PluginSdk.TrainingInfoFlags.Busy, RynthCore.Engine.Plugins.TrainingInfoFlags.Busy, "info flag bits");
         Eq(RynthCore.PluginSdk.TrainingEntryFlags.Trainable, RynthCore.Engine.Plugins.TrainingEntryFlags.Trainable, "entry flag bits");
-        // The three v79 slots follow v78's, then v80's two and v81's GetMergeStackResultFn (v82-v89 follow).
-        var names = typeof(RynthCore.Engine.Plugins.RynthCoreAPI).GetFields().Select(f => f.Name).SkipLast(11).TakeLast(6).ToArray();
+        // The three v79 slots follow v78's, then v80's two and v81's GetMergeStackResultFn (v82-v91 follow:
+        // eleven slots to v89, then v90's thirteen, v91's two, v93's one, v94's four, v99's one, v100's two, v102's one, v103's one, v104's two and v105's two).
+        var names = typeof(RynthCore.Engine.Plugins.RynthCoreAPI).GetFields().Select(f => f.Name).SkipLast(40).TakeLast(6).ToArray();
         Check(names.SequenceEqual(new[] { "GetTrainingInfoFn", "RaiseFn", "TrainSkillFn", "GetContainerOrderFn", "PutItemInContainerFn", "GetMergeStackResultFn" }),
             "v79, v80 then v81 slots last: " + string.Join(",", names));
-        var sdkNames = typeof(RynthCore.PluginSdk.RynthCoreApiNative).GetFields().Select(f => f.Name).SkipLast(11).TakeLast(6).ToArray();
+        var sdkNames = typeof(RynthCore.PluginSdk.RynthCoreApiNative).GetFields().Select(f => f.Name).SkipLast(40).TakeLast(6).ToArray();
         Check(sdkNames.SequenceEqual(names), "SDK v79, v80 and v81 slots in the same order");
     }
 
@@ -604,8 +935,75 @@ internal static class Program
     // order on both sides, and the same size.
     private static void ContainerOrderSlots()
     {
-        var names = typeof(RynthCore.Engine.Plugins.RynthCoreAPI).GetFields().Select(f => f.Name).ToArray();
-        var sdkNames = typeof(RynthCore.PluginSdk.RynthCoreApiNative).GetFields().Select(f => f.Name).ToArray();
+        var all = typeof(RynthCore.Engine.Plugins.RynthCoreAPI).GetFields().Select(f => f.Name).ToArray();
+        var sdkAll = typeof(RynthCore.PluginSdk.RynthCoreApiNative).GetFields().Select(f => f.Name).ToArray();
+        // v104's two and v105's two end the table; the checks after these are on the table before them.
+        string[] v105 = { "CreateTextureFn", "ReleaseTextureFn", "GetObjectBodyFn", "GetCharacterOptionsFn" };
+        Check(all.TakeLast(v105.Length).SequenceEqual(v105), "v104 and v105 slots last: " + string.Join(",", all.TakeLast(v105.Length)));
+        Check(sdkAll.TakeLast(v105.Length).SequenceEqual(v105), "SDK v104 and v105 slots last: " + string.Join(",", sdkAll.TakeLast(v105.Length)));
+        all = all.SkipLast(v105.Length).ToArray();
+        sdkAll = sdkAll.SkipLast(v105.Length).ToArray();
+        // v103: GetClientDataFolderFn comes before them and v102's SetMotionSpeedFn right before it; the checks after these are on the table before them.
+        Check(all.Last() == "GetClientDataFolderFn", "v103 slot last: " + all.Last());
+        Check(sdkAll.Last() == "GetClientDataFolderFn", "SDK v103 slot last: " + sdkAll.Last());
+        all = all.SkipLast(1).ToArray();
+        sdkAll = sdkAll.SkipLast(1).ToArray();
+        // v102: SetMotionSpeedFn ends the table; v100's two slots and v99's CameraActionFn come before it; the checks after these are on the table before them.
+        Check(all.Last() == "SetMotionSpeedFn", "v102 slot last: " + all.Last());
+        Check(sdkAll.Last() == "SetMotionSpeedFn", "SDK v102 slot last: " + sdkAll.Last());
+        all = all.SkipLast(1).ToArray();
+        sdkAll = sdkAll.SkipLast(1).ToArray();
+        // v100: GetPlayerPickFn and GetCreatureAttributesFn come before it; the checks after them are on the table before.
+        string[] v100 = { "GetPlayerPickFn", "GetCreatureAttributesFn" };
+        Check(all.TakeLast(v100.Length).SequenceEqual(v100), "v100 slots last: " + string.Join(",", all.TakeLast(v100.Length)));
+        Check(sdkAll.TakeLast(v100.Length).SequenceEqual(v100), "SDK v100 slots last: " + string.Join(",", sdkAll.TakeLast(v100.Length)));
+        all = all.SkipLast(v100.Length).ToArray();
+        sdkAll = sdkAll.SkipLast(v100.Length).ToArray();
+        // v99: CameraActionFn comes before them; the checks after it are on the table before it.
+        Check(all.Last() == "CameraActionFn", "v99 slot last: " + all.Last());
+        Check(sdkAll.Last() == "CameraActionFn", "SDK v99 slot last: " + sdkAll.Last());
+        all = all.SkipLast(1).ToArray();
+        sdkAll = sdkAll.SkipLast(1).ToArray();
+        // v94: the web panel's four slots come next; the checks after these are on the table before them.
+        string[] v94 = { "WebPanelOpenFn", "WebPanelNavigateFn", "WebPanelCloseFn", "WebPanelGetStateFn" };
+        Check(all.TakeLast(v94.Length).SequenceEqual(v94), "v94 slots last: " + string.Join(",", all.TakeLast(v94.Length)));
+        Check(sdkAll.TakeLast(v94.Length).SequenceEqual(v94), "SDK v94 slots last: " + string.Join(",", sdkAll.TakeLast(v94.Length)));
+        all = all.SkipLast(v94.Length).ToArray();
+        sdkAll = sdkAll.SkipLast(v94.Length).ToArray();
+        // v93: the monster plates' health readings end the table (2026-11-07), right after v91's two.
+        Check(all.Last() == "GetMonsterHealthFn", "v93 slot last: " + all.Last());
+        Check(sdkAll.Last() == "GetMonsterHealthFn", "SDK v93 slot last: " + sdkAll.Last());
+        Eq((int)Marshal.OffsetOf<RynthCore.PluginSdk.RynthCoreApiNative>("GetMonsterHealthFn"),
+           (int)Marshal.OffsetOf<RynthCore.Engine.Plugins.RynthCoreAPI>("GetMonsterHealthFn"), "GetMonsterHealthFn offset");
+        Eq((int)Marshal.OffsetOf<RynthCore.Engine.Plugins.RynthCoreAPI>("GetMonsterHealthFn"),
+           (int)Marshal.OffsetOf<RynthCore.Engine.Plugins.RynthCoreAPI>("GetAmbientLightFn") + IntPtr.Size, "GetMonsterHealthFn right after GetAmbientLightFn");
+        all = all.SkipLast(1).ToArray();
+        sdkAll = sdkAll.SkipLast(1).ToArray();
+        // v91: the ambient light floor's two slots end the table (2026-10-27); the checks after these are
+        // on the table before them.
+        string[] v91 = { "SetAmbientLightFloorFn", "GetAmbientLightFn" };
+        Check(all.TakeLast(v91.Length).SequenceEqual(v91), "v91 slots last: " + string.Join(",", all.TakeLast(v91.Length)));
+        Check(sdkAll.TakeLast(v91.Length).SequenceEqual(v91), "SDK v91 slots last: " + string.Join(",", sdkAll.TakeLast(v91.Length)));
+        foreach (string slot in v91)
+            Eq((int)Marshal.OffsetOf<RynthCore.PluginSdk.RynthCoreApiNative>(slot),
+               (int)Marshal.OffsetOf<RynthCore.Engine.Plugins.RynthCoreAPI>(slot), slot + " offset");
+        Eq((int)Marshal.OffsetOf<RynthCore.Engine.Plugins.RynthCoreAPI>("SetAmbientLightFloorFn"),
+           (int)Marshal.OffsetOf<RynthCore.Engine.Plugins.RynthCoreAPI>("DropTargetFn") + IntPtr.Size, "SetAmbientLightFloorFn right after DropTargetFn");
+        all = all.SkipLast(v91.Length).ToArray();
+        sdkAll = sdkAll.SkipLast(v91.Length).ToArray();
+        // v90: the frameless-window slots and the settings drawers end the table; the checks after these
+        // are on the table before them.
+        string[] v90 = { "PanelDragWithLastItemFn", "SetPanelPopOutFn", "PanelTextSizeFn", "RenderSettingsDrawerFn",
+                         "GetShortcutsFn", "ShortcutActionFn", "GetActionKeysFn", "GetIconTextureFn", "KeyCaptureFn", "SetActionKeyFn", "AcPanelFn", "PanelScaleFn", "DropTargetFn" };
+        Check(all.TakeLast(v90.Length).SequenceEqual(v90), "v90 slots last: " + string.Join(",", all.TakeLast(v90.Length)));
+        Check(sdkAll.TakeLast(v90.Length).SequenceEqual(v90), "SDK v90 slots last: " + string.Join(",", sdkAll.TakeLast(v90.Length)));
+        foreach (string slot in v90)
+            Eq((int)Marshal.OffsetOf<RynthCore.PluginSdk.RynthCoreApiNative>(slot),
+               (int)Marshal.OffsetOf<RynthCore.Engine.Plugins.RynthCoreAPI>(slot), slot + " offset");
+        Eq((int)Marshal.OffsetOf<RynthCore.Engine.Plugins.RynthCoreAPI>("PanelDragWithLastItemFn"),
+           (int)Marshal.OffsetOf<RynthCore.Engine.Plugins.RynthCoreAPI>("SetPanelOpenFn") + IntPtr.Size, "PanelDragWithLastItemFn right after SetPanelOpenFn");
+        var names = all.SkipLast(v90.Length).ToArray();
+        var sdkNames = sdkAll.SkipLast(v90.Length).ToArray();
         // v81's GetMergeStackResultFn follows v80's two slots.
         Check(names.SkipLast(12).TakeLast(2).SequenceEqual(new[] { "GetContainerOrderFn", "PutItemInContainerFn" }), "v80 slots before v81's to v85's: " + string.Join(",", names.SkipLast(12).TakeLast(2)));
         Check(sdkNames.SkipLast(12).TakeLast(2).SequenceEqual(names.SkipLast(12).TakeLast(2)), "SDK v80 slots in the same order");
@@ -620,8 +1018,8 @@ internal static class Program
         Check(names.SkipLast(4).Last() == "GetServerStateJsonFn", "v86 slot before v87's: " + names.SkipLast(4).Last());
         // v87: GetWieldedItems (what the player wields, from the server's messages), then v89's three.
         Check(names.SkipLast(3).Last() == "GetWieldedItemsFn", "v87 slot before v89's: " + names.SkipLast(3).Last());
-        // v89: plugin windows (the engine's look, panels by key) end the table.
-        Check(names.TakeLast(3).SequenceEqual(new[] { "GetUiColorFn", "GetUiFontFn", "SetPanelOpenFn" }), "v89 slots last: " + string.Join(",", names.TakeLast(3)));
+        // v89: plugin windows (the engine's look, panels by key) end the table before v90's.
+        Check(names.TakeLast(3).SequenceEqual(new[] { "GetUiColorFn", "GetUiFontFn", "SetPanelOpenFn" }), "v89 slots before v90's: " + string.Join(",", names.TakeLast(3)));
         Check(typeof(RynthCore.PluginSdk.RynthCoreApiNative).GetFields().Select(f => f.Name).SequenceEqual(typeof(RynthCore.Engine.Plugins.RynthCoreAPI).GetFields().Select(f => f.Name)), "SDK table has the engine's slots in the same order");
         Eq(Marshal.SizeOf<RynthCore.PluginSdk.RynthCoreApiNative>(), Marshal.SizeOf<RynthCore.Engine.Plugins.RynthCoreAPI>(), "SDK table size = engine table size");
         Eq((int)Marshal.OffsetOf<RynthCore.PluginSdk.RynthCoreApiNative>("PutItemInContainerFn"),
@@ -745,6 +1143,35 @@ internal static class Program
         Eq(string.Join("|", r.Load), paths[0] + "|" + paths[2] + "|" + paths[3], "no duplicates: everything loads, as listed, text unchanged");
         Eq(r.Skipped.Count, 0, "nothing skipped");
         Eq(PluginPathDedupe.Dedupe(Array.Empty<string>()).Load.Count, 0, "empty list");
+    }
+
+    // ── Prefetch file list (src\RynthCore.Engine\Plugins\PluginFilePrefetchList.cs) ──
+
+    private static void PrefetchListOrderAndScope()
+    {
+        string suite = Path.Combine(_root, "prefetch");
+        string ai = Path.Combine(suite, "RynthAi"), chat = Path.Combine(suite, "RynthChat"), shared = Path.Combine(suite, "PluginShared");
+        foreach (string d in new[] { ai, chat, shared, Path.Combine(ai, "Sub") }) Directory.CreateDirectory(d);
+        void Touch(string path) => File.WriteAllText(path, "x");
+        string aiDll = Path.Combine(ai, "RynthCore.Plugin.RynthAi.dll"), chatDll = Path.Combine(chat, "RynthCore.Plugin.RynthChat.dll");
+        Touch(aiDll); Touch(Path.Combine(ai, "RynthCore.Plugin.RynthAi.pdb")); Touch(Path.Combine(ai, "ImGui.NET.dll"));
+        Touch(Path.Combine(ai, "settings.json")); Touch(Path.Combine(ai, "Sub", "Nested.dll"));
+        Touch(chatDll); Touch(Path.Combine(chat, "ImGui.NET.dll"));
+        Touch(Path.Combine(shared, "RynthCore.PluginSdk.dll")); Touch(Path.Combine(shared, "RynthCore.PluginSdk.pdb"));
+
+        string[] listed = { chatDll, Path.Combine(suite, "Missing", "RynthCore.Plugin.Missing.dll"), Path.Combine(ai, "RYNTHCORE.PLUGIN.RYNTHAI.DLL"), "" };
+        List<string> files = PluginFilePrefetchList.Build(listed, shared);
+        string Rel(string f) => Path.GetRelativePath(suite, f).Replace('\\', '/');
+        string got = string.Join("|", files.Select(Rel));
+        Eq(Rel(files[0]), "RynthChat/RynthCore.Plugin.RynthChat.dll", "listed plugins first, in list order");
+        Check(Rel(files[1]).Equals("RynthAi/RynthCore.Plugin.RynthAi.dll", StringComparison.OrdinalIgnoreCase), $"second listed plugin second: {got}");
+        Eq(files.Count(f => f.EndsWith("RynthCore.Plugin.RynthAi.dll", StringComparison.OrdinalIgnoreCase)), 1, "a plugin listed in another case is opened once");
+        Check(files.Any(f => Rel(f) == "RynthAi/RynthCore.Plugin.RynthAi.pdb") && files.Any(f => Rel(f) == "RynthAi/ImGui.NET.dll")
+              && files.Any(f => Rel(f) == "RynthChat/ImGui.NET.dll"), $"each plugin folder's DLLs and PDBs: {got}");
+        Check(!files.Any(f => f.EndsWith(".json")) && !files.Any(f => f.Contains("Nested")), $"no other files, no subfolders: {got}");
+        Check(!files.Any(f => f.Contains("Missing")), "a missing plugin adds nothing");
+        Eq(Rel(files[^1]), "PluginShared/RynthCore.PluginSdk.dll", "the shared folder's DLLs last, without PDBs");
+        Eq(PluginFilePrefetchList.Build(Array.Empty<string>(), null).Count, 0, "nothing listed, nothing opened");
     }
 
     private static string FindUp(string relative)

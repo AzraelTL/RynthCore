@@ -14,6 +14,11 @@
 //  legend. Your own arrow, the compass letters and the coordinates have sizes too.
 //  Outdoors the World Map's picture can be drawn behind it (RadarSettingsStore.ShowWorldMap; the
 //  tiles come from WorldMapTiles through WorldMapTileDrawer, the same code as the World Map).
+//  The object selected in game is highlighted (RadarSettingsStore.HighlightSelected, RadarSelection):
+//  a ring in its own colour round its marker and the hover label beside it, or an arrow on the
+//  edge when it is off the picture.
+//  Range rings round you at RynthAi's Monster Range and Ring Range (RadarRangeRing; each has a box in
+//  the settings), read from RynthAi's settings while one is on.
 //
 //  Data: UiSources.Radar (RadarView, lookups precomputed). World geometry is
 //  drawn without anti-aliasing (crisp tiling like the Avalonia face's aliased
@@ -43,6 +48,9 @@ internal sealed class RadarFace : IImGuiPanel
         // engine init needs no new line in EntryPoint (as LootEditor / DungeonMap
         // register from RynthAiFace). Opened from the bar and /rc inv.
         InventoryFace.Register();
+        // The loot window, beside the Inventory replacement: no bar button; it opens and closes
+        // itself with a corpse or chest when Settings > Interface turns it on (off by default).
+        LootWindowFace.Register();
     }
 
     // ── Palette (RadarPanel's, ARGB) ────────────────────────────────────
@@ -68,10 +76,13 @@ internal sealed class RadarFace : IImGuiPanel
     private bool _settingsSub;                       // subscribed to RynthAi's settings (the retail radar switch) while the window is open
     private bool? _hidePending;                      // the retail-radar switch as just set, until RynthAi's answer shows it
     private long _hidePendingAt;
+    private bool _rangeSub;                          // subscribed to RynthAi's settings while a range ring is on
 
     // The round radar (RadarSettingsStore.RoundRadar): this frame's circle, read by the drawing helpers.
     private static bool _round;
     private static RoundMask _mask;
+    // The selected object's marker this frame (RadarSelection.Highlighted), or null; drawn over everything.
+    private static RadarMarker? _sel;
 
     /// <summary>Markers move: popped out, redraw smoothly even when idle.</summary>
     public int PopOutIdleHz => 20;
@@ -81,9 +92,16 @@ internal sealed class RadarFace : IImGuiPanel
     // dot can always be hovered and clicked. A press that began on a dot keeps the panel interactive
     // until the button is released.
     private bool _hot, _pressHot, _downPrev;
+    // Whether the current press on the surface may move the panel (off for a dot press under click-through).
+    private readonly RadarDrag _drag = new();
 
     public bool ClickThrough =>
         RadarSettingsStore.CtrlGatedClickThrough && !ImGuiNET.ImGui.GetIO().KeyCtrl && !_hot;
+
+    // Click-through with "Mouse wheel still zooms": the mouse was on the radar this frame, so the
+    // wheel is the radar's (RadarWheel); the engine keeps it from the game.
+    private bool _wheelHere;
+    public bool ClickThroughWantsWheel => _wheelHere;
 
     public void OnShown()
     {
@@ -96,10 +114,21 @@ internal sealed class RadarFace : IImGuiPanel
     {
         UiSources.Radar.Unsubscribe();
         if (_settingsSub) { UiSources.Settings.Unsubscribe(); _settingsSub = false; }
+        if (_rangeSub) { UiSources.Settings.Unsubscribe(); _rangeSub = false; }
     }
 
     public void Draw()
     {
+        // The range rings need RynthAi's settings (Monster Range, Ring Range): polled only while one is on.
+        bool wantRange = RadarSettingsStore.ShowMonsterRangeRing || RadarSettingsStore.ShowRingRangeRing;
+        if (wantRange != _rangeSub)
+        {
+            if (wantRange) { UiSources.Settings.Subscribe(); UiSources.Settings.RequestRefresh(); }
+            else UiSources.Settings.Unsubscribe();
+            _rangeSub = wantRange;
+        }
+        bool clickThroughNow = ClickThrough;   // what the host gave this frame's window (before UpdateHot moves _hot)
+        _wheelHere = false;
         var dl = ImGuiNET.ImGui.GetWindowDrawList();
         Vector2 origin = ImGuiNET.ImGui.GetCursorScreenPos();
         Vector2 size = ImGuiNET.ImGui.GetContentRegionAvail();
@@ -160,6 +189,11 @@ internal sealed class RadarFace : IImGuiPanel
             dl.AddLine(new Vector2(worldMin.X, centre.Y), new Vector2(worldMax.X, centre.Y), Crosshair);
         }
 
+        // The game's current selection (the global AC's SetSelectedObject writes; one read a frame).
+        uint selectedId = view != null && RadarSettingsStore.HighlightSelected && Compatibility.SelectedTargetHooks.IsInstalled
+            ? Compatibility.SelectedTargetHooks.ReadCurrentSelectedId() : 0;
+        _sel = view != null ? RadarSelection.Highlighted(RadarSettingsStore.HighlightSelected, view.Live.Markers, selectedId) : null;
+
         if (view != null)
         {
             ImDrawListFlags saved = dl.Flags;
@@ -168,6 +202,7 @@ internal sealed class RadarFace : IImGuiPanel
             DrawWorld(dl, view, centre, worldMin, worldMax);
             dl.PopClipRect();
             dl.Flags = saved;
+            DrawSelected(dl, view, centre, worldMin, worldMax, origin, panelMax);
 
             DrawOutlinedText(dl, ImGuiFonts.Get(UiFont.UiBold11), view.CoordText,
                 new Vector2((origin.X + panelMax.X) * 0.5f, panelMax.Y), CoordText, alignBottom: true,
@@ -198,16 +233,25 @@ internal sealed class RadarFace : IImGuiPanel
         // ── Surface: drag moves the panel, a click on a dot selects, wheel zooms, right-click menu ──
         ImGuiNET.ImGui.SetCursorScreenPos(origin);
         bool surfaceClicked = ImGuiNET.ImGui.InvisibleButton("##radar_surface", size);
-        ImGuiPanelHost.DragWindowWithLastItem();
+        // 2026-11-04: with docked click-through, a press on a dot only selects it; it never moves the
+        // radar unless Ctrl was held when it began (RadarDrag; holding on a dot used to drag the panel).
+        if (_drag.Update(ImGuiNET.ImGui.IsItemActivated(), RadarSettingsStore.CtrlGatedClickThrough,
+                ImGuiNET.ImGui.GetIO().KeyCtrl, ImGuiPopOuts.InPopOutFrame))
+            ImGuiPanelHost.DragWindowWithLastItem();
         UpdateHot(view, centre, worldMin, worldMax, gearPos, new Vector2(closePos.X + btn, closePos.Y + btn));
         if (view != null && RadarSettingsStore.ClickToSelect)
             MarkerInput(dl, view, centre, worldMin, worldMax, surfaceClicked);
-        if (ImGuiNET.ImGui.IsItemHovered())
+        // Click-through: the window takes no input, so it is never "hovered"; the wheel is read here
+        // instead when the option says so (RadarWheel.Owns).
+        var wio = ImGuiNET.ImGui.GetIO();
+        _wheelHere = RadarWheel.Owns(RadarSettingsStore.ClickThroughWheelZoom, clickThroughNow, ImGuiPopOuts.InPopOutFrame,
+            wio.WantCaptureMouse, wio.MousePos, origin, frameMax, _round ? new RoundMask(centre, frameR) : null);
+        if (ImGuiNET.ImGui.IsItemHovered() || _wheelHere)
         {
-            float wheel = ImGuiNET.ImGui.GetIO().MouseWheel;
+            float wheel = wio.MouseWheel;
             if (wheel != 0)
             {
-                float next = Math.Clamp(RadarSettingsStore.Zoom + wheel * 0.15f, 0.5f, 6.0f);
+                float next = RadarWheel.Zoomed(RadarSettingsStore.Zoom, wheel);
                 if (next != RadarSettingsStore.Zoom) { RadarSettingsStore.Zoom = next; RadarSettingsStore.Save(); }
             }
         }
@@ -222,6 +266,7 @@ internal sealed class RadarFace : IImGuiPanel
                 RadarSettingsStore.RotateWithPlayer = !RadarSettingsStore.RotateWithPlayer;
                 RadarSettingsStore.Save();
             }
+            ImGuiNET.ImGui.SetItemTooltip(RotateTip);
             ImGuiPanelHost.TextSizeMenu(Title);
             ImGuiNET.ImGui.Separator();
             if (ImGuiNET.ImGui.MenuItem("Close"))
@@ -287,6 +332,8 @@ internal sealed class RadarFace : IImGuiPanel
         if (cur + 1 < count && cur >= 0) DrawLayer(dl, view, cur + 1, 0.30f, false, proj, rotate, clipMin, clipMax);
         if (cur >= 0) DrawLayer(dl, view, cur, 1.00f, true, proj, rotate, clipMin, clipMax);
 
+        DrawRangeRings(dl, centre, clipMin, clipMax, MathF.Max(0.5f, RadarSettingsStore.Zoom));
+
         // Markers (shapes: RadarMarkerStyle). Corpses and items first, creatures on top.
         RadarMarkerStyle.FillColors(KindCols);
         MarkerStyleSettings markers = RadarSettingsStore.Markers;
@@ -294,7 +341,7 @@ internal sealed class RadarFace : IImGuiPanel
         {
             foreach (RadarMarker m in live.Markers)
             {
-                if (!RadarSettingsStore.ShowKind(m.Kind)) continue;
+                if (m == _sel || !RadarSettingsStore.ShowKind(m.Kind)) continue;   // the selected one: DrawSelected
                 if ((pass == 1) != (RadarKind.IsCreature(m.Kind) || m.Kind is RadarKind.Portal or RadarKind.Door)) continue;
                 Vector2 pp = proj.P(m.X, m.Y);
                 if (_round ? !_mask.Contains(pp) : (pp.X < clipMin.X || pp.X > clipMax.X || pp.Y < clipMin.Y || pp.Y > clipMax.Y)) continue;
@@ -308,9 +355,25 @@ internal sealed class RadarFace : IImGuiPanel
         if (anyName)
         {
             ImFontPtr nameFont = ImGuiFonts.Get(UiFont.UiBold11);
+            // Monster names Up To (RadarSettingsStore.MonsterNamesUpTo): too many monsters on the picture, no monster names.
+            bool monsterNames = true;
+            if (RadarSettingsStore.MonsterNamesUpTo > 0 && markers.NameShown(RadarKind.Monster) && RadarSettingsStore.ShowKind(RadarKind.Monster))
+            {
+                int monsters = 0;
+                foreach (RadarMarker m in live.Markers)
+                {
+                    if (m.Kind != RadarKind.Monster) continue;
+                    Vector2 mp = proj.P(m.X, m.Y);
+                    if (_round ? _mask.Contains(mp) : (mp.X >= clipMin.X && mp.X <= clipMax.X && mp.Y >= clipMin.Y && mp.Y <= clipMax.Y))
+                        monsters++;
+                }
+                monsterNames = RadarSettingsStore.MonsterNamesFor(monsters);
+            }
             foreach (RadarMarker m in live.Markers)
             {
                 if (!markers.NameShown(m.Kind) || !RadarSettingsStore.ShowKind(m.Kind)) continue;
+                if (m.Kind == RadarKind.Monster && !monsterNames) continue;
+                if (m == _sel && RadarSettingsStore.ShowSelectedLabel) continue;   // its label has the name
                 Vector2 pp = proj.P(m.X, m.Y);
                 if (pp.X < clipMin.X - 8 || pp.X > clipMax.X || pp.Y < clipMin.Y - 8 || pp.Y > clipMax.Y + 8) continue;
                 if (_round && !_mask.Contains(pp)) continue;
@@ -324,6 +387,84 @@ internal sealed class RadarFace : IImGuiPanel
         dl.AddCircleFilled(centre, 3.5f * me, PlayerCol, 10);
         Vector2 tip = rotate ? centre + new Vector2(0, -10 * me) : centre + new Vector2(proj.Cos * 10 * me, -proj.Sin * 10 * me);
         dl.AddLine(centre, tip, PlayerCol, 2);
+    }
+
+    // ── Range rings ────────────────────────────────────────────────────────
+    // Thin circles round you at RynthAi's Monster Range (warm white) and Ring Range (pale blue), over
+    // the floors and under the markers, each on a faint dark line so it reads on the dark canvas and
+    // on the world map alike. Nothing until RynthAi has sent its settings (UiSources.Settings).
+    private static readonly uint MonsterRangeCol = C(0xB3FFE6B3), RingRangeCol = C(0xA680CCFF), RangeUnder = C(0x59000000);
+
+    private static void DrawRangeRings(ImDrawListPtr dl, Vector2 centre, Vector2 clipMin, Vector2 clipMax, float zoom)
+    {
+        bool monster = RadarSettingsStore.ShowMonsterRangeRing, ring = RadarSettingsStore.ShowRingRangeRing;
+        if (!monster && !ring) return;
+        RynthAiSettings? ra = UiSources.Settings.Current?.Value;
+        if (ra == null) return;
+        ImDrawListFlags saved = dl.Flags;
+        dl.Flags = saved | ImDrawListFlags.AntiAliasedLines;   // the world is drawn aliased; a circle looks ragged that way
+        RoundMask? round = _round ? _mask : null;
+        if (monster) RangeRing(dl, centre, clipMin, clipMax, round, RadarRangeRing.RadiusPx(ra.MonsterRange, zoom), MonsterRangeCol);
+        if (ring) RangeRing(dl, centre, clipMin, clipMax, round, RadarRangeRing.RadiusPx(ra.RingRange, zoom), RingRangeCol);
+        dl.Flags = saved;
+    }
+
+    private static void RangeRing(ImDrawListPtr dl, Vector2 centre, Vector2 clipMin, Vector2 clipMax, RoundMask? round, float r, uint col)
+    {
+        if (!RadarRangeRing.Shows(r, centre, clipMin, clipMax, round)) return;
+        dl.AddCircle(centre, r, RangeUnder, 0, 3f);   // 0 segments: ImGui picks enough for the radius
+        dl.AddCircle(centre, r, col, 0, 1.25f);
+    }
+
+    // ── The selected object ────────────────────────────────────────────────
+    // A ring in the selection colour round its marker (the marker drawn over everything, even when its
+    // kind's box is off), and the hover label beside it; off the picture, an arrow on the edge pointing
+    // to it with the label next to the arrow. Drawn anti-aliased, after the world.
+
+    private const float ArrowInset = 3f, ArrowLength = 9f, ArrowHalfWidth = 5f;
+    private readonly TipCache _selTip = new();
+
+    private void DrawSelected(ImDrawListPtr dl, RadarView view, Vector2 centre, Vector2 clipMin, Vector2 clipMax,
+        Vector2 panelMin, Vector2 panelMax)
+    {
+        RadarMarker? sel = _sel;
+        if (sel == null) return;
+        var proj = new Projection(centre, view.Live.Player, RadarSettingsStore.RotateWithPlayer, MathF.Max(0.5f, RadarSettingsStore.Zoom));
+        Vector2 pp = proj.P(sel.X, sel.Y);
+        uint col = RynthTheme.Argb(RadarSettingsStore.SelectedColor);
+        Vector2 anchor;
+        float gap;
+        dl.PushClipRect(clipMin, clipMax, true);
+        if (RadarSelection.EdgeArrow(centre, pp, clipMin, clipMax, _round ? _mask : null, ArrowInset, out Vector2 tip, out Vector2 dir))
+        {
+            RadarSelection.ArrowCorners(tip, dir, ArrowLength, ArrowHalfWidth, out Vector2 a, out Vector2 b, out Vector2 c);
+            dl.AddTriangleFilled(a, b, c, col);
+            dl.AddTriangle(a, b, c, Outline, 1.5f);
+            anchor = tip - dir * (ArrowLength * 0.5f);
+            gap = ArrowLength;
+        }
+        else
+        {
+            float size = RadarSettingsStore.Markers.SizeOf(sel.Kind);
+            float r = MathF.Max(6.5f, RadarMarkerStyle.Radius(sel.Kind) * size + 3f);
+            dl.AddCircle(pp, r, Outline, 20, 3.5f);
+            RadarMarkerStyle.Draw(dl, sel.Kind, pp, KindCols[sel.Kind], size);
+            dl.AddCircle(pp, r, col, 20, 2f);
+            anchor = pp;
+            gap = r + 4f;
+        }
+        dl.PopClipRect();
+        if (!RadarSettingsStore.ShowSelectedLabel) return;
+
+        // The hover label, as a tooltip-styled box kept inside the panel.
+        string text = _selTip.Get(view, sel);
+        var style = ImGuiNET.ImGui.GetStyle();
+        Vector2 pad = new Vector2(6f, 4f);
+        Vector2 box = ImGuiNET.ImGui.CalcTextSize(text) + pad * 2f;
+        Vector2 at = RadarSelection.LabelPos(anchor, gap, box, panelMin, panelMax);
+        dl.AddRectFilled(at, at + box, ImGuiNET.ImGui.GetColorU32(ImGuiCol.PopupBg), style.PopupRounding);
+        dl.AddRect(at, at + box, col, style.PopupRounding, ImDrawFlags.None, 1f);
+        dl.AddText(at + pad, ImGuiNET.ImGui.GetColorU32(ImGuiCol.Text), text);
     }
 
     // ── World map backdrop ─────────────────────────────────────────────────
@@ -446,7 +587,8 @@ internal sealed class RadarFace : IImGuiPanel
     // ── Click-to-select ─────────────────────────────────────────────────────
     // Left-click a dot: that object is selected in game, as a click on it in the
     // 3D world would. A press that moves more than a few pixels is a drag (the
-    // panel moves) and selects nothing. Hover shows the object's name and
+    // panel moves; with docked click-through and no Ctrl it stays put, RadarDrag)
+    // and selects nothing. Hover shows the object's name and
     // distance (and its last known health, when the engine has seen one).
     // RynthAi 2026-10-01 and later send each marker's object id, and the click
     // selects exactly that id. Older RynthAi builds send no id (Id = 0): then
@@ -463,11 +605,7 @@ internal sealed class RadarFace : IImGuiPanel
 
     private Vector2 _pressPos;
     private float _pressTravel;
-    private byte _tipKind = byte.MaxValue;
-    private string? _tipLabel;
-    private int _tipDistance = int.MinValue;
-    private int _tipPct = -1;
-    private string _tipText = "";
+    private readonly TipCache _hoverTip = new();
 
     private void MarkerInput(ImDrawListPtr dl, RadarView view, Vector2 centre, Vector2 clipMin, Vector2 clipMax, bool clicked)
     {
@@ -505,8 +643,9 @@ internal sealed class RadarFace : IImGuiPanel
         dl.PushClipRect(clipMin, clipMax, true);
         dl.AddCircle(hitPos, 6.5f, CoordText, 16, 1.5f);
         dl.PopClipRect();
+        if (hit == _sel && RadarSettingsStore.ShowSelectedLabel) return;   // its label is already showing
         ImGuiNET.ImGui.BeginTooltip();
-        ImGuiNET.ImGui.TextUnformatted(TipText(view, hit));
+        ImGuiNET.ImGui.TextUnformatted(_hoverTip.Get(view, hit));
         ImGuiNET.ImGui.EndTooltip();
     }
 
@@ -609,34 +748,44 @@ internal sealed class RadarFace : IImGuiPanel
     }
 
     /// <summary>
-    /// "Name\n12 yd" for the hovered marker, plus "  75%" when the marker has an id and
-    /// the engine has a health reading for it (MonsterHudData: one locked lookup, hover
-    /// only). Rebuilt only when the marker, whole yards or whole percent change.
+    /// "Name\n12 yd" for the hovered (or selected) marker, plus "  75%" when the marker has an id and
+    /// the engine has a health reading for it (MonsterHudData: one locked lookup, hover and the
+    /// selected marker only). Rebuilt only when the marker, whole yards or whole percent change; one
+    /// cache for the hover tooltip, one for the selected object's label, so neither rebuilds the other's.
     /// </summary>
-    private string TipText(RadarView view, RadarMarker m)
+    private sealed class TipCache
     {
-        RadarPlayer p = view.Live.Player;
-        float dx = m.X - p.WorldX, dy = m.Y - p.WorldY, dz = m.Z - p.Z;
-        int d = (int)MathF.Round(MathF.Sqrt(dx * dx + dy * dy + dz * dz));
-        int pct = -1;
-        if (m.Id != 0 && RadarKind.IsCreature(m.Kind) && Hud.MonsterHudData.TryGetHealth(m.Id, out Hud.HealthObservation h))
-            pct = (int)MathF.Round(h.Ratio * 100f);
-        // Markers are rebuilt on every radar poll: key on what the text shows, not the instance.
-        if (m.Kind == _tipKind && d == _tipDistance && pct == _tipPct
-            && string.Equals(m.Label, _tipLabel, StringComparison.Ordinal))
+        private byte _tipKind = byte.MaxValue;
+        private string? _tipLabel;
+        private int _tipDistance = int.MinValue;
+        private int _tipPct = -1;
+        private string _tipText = "";
+
+        public string Get(RadarView view, RadarMarker m)
+        {
+            RadarPlayer p = view.Live.Player;
+            float dx = m.X - p.WorldX, dy = m.Y - p.WorldY, dz = m.Z - p.Z;
+            int d = (int)MathF.Round(MathF.Sqrt(dx * dx + dy * dy + dz * dz));
+            int pct = -1;
+            if (m.Id != 0 && RadarKind.IsCreature(m.Kind) && Hud.MonsterHudData.TryGetHealth(m.Id, out Hud.HealthObservation h))
+                pct = (int)MathF.Round(h.Ratio * 100f);
+            // Markers are rebuilt on every radar poll: key on what the text shows, not the instance.
+            if (m.Kind == _tipKind && d == _tipDistance && pct == _tipPct
+                && string.Equals(m.Label, _tipLabel, StringComparison.Ordinal))
+                return _tipText;
+            _tipKind = m.Kind;
+            _tipLabel = m.Label;
+            _tipDistance = d;
+            _tipPct = pct;
+            // A label is the object's name; the kind always follows it, so a dot says which show box
+            // in the settings hides it (a fellow is not a "Player", your kill's corpse not a "Corpse").
+            string name = string.IsNullOrEmpty(m.Label) ? RadarKind.Name(m.Kind)
+                : m.Label + "  (" + RadarKind.Name(m.Kind) + ")";
+            var inv = System.Globalization.CultureInfo.InvariantCulture;
+            _tipText = name + "\n" + d.ToString(inv) + " yd"
+                       + (pct >= 0 ? "   " + pct.ToString(inv) + "%" : "");
             return _tipText;
-        _tipKind = m.Kind;
-        _tipLabel = m.Label;
-        _tipDistance = d;
-        _tipPct = pct;
-        // A label is the object's name; the kind always follows it, so a dot says which show box
-        // in the settings hides it (a fellow is not a "Player", your kill's corpse not a "Corpse").
-        string name = string.IsNullOrEmpty(m.Label) ? RadarKind.Name(m.Kind)
-            : m.Label + "  (" + RadarKind.Name(m.Kind) + ")";
-        var inv = System.Globalization.CultureInfo.InvariantCulture;
-        _tipText = name + "\n" + d.ToString(inv) + " yd"
-                   + (pct >= 0 ? "   " + pct.ToString(inv) + "%" : "");
-        return _tipText;
+        }
     }
 
     // ── Compass and text ───────────────────────────────────────────────────
@@ -733,6 +882,7 @@ internal sealed class RadarFace : IImGuiPanel
 
             bool changed = false;
             changed |= Check("Rotate with player", ref RadarSettingsStore.RotateWithPlayer);
+            if (ImGuiNET.ImGui.IsItemHovered()) ImGuiNET.ImGui.SetTooltip(RotateTip);
             changed |= Check("Show gold rim", ref RadarSettingsStore.ShowGoldRim);
             changed |= Check("Round radar", ref RadarSettingsStore.RoundRadar);
             if (ImGuiNET.ImGui.IsItemHovered())
@@ -740,9 +890,37 @@ internal sealed class RadarFace : IImGuiPanel
             changed |= Check("Docked click-through (dots still work; Ctrl for the rest)", ref RadarSettingsStore.CtrlGatedClickThrough);
             if (ImGuiNET.ImGui.IsItemHovered())
                 ImGuiNET.ImGui.SetTooltip("On: docked clicks pass through to the game, except on a dot (hover it, click to select) and the two buttons; hold Ctrl to drag or resize.");
+            if (RadarSettingsStore.CtrlGatedClickThrough)
+            {
+                ImGuiNET.ImGui.Indent();
+                changed |= Check("Mouse wheel still zooms the radar", ref RadarSettingsStore.ClickThroughWheelZoom);
+                if (ImGuiNET.ImGui.IsItemHovered())
+                    ImGuiNET.ImGui.SetTooltip("On: with click-through, the wheel over the radar zooms it instead of the game's camera. Clicks still go through to the game.");
+                ImGuiNET.ImGui.Unindent();
+            }
             changed |= Check("Click a dot to select it", ref RadarSettingsStore.ClickToSelect);
             if (ImGuiNET.ImGui.IsItemHovered())
                 ImGuiNET.ImGui.SetTooltip("Left-click a dot to select that object in game. Hover a dot for its name and distance.");
+            changed |= Check("Highlight the selected object", ref RadarSettingsStore.HighlightSelected);
+            if (ImGuiNET.ImGui.IsItemHovered())
+                ImGuiNET.ImGui.SetTooltip("Whatever you have selected in game (a monster, NPC, player, portal, door, corpse or item on the ground)\ngets a ring in this colour round its dot, even when its kind's box is off.\nOff the radar's picture, an arrow on the edge points the way to it.");
+            ImGuiNET.ImGui.SameLine();
+            Vector4 selCol = RynthTheme.Vec(RadarSettingsStore.SelectedColor);
+            if (ImGuiNET.ImGui.ColorEdit4("##selcol", ref selCol, PickFlags))
+            {
+                RadarSettingsStore.SelectedColor = ToArgb(selCol);
+                _colorDirty = true;
+            }
+            if (ImGuiNET.ImGui.IsItemHovered() && !ImGuiNET.ImGui.IsItemActive())
+                ImGuiNET.ImGui.SetTooltip("The selection ring's colour (click to change it).");
+            if (RadarSettingsStore.HighlightSelected)
+            {
+                ImGuiNET.ImGui.Indent();
+                changed |= Check("Show its label", ref RadarSettingsStore.ShowSelectedLabel);
+                if (ImGuiNET.ImGui.IsItemHovered())
+                    ImGuiNET.ImGui.SetTooltip("The hover label (name, distance, health) stays beside the selected object while it is selected.");
+                ImGuiNET.ImGui.Unindent();
+            }
             changed |= Slider("Opacity", ref RadarSettingsStore.Opacity, 0.05f, 1.0f, "%.2f");
             changed |= Slider("Zoom", ref RadarSettingsStore.Zoom, 0.5f, 6.0f, "%.1f");
             changed |= Check("World map behind the radar (outdoors)", ref RadarSettingsStore.ShowWorldMap);
@@ -754,6 +932,7 @@ internal sealed class RadarFace : IImGuiPanel
                 if (!WorldMapTiles.IsOpen && WorldMapTiles.Status.Length > 0)
                     SafeImGui.TextDisabled(WorldMapTiles.Status);
             }
+            changed |= RangeRingRows();
             RetailRadarRow();
             ImGuiNET.ImGui.Separator();
             changed |= KindRows();
@@ -767,11 +946,39 @@ internal sealed class RadarFace : IImGuiPanel
         ImGuiNET.ImGui.End();
     }
 
+    // 2026-12-11 Discord question ("toggle map/radar to turn with you versus north-up?"): the option was
+    // there but easy to miss, so both places that switch it say what it does.
+    private const string RotateTip = "On: the radar turns so the way you face is up, and N moves round the rim.\n"
+        + "Off: north up (the default). Also in the right-click menu.";
+
     private static bool Check(string label, ref bool value) => ImGuiNET.ImGui.Checkbox(label, ref value);
 
     /// <summary>
+    /// The range rings' boxes. Each label shows the range RynthAi has now (its Settings > Ranges set it);
+    /// the boxes are the radar's own and save with the radar's settings. True when one changed.
+    /// </summary>
+    private static bool RangeRingRows()
+    {
+        RynthAiSettings? ra = UiSources.Settings.Current?.Value;
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        string Yards(int v) => ra == null ? "" : " (" + v.ToString(inv) + " yd)";
+        bool changed = Check("Monster Range ring" + Yards(ra?.MonsterRange ?? 0) + "###mrring", ref RadarSettingsStore.ShowMonsterRangeRing);
+        if (ImGuiNET.ImGui.IsItemHovered())
+            ImGuiNET.ImGui.SetTooltip("A ring round you at RynthAi's Monster Range: monsters inside it are ones the bot will attack.\nIt follows the setting (Settings > Ranges). Measured along the ground; RynthAi counts height too,\nso a monster a floor up or down can be inside the ring and still out of range.");
+        changed |= Check("Ring Range ring" + Yards(ra?.RingRange ?? 0) + "###rrring", ref RadarSettingsStore.ShowRingRangeRing);
+        if (ImGuiNET.ImGui.IsItemHovered())
+            ImGuiNET.ImGui.SetTooltip("A second, blue ring at RynthAi's Ring Range: how close monsters must be for its ring spells.");
+        if (ra == null && (RadarSettingsStore.ShowMonsterRangeRing || RadarSettingsStore.ShowRingRangeRing))
+        {
+            ImGuiNET.ImGui.SameLine();
+            ImGuiNET.ImGui.TextDisabled("(waiting for RynthAi)");
+        }
+        return changed;
+    }
+
+    /// <summary>
     /// "Hide the retail radar": RynthAi's own SuppressRetailRadar setting (RynthAi pushes it to the engine every
-    /// tick), the same switch as Settings > UI > Hide retail radar. This reads it from RynthAi's settings payload
+    /// tick), the same switch as Settings > Interface > Hide retail radar. This reads it from RynthAi's settings payload
     /// and saves it back through the same command, so the two always agree whichever is changed; saved with the
     /// character's RynthAi settings. Greyed out until RynthAi has answered. The box shows the new value at once,
     /// until RynthAi's answer catches up.
@@ -794,7 +1001,7 @@ internal sealed class RadarFace : IImGuiPanel
         }
         ImGuiNET.ImGui.EndDisabled();
         if (ImGuiNET.ImGui.IsItemHovered())
-            ImGuiNET.ImGui.SetTooltip("Hides the game's built-in radar (bezel, compass, coordinates, blips).\nThe same switch as RynthAi's Settings > UI > Hide retail radar: change it in either place.");
+            ImGuiNET.ImGui.SetTooltip("Hides the game's built-in radar (bezel, compass, coordinates, blips).\nThe same switch as Settings > Interface > Hide retail radar: change it in either place.");
         if (ra == null)
         {
             ImGuiNET.ImGui.SameLine();
@@ -805,7 +1012,8 @@ internal sealed class RadarFace : IImGuiPanel
     // Legend order: creatures, then corpses, then places, then items.
     internal static readonly (byte Kind, string Label)[] KindRowsOrder =
     {
-        (RadarKind.Monster, "Monsters"), (RadarKind.Player, "Players"), (RadarKind.Fellow, "Fellows"),
+        (RadarKind.Monster, "Monsters"), (RadarKind.Player, "Players"), (RadarKind.Killer, "Player killers"),
+        (RadarKind.Ally, "Allegiance"), (RadarKind.Fellow, "Fellows"),
         (RadarKind.Npc, "NPCs"), (RadarKind.Vendor, "Vendors"), (RadarKind.Pet, "Your pets"),
         (RadarKind.Corpse, "Corpses"), (RadarKind.OwnCorpse, "Your corpses"), (RadarKind.Lifestone, "Lifestones"),
         (RadarKind.Portal, "Portals"), (RadarKind.Door, "Doors"), (RadarKind.GroundItem, "Items on the ground"),
@@ -817,7 +1025,7 @@ internal sealed class RadarFace : IImGuiPanel
         "Creatures you can't attack (townsfolk, quest givers).\nShopkeepers have their own box (Vendors).",
         "Portals, with their destination.",
         "Doors, gates and hatches.",
-        "Other players, outside your fellowship.\nPlayers in your fellowship have their own box (Fellows).",
+        "Other players, outside your fellowship.\nPlayers in your fellowship (Fellows), your allegiance and player killers have their own boxes.",
         "Players in your fellowship.",
         "Your own combat pet.",
         "Shopkeepers.",
@@ -825,6 +1033,8 @@ internal sealed class RadarFace : IImGuiPanel
         "Corpses you may loot: your kills, your fellows' kills and your own corpse, in their own colour. Known once the corpse has been identified (looting or selecting it does that).\nOnly while Corpses is on.",
         "Lifestones.",
         "Items lying on the ground. Off by default: there can be a lot of them.",
+        "Players who are player killers now (PK or PK Lite), outside your fellowship and allegiance.\nOne who isn't, such as for a while after dying, shows as Players.",
+        "Members of your allegiance, outside your fellowship. Player killers among them show here too.",
     };
 
     /// <summary>
@@ -845,8 +1055,6 @@ internal sealed class RadarFace : IImGuiPanel
         float xName = 232 * scale, xSize = 268 * scale, xText = 350 * scale;
         MarkerStyleSettings markers = RadarSettingsStore.Markers;
         MarkerStyleEditor.HeaderRow(xName, xSize, xText);
-        const ImGuiColorEditFlags pickFlags = ImGuiColorEditFlags.NoInputs | ImGuiColorEditFlags.NoLabel
-            | ImGuiColorEditFlags.AlphaBar | ImGuiColorEditFlags.AlphaPreviewHalf;
         ImGuiNET.ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(6, 3));
         foreach (var (kind, label) in KindRowsOrder)
         {
@@ -873,7 +1081,7 @@ internal sealed class RadarFace : IImGuiPanel
             if (ImGuiNET.ImGui.IsItemHovered()) SafeImGui.SetTooltip(KindTips[kind]);
             ImGuiNET.ImGui.SameLine(190 * scale);
             Vector4 v = RynthTheme.Vec(RadarSettingsStore.KindColors[kind]);
-            if (ImGuiNET.ImGui.ColorEdit4("##col", ref v, pickFlags))
+            if (ImGuiNET.ImGui.ColorEdit4("##col", ref v, PickFlags))
             {
                 RadarSettingsStore.KindColors[kind] = ToArgb(v);
                 _colorDirty = true;
@@ -891,6 +1099,20 @@ internal sealed class RadarFace : IImGuiPanel
             RadarSettingsStore.MinText, RadarSettingsStore.MaxText, "%.0f px", xText);
         changed |= MarkerStyleEditor.SliderRow("Coordinates", ref RadarSettingsStore.CoordSize,
             RadarSettingsStore.MinText, RadarSettingsStore.MaxText, "%.0f px", xText);
+        // Monster names only while the radar isn't crowded (0 = always).
+        ImGuiNET.ImGui.TextUnformatted("Monster names up to");
+        ImGuiNET.ImGui.SameLine(xSize);
+        ImGuiNET.ImGui.SetNextItemWidth(140 * scale);
+        int upTo = RadarSettingsStore.MonsterNamesUpTo;
+        if (ImGuiNET.ImGui.SliderInt("##mnupto", ref upTo, 0, RadarSettingsStore.MaxMonsterNamesUpTo,
+                upTo == 0 ? "always" : "%d monsters"))
+        {
+            RadarSettingsStore.MonsterNamesUpTo = Math.Clamp(upTo, 0, RadarSettingsStore.MaxMonsterNamesUpTo);
+            changed = true;
+        }
+        if (ImGuiNET.ImGui.IsItemHovered())
+            ImGuiNET.ImGui.SetTooltip("With more monsters than this on the radar, their names are hidden (the markers stay);\n" +
+                                      "0 = always show them. Other names (NPCs, players, portals...) are not affected.");
         // The picker reports every drag step: save once no colour edit is in progress.
         if (_colorDirty && !ImGuiNET.ImGui.IsAnyItemActive())
         {
@@ -902,7 +1124,7 @@ internal sealed class RadarFace : IImGuiPanel
             RadarSettingsStore.ResetKindColors();
             changed = true;
         }
-        if (ImGuiNET.ImGui.IsItemHovered()) ImGuiNET.ImGui.SetTooltip("Every kind back to its default colour (show boxes stay as they are).");
+        if (ImGuiNET.ImGui.IsItemHovered()) ImGuiNET.ImGui.SetTooltip("Every kind, and the selection ring, back to its default colour (show boxes stay as they are).");
         ImGuiNET.ImGui.SameLine();
         if (ImGuiNET.ImGui.SmallButton("Reset sizes and names"))
         {
@@ -914,6 +1136,10 @@ internal sealed class RadarFace : IImGuiPanel
     }
 
     private static bool _colorDirty;
+
+    // The colour swatches: click to pick, alpha included.
+    private const ImGuiColorEditFlags PickFlags = ImGuiColorEditFlags.NoInputs | ImGuiColorEditFlags.NoLabel
+        | ImGuiColorEditFlags.AlphaBar | ImGuiColorEditFlags.AlphaPreviewHalf;
 
     private static uint ToArgb(Vector4 v)
     {

@@ -168,7 +168,7 @@ internal static class VendorTrade
     private const int PwdItemsCapacity = 48, PwdContainersCapacity = 52, PwdType = 56, PwdValue = 60;
     private const int PwdStackSize = 96, PwdMaxStackSize = 100, PwdBitfield = 104, PwdBurden = 116;
 
-    private const uint ItemTypePromissoryNote = 0x00040000;
+    private const uint ItemTypePromissoryNote = VendorRatePolicy.ItemTypePromissoryNote;
     private const int PyrealMaxStack = 25000;          // coinstack MaxStackSize (payout slots)
     private const int MaxVendorItems = 1024;
     private const int MaxTradeEntries = 100;
@@ -232,6 +232,8 @@ internal static class VendorTrade
     // Chat echo for /rc vendor (drained on the main thread; written from the drain,
     // never from inside the outgoing-chat detour).
     private static readonly object _echoLock = new();
+    // Zero-rate (free) vendors already logged, so each vendor id is logged once per engine.
+    private static readonly HashSet<uint> _zeroRateLogged = new();
     private static readonly Queue<string> _echo = new();
     private static volatile int _echoCount;
     private const int MaxEcho = 48;
@@ -316,6 +318,13 @@ internal static class VendorTrade
                 snap.ProfileRead = RateLooksSane(snap.BuyRate) && RateLooksSane(snap.SellRate);
                 if (!snap.ProfileRead)
                     RynthLog.Warn($"VendorTrade: vendor 0x{vendorId:X8} profile rates look wrong (buy={snap.BuyRate} sell={snap.SellRate}); trading with it is off.");
+                else if (VendorRatePolicy.IsFreeVendor(snap.BuyRate, snap.SellRate))
+                {
+                    bool first;
+                    lock (_zeroRateLogged) first = _zeroRateLogged.Add(vendorId);
+                    if (first)
+                        RynthLog.Compat($"VendorTrade: vendor 0x{vendorId:X8} has buy=0 sell=0: a zero-rate (free) vendor; trades are priced at 0.");
+                }
             }
 
             if (list != IntPtr.Zero && Readable(list, ListSize))
@@ -826,8 +835,9 @@ internal static class VendorTrade
         }
         else
         {
-            int have = CountOwnedWcid(snap.AltCurrencyWcid);
-            _altHave = have;
+            int counted = CountOwnedWcid(snap.AltCurrencyWcid);
+            _altHave = counted;
+            int have = AltFunds(counted, snap);
             if (have < 0)
                 return $"could not count your {Currency(snap)}";
             if (totalCost > have)
@@ -962,20 +972,14 @@ internal static class VendorTrade
     // ════════════════════════════════════════════════════════════════════════════
 
     /// <summary>What the player pays for one created stack worth <paramref name="stackValue"/> (ACE Vendor.GetSellCost).</summary>
-    internal static long PlayerPaysForStack(float sellRate, uint itemType, long stackValue)
-    {
-        float rate = itemType == ItemTypePromissoryNote ? 1.15f : sellRate;
-        float product = rate * stackValue;
-        return Math.Max(1L, (long)Math.Ceiling(product - 0.1));
-    }
+    // A 0 rate (free vendor) costs 0; see VendorRatePolicy.
+    internal static long PlayerPaysForStack(float sellRate, uint itemType, long stackValue) =>
+        VendorRatePolicy.PlayerPaysForStack(sellRate, itemType, stackValue);
 
     /// <summary>What the vendor pays for one item worth <paramref name="value"/> (ACE Vendor.GetBuyCost).</summary>
-    internal static long VendorPaysForStack(float buyRate, uint itemType, long value)
-    {
-        float rate = itemType == ItemTypePromissoryNote ? 1.0f : buyRate;
-        float product = rate * value;
-        return Math.Max(1L, (long)Math.Floor(product + 0.1));
-    }
+    // A 0 rate (free vendor) pays 0; see VendorRatePolicy.
+    internal static long VendorPaysForStack(float buyRate, uint itemType, long value) =>
+        VendorRatePolicy.VendorPaysForStack(buyRate, itemType, value);
 
     /// <summary>
     /// Cost / slots / burden for buying <paramref name="amount"/> of <paramref name="item"/>,
@@ -1203,6 +1207,45 @@ internal static class VendorTrade
     private static bool TradeAvailable(VendorSnapshot snap) =>
         _resolved && _vtablesVerified && snap.LayoutVerified && snap.ProfileRead;
 
+    // ── The Inventory panel's "Buy how many?" box (2026-11-26) ─────────────────
+
+    /// <summary>The open vendor while buying from it is possible, else null (any thread).</summary>
+    public static VendorSnapshot? TradableSnapshot
+    {
+        get
+        {
+            VendorSnapshot? snap = _snapshot;
+            return snap != null && TradeAvailable(snap) ? snap : null;
+        }
+    }
+
+    /// <summary>Whether <paramref name="id"/> is on the open vendor's list (any thread; AC's drop detour asks).</summary>
+    public static bool IsVendorItem(uint id) => id != 0 && _snapshot?.Find(id) != null;
+
+    /// <summary>What the player pays this vendor with: pyreals, or the vendor's own currency; -1 unknown.</summary>
+    public static long MoneyFor(VendorSnapshot snap) => snap.AltCurrencyWcid != 0 ? AltFunds(_altHave, snap) : _playerCoins;
+
+    /// <summary>
+    /// The vendor's own currency the player can pay with: the larger of what they carry (<paramref name="counted"/>,
+    /// -1 unreadable) and the balance the server put in the vendor's header (-1 none). On ACE the two agree (the
+    /// header is the player's count of that weenie, plus what the last buy spent). A currency that is not an item in
+    /// the pack reads 0 counted: DreamWeave's Wandering Peddler is paid in Cache Pledges, items taken from your Thread
+    /// Cache's pile, and the header carries that pile (2026-11-27: the count said 0, every buy was refused here, and a
+    /// Jeweler's Aspect Gem the shop offered went unbought). The server checks the payment itself, so a header that
+    /// is one buy stale costs only a refused buy.
+    /// </summary>
+    internal static int AltFunds(int counted, VendorSnapshot snap) => Math.Max(counted, snap.AltCurrencyServerCount);
+
+    /// <summary>"pyreals", or the vendor's own currency's name.</summary>
+    public static string CurrencyName(VendorSnapshot snap) => Currency(snap);
+
+    /// <summary>The last request's state: 1 queued, 2 sent, 3 done (result 1 accepted, 2 refused in chat, 3 no answer), 4 refused.</summary>
+    public static (uint Seq, int State, int Result, string Message) LastStatus()
+    {
+        lock (_statusLock)
+            return (_stSeq, _stState, _stResult, _stMessage);
+    }
+
     private static void SetStatus(Txn t, int state, int result, string message, long estimate = long.MinValue)
     {
         // Always the most recently UPDATED request; RequestId says which one. Plugins
@@ -1425,7 +1468,8 @@ internal static class VendorTrade
         return sb.ToString();
     }
 
-    private static bool RateLooksSane(float rate) => float.IsFinite(rate) && rate > 0f && rate < 1000f;
+    // 0 is a real rate (a free storage vendor); see VendorRatePolicy.
+    private static bool RateLooksSane(float rate) => VendorRatePolicy.LooksSane(rate);
 
     private static bool InModule(IntPtr p)
     {

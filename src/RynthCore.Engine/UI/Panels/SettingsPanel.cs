@@ -50,7 +50,7 @@ internal static class SettingsPanel
         // Hub snapshot version last applied (replaces the old raw-JSON gate).
         public long SeenVersion = -1;
         // Companion fix (SettingsPanel.cs:501 finding): visibility-gating
-        // controls (EnableFPSLimit, UseArcs, meleeAuto, missileAuto,
+        // controls (EnableFPSLimit, meleeAuto, missileAuto,
         // OpenDoors, MovementMode, EnableMissileCrafting, LootJumpEnabled)
         // call this right after Push() so their dependent rows appear/
         // disappear immediately instead of waiting up to 5s for the poll —
@@ -328,12 +328,14 @@ internal static class SettingsPanel
             case SettingKind.Double:
                 return DoubleRow(row.Label, row.Get!(d), row.Min, row.Max, row.Step, v => Changed(v), row.Tooltip);
             case SettingKind.Combo:
-                return ComboRow(row.Label, row.Items!, (int)row.Get!(d), v => Changed(v), picker, row.Tooltip);
+                return ComboRow(row.Label, row.CurrentItems, (int)row.Get!(d), v => Changed(v), picker, row.Tooltip);
             case SettingKind.Section:
                 return SectionHeader(row.Label);
             case SettingKind.Spacer:
                 return Spacer();
             case SettingKind.Button:
+                // A button that asks first is the ImGui panel's only (this panel is being retired).
+                if (row.Confirm != null) return null;
                 return ButtonRow(row.Label, row.ButtonText ?? row.Label, () =>
                 {
                     // A settings edit is pushed like a typed value; the tab is rebuilt so the

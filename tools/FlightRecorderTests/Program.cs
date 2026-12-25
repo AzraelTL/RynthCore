@@ -37,6 +37,9 @@ internal static unsafe class Program
         DetectUseRefusalDelayedAnswers();
         NoTriggerWhenCorpsesOpen();
         NoTriggerForDrinksAndKits();
+        NoTriggerForEssenceSummons();
+        RefusalStreakNeedsQuickRetries();
+        RefusalDumpOncePerObject();
         DetectUnanswered();
         DetectTooBusy();
         DumpPolicy();
@@ -584,6 +587,69 @@ internal static unsafe class Program
         Eq(c.TakeTrigger(), null, "no trigger");
     }
 
+    // R-20261115-172211-37eb: an essence summoned every 45 s answers UseDone(0) and its charges
+    // (Structure, int property 92) going down; the pet is a new object. That is a use that worked.
+    private static byte[] UpdateInt(uint obj, uint prop, int value) =>
+        new Body().Bytes(1).U32(obj).U32(prop).U32(unchecked((uint)value)).Message(0x02CE);
+
+    private static void NoTriggerForEssenceSummons()
+    {
+        Case("detector: summons from an essence (UseDone(0) + its charges drop) never trigger");
+        var c = NewCapture();
+        LoginAs(c);
+        const uint Essence = 0x8044E456;
+        for (int i = 0; i < 8; i++)
+        {
+            Out(c, Use(Essence));
+            _t += 30;
+            In(c, UpdateInt(Essence, 92, 100 - i));
+            In(c, UseDone(0));
+            _t += 3000;
+            c.Tick();
+        }
+        Eq(c.TakeTrigger(), null, "no trigger");
+        Eq(c.RefusedStreak, 0, "no refused uses");
+        Has(string.Join("\n", Lines(c)), "PublicUpdatePropertyInt 0x8044E456 prop 92 = 93", "the charge update is kept and decoded");
+
+        // A property update about an object nobody used is not kept.
+        int before = Recs(c).Length;
+        In(c, UpdateInt(0x80077777, 92, 5));
+        Eq(Recs(c).Length, before, "an unused object's update is dropped");
+    }
+
+    private static void RefusalStreakNeedsQuickRetries()
+    {
+        Case("detector: refused uses spread past 30 s apart don't make a streak (the 45 s essence cadence)");
+        var c = NewCapture();
+        LoginAs(c);
+        for (int i = 0; i < 6; i++)
+        {
+            Out(c, Use(Corpse));
+            _t += 30;
+            In(c, UseDone(0));
+            _t += 2000;
+            c.Tick();
+            _t += 46_000;
+        }
+        Eq(c.TakeTrigger(), null, "no trigger at a 48 s cadence");
+        Eq(c.RefusedStreak, 1, "each refusal starts a new streak");
+    }
+
+    private static void RefusalDumpOncePerObject()
+    {
+        Case("detector: the same objects refusing again don't raise a second dump; new ones do");
+        var c = NewCapture();
+        LoginAs(c);
+        void Refuse(uint id) { Out(c, Use(id)); _t += 60; In(c, UseDone(0)); _t += 1600; c.Tick(); }
+        for (int i = 0; i < 4; i++) Refuse(Corpse);
+        Check(c.TakeTrigger()?.StartsWith("use-refusal") == true, "first streak triggers");
+        for (int i = 0; i < 4; i++) Refuse(Corpse);
+        Eq(c.TakeTrigger(), null, "the same corpse again: no trigger");
+        Has(string.Join("\n", Lines(c)), "use-refusal again at 0x80068ACE (no dump", "but a marker says so");
+        for (int i = 0; i < 4; i++) Refuse(Other);
+        Check(c.TakeTrigger()?.Contains("0x80012345") == true, "another object triggers");
+    }
+
     private static void DetectUnanswered()
     {
         Case("detector: 3 uses with no UseDone at all -> use-unanswered trigger");
@@ -619,6 +685,17 @@ internal static unsafe class Program
         Check(!p.TryAccept(600_999, out _), "just before");
         Check(p.TryAccept(601_000, out _), "after the cooldown");
         Eq(p.Refused, 2, "refusals counted");
+
+        Case("dump policy: at most N automatic dumps a session; only the first is announced in chat");
+        var q = new FlightDumpPolicy(600_000, 3);
+        Check(q.TryAccept(0, out _), "1st");
+        Check(q.TakeAnnounce(), "the first dump is announced");
+        Check(!q.TakeAnnounce(), "only once a session");
+        Check(q.TryAccept(600_000, out _), "2nd");
+        Check(q.TryAccept(1_200_000, out _), "3rd");
+        Check(!q.TryAccept(10_000_000, out long w), "4th: the session's limit");
+        Eq(w, -1L, "the limit reports no wait");
+        Eq(q.Accepted, 3, "accepted counted");
     }
 
     // ── decoding ────────────────────────────────────────────────────────────
@@ -755,6 +832,26 @@ internal static unsafe class Program
         var u = new FlightSummary { RealBusy = FlightSummary.Unknown, PendingType = 0xFFFFFFFF, Attacking = 255, Gesture = 255 };
         c.WriteSummary(u);
         Has(Last(c), "m_cBusy ? (engine 0) | item request ? | attacking ? | gesture ?", "unknowns");
+        Eq(Last(c).Contains("queue:"), false, "queues not read: nothing said about them");
+        // The 12-17 swing backlog (R-20261217-232733-5ad9): the queue lengths, their first motions and the frame rate.
+        c.WriteSummary(new FlightSummary { RealBusy = 1, PendingType = 0, Attacking = 1, Gesture = 1, AnimRead = 1, Motions = 29, HeadMotion = 0x10000058,
+                                           Anims = 3, HeadAnim = 0x10000058, AnimCounter = 412, Framerate = 30f });
+        Has(Last(c), "gesture 1 | queue: 29 motion(s) (first 0x10000058), 3 anim(s) (first 0x10000058), counter 412, playing at 30 fps", "queues");
+        c.WriteSummary(new FlightSummary { RealBusy = 0, PendingType = 0, Attacking = 0, Gesture = 0, AnimRead = 1, Motions = 255, Framerate = float.NaN });
+        Has(Last(c), "queue: over 200 motion(s) (first 0), 0 anim(s), counter 0, nothing playing", "past the cap, nothing playing");
+        var round = FlightSummary.Read(Bytes(new FlightSummary { AnimRead = 1, Motions = 7, HeadAnim = 0x41000003, AnimCounter = -2, Framerate = 126.5f }));
+        Eq(round.Motions, (byte)7, "motions round trip");
+        Eq(round.HeadAnim, 0x41000003u, "head anim round trip");
+        Eq(round.AnimCounter, -2, "counter round trip");
+        Eq(round.Framerate, 126.5f, "frame rate round trip");
+        Eq(FlightSummary.Read(new byte[40]).AnimRead, (byte)0, "an older 40-byte summary reads as not read");
+    }
+
+    private static byte[] Bytes(in FlightSummary s)
+    {
+        var b = new byte[FlightSummary.Size];
+        s.Write(b);
+        return b;
     }
 
     private static void DecodeTruncatedAndGarbage()
@@ -924,11 +1021,18 @@ internal static unsafe class Program
             fixed (byte* p = d)
             {
                 for (int i = 0; i < 2000; i++) c.OnDatagram(outbound, p, d.Length);   // warm up
-                long before = GC.GetAllocatedBytesForCurrentThread();
-                long t0 = Stopwatch.GetTimestamp();
-                for (int i = 0; i < n; i++) c.OnDatagram(outbound, p, d.Length);
-                long ticks = Stopwatch.GetTimestamp() - t0;
-                long alloc = GC.GetAllocatedBytesForCurrentThread() - before;
+                // Up to three tries, the fewest bytes counted: a one-off allocation on this thread inside
+                // the timed loop (tiered JIT settling: 5296 bytes in one of four runs, 2026-10-23) is not
+                // the hot path's. An allocation per datagram shows in every try (n of them).
+                long alloc = long.MaxValue, ticks = 0;
+                for (int attempt = 0; attempt < 3 && alloc != 0; attempt++)
+                {
+                    long before = GC.GetAllocatedBytesForCurrentThread();
+                    long t0 = Stopwatch.GetTimestamp();
+                    for (int i = 0; i < n; i++) c.OnDatagram(outbound, p, d.Length);
+                    ticks = Stopwatch.GetTimestamp() - t0;
+                    alloc = Math.Min(alloc, GC.GetAllocatedBytesForCurrentThread() - before);
+                }
                 double ns = ticks * 1e9 / Stopwatch.Frequency / n;
                 Console.WriteLine($"  {what,-44} {ns,7:0} ns/datagram, {alloc} bytes allocated over {n}");
                 _case = "cost";

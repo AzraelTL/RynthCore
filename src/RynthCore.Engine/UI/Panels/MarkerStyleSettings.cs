@@ -31,7 +31,7 @@ internal sealed class MarkerStyleSettings
     public static readonly string[] Keys =
     {
         "monster", "npc", "portal", "door", "player", "fellow",
-        "pet", "vendor", "corpse", "ownCorpse", "lifestone", "groundItem",
+        "pet", "vendor", "corpse", "ownCorpse", "lifestone", "groundItem", "killer", "ally",
     };
 
     /// <summary>Marker scale per kind.</summary>
@@ -51,6 +51,19 @@ internal sealed class MarkerStyleSettings
         if (defaultNames.Length != RadarKind.Count) throw new ArgumentException("one flag per RadarKind", nameof(defaultNames));
         _defaultNames = (bool[])defaultNames.Clone();
         Reset();
+    }
+
+    /// <summary>
+    /// Names on for every kind but these, however many kinds there are. A list written out by hand fell one short
+    /// when a kind was added: the Dungeon Map's settings threw at startup and the panels registered after it
+    /// (Monsters, Items, Nav) never were (R-20261222-143912-9dde, R-20261222-144707-edab).
+    /// </summary>
+    public static bool[] AllNamesExcept(params byte[] off)
+    {
+        var names = new bool[RadarKind.Count];
+        Array.Fill(names, true);
+        foreach (byte k in off) names[k] = false;
+        return names;
     }
 
     /// <summary>Every size and name box back to its default.</summary>

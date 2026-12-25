@@ -1,6 +1,6 @@
 // ============================================================================
 //  RynthCore.Engine - ImGui/Panels/P1Faces.cs
-//  ImGui faces of the Status, Log and Tracker panels
+//  ImGui faces of the Status, Log and Tracker panels (Tracker: TrackerFace.cs)
 //  (docs/IMGUI_PARITY_PLAN.md §2.11, §2.12). Each mirrors its Avalonia face in
 //  UI/Panels and reads the same UiDataHub snapshot. AC thread only; strings
 //  are built when a snapshot changes, not per frame.
@@ -27,7 +27,7 @@ internal static class P1Faces
         ImGuiPanelHost.Register("Status", standard, () => new StatusFace());
         ImGuiPanelHost.Register("Log", standard, () => new LogFace());
         if (trackerPresent)
-            ImGuiPanelHost.Register("Tracker",
+            ImGuiPanelHost.Register(TrackerFace.Title,
                 new PanelSpec(new Vector2(165, 190), new Vector2(60, 20), Background: 0, GripInBody: true),
                 () => new TrackerFace());
         // The Skills panel: an engine panel with only an ImGui face, needing no plugin.
@@ -40,6 +40,9 @@ internal static class P1Faces
         // items to use): ImGui only, saved per character in item_huds.txt.
         ItemCountFace.Register();
         MiniRemoteFace.Register();
+        // The Rynth spell bar (AC's spell favourites, click to cast): no bar button; Settings > Interface,
+        // /rc spellbar and hotkeys open it.
+        SpellBarFace.Register();
         // Report a problem (Report/ProblemReport.cs): ImGui only, opened from the bar's grip
         // menu, Settings and /rc report (no bar button of its own).
         ReportFace.Register();
@@ -207,91 +210,5 @@ internal sealed unsafe class LogFace : IImGuiPanel
         ImGuiNET.ImGui.SameLine();
         if (ImGuiNET.ImGui.Button(PhosphorIcons.Eraser + " Clear"))
             _clearedSeq = snap?.Value.LastSeq ?? EntryPoint.RecentLogSeq;
-    }
-}
-
-/// <summary>Tracker: the session-stat rows (TrackerSource) over an adjustable-opacity background.</summary>
-internal sealed class TrackerFace : IImGuiPanel
-{
-    private static readonly Vector4 TitleColor = RynthTheme.Vec(0xFFE6B450);
-    private static readonly Vector4 LabelColor = RynthTheme.Vec(0xFF999999);
-    private static readonly uint ResetBg = RynthTheme.Argb(0xFF1A2E40);
-    private static uint ResetBorder => RynthTheme.AccentFill;
-    private int _opacity;
-
-    public void OnShown()
-    {
-        UiSources.Tracker.Subscribe();
-        UiSources.Tracker.RequestRefresh();
-        _opacity = (int)Math.Round(TrackerSettings.BgAlpha / 2.55);
-    }
-
-    public void OnHidden() => UiSources.Tracker.Unsubscribe();
-
-    public void Draw()
-    {
-        var dl = ImGuiNET.ImGui.GetWindowDrawList();
-        // Background behind the content only (like the Avalonia StackPanel), so
-        // content goes on channel 1 and the rect, sized afterwards, on channel 0.
-        dl.ChannelsSplit(2);
-        dl.ChannelsSetCurrent(1);
-        Vector2 top = ImGuiNET.ImGui.GetCursorScreenPos() - ImGuiNET.ImGui.GetStyle().WindowPadding;
-        float width = ImGuiNET.ImGui.GetWindowWidth();
-
-        ImGuiNET.ImGui.PushFont(ImGuiFonts.Get(UiFont.Ui9));
-
-        // Title row: [Tracker] [===slider===] [reset]
-        ImGuiNET.ImGui.TextColored(TitleColor, "Tracker");
-        ImGuiNET.ImGui.SameLine();
-        float resetW = ImGuiNET.ImGui.CalcTextSize(PhosphorIcons.ArrowCounterClockwise).X + 8;
-        ImGuiNET.ImGui.SetNextItemWidth(Math.Max(10, ImGuiNET.ImGui.GetContentRegionAvail().X - resetW - 4));
-        ImGuiNET.ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(2, 0));
-        if (ImGuiNET.ImGui.SliderInt("##opacity", ref _opacity, 0, 100, ""))
-            TrackerSettings.SetBgAlpha((byte)Math.Round(_opacity * 2.55), save: false);
-        if (ImGuiNET.ImGui.IsItemDeactivatedAfterEdit())
-            TrackerSettings.SetBgAlpha((byte)Math.Round(_opacity * 2.55), save: true);
-        ImGuiNET.ImGui.PopStyleVar();
-        ImGuiNET.ImGui.SameLine();
-        ImGuiNET.ImGui.PushStyleColor(ImGuiCol.Button, ResetBg);
-        ImGuiNET.ImGui.PushStyleColor(ImGuiCol.Border, ResetBorder);
-        ImGuiNET.ImGui.PushStyleVar(ImGuiStyleVar.FrameBorderSize, 1f);
-        ImGuiNET.ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(4, 1));
-        if (ImGuiNET.ImGui.Button(PhosphorIcons.ArrowCounterClockwise + "##reset"))
-            UiSources.Tracker.RequestReset();
-        ImGuiNET.ImGui.SetItemTooltip("Reset the session stats");
-        ImGuiNET.ImGui.PopStyleVar(2);
-        ImGuiNET.ImGui.PopStyleColor(2);
-
-        TrackerSnapshot? snap = UiSources.Tracker.Current?.Value;
-        string[]? values = snap?.Values;
-        string[] labels = snap?.Labels ?? TrackerSnapshot.DefaultLabels;
-        // The resize grip sits over the body's bottom-right corner (GripInBody): a
-        // row that reaches down into it right-aligns its value short of it.
-        float grip = ImGuiPanelHost.BodyGripReserve;
-        float gripTop = grip > 0 ? ImGuiNET.ImGui.GetWindowPos().Y + ImGuiNET.ImGui.GetWindowHeight() - grip : float.MaxValue;
-        float rowH = ImGuiNET.ImGui.GetTextLineHeight();
-        for (int i = 0; i < labels.Length; i++)
-        {
-            float rowRight = ImGuiNET.ImGui.GetCursorPosX() + ImGuiNET.ImGui.GetContentRegionAvail().X;
-            if (ImGuiNET.ImGui.GetCursorScreenPos().Y + rowH > gripTop) rowRight -= grip;
-            SafeImGui.TextColored(LabelColor, labels[i]);
-            if (labels[i].StartsWith("Pass", StringComparison.Ordinal))
-                ImGuiNET.ImGui.SetItemTooltip("Luminance that reached your bank without a \"You've banked\" line: your vassals' pass-up.\nFellowship and Zone Share splits arrive the same silent way and are included.");
-            else if (labels[i] == "Lum/5m")
-                ImGuiNET.ImGui.SetItemTooltip("Luminance earned in the last five minutes.");
-            string value = values != null && i < values.Length ? values[i] : "—";
-            ImGuiNET.ImGui.PushFont(ImGuiFonts.Get(UiFont.Mono9));
-            float w = ImGuiNET.ImGui.CalcTextSize(value).X;
-            ImGuiNET.ImGui.SameLine(Math.Max(0, rowRight - w));
-            ImGuiNET.ImGui.TextUnformatted(value);
-            ImGuiNET.ImGui.PopFont();
-        }
-        ImGuiNET.ImGui.PopFont();
-
-        float bottom = ImGuiNET.ImGui.GetCursorScreenPos().Y;
-        dl.ChannelsSetCurrent(0);
-        uint bg = RynthTheme.Argb(((uint)TrackerSettings.BgAlpha << 24) | 0x0A121A);
-        dl.AddRectFilled(top, new Vector2(top.X + width, bottom), bg);
-        dl.ChannelsMerge();
     }
 }

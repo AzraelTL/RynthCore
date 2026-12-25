@@ -30,6 +30,9 @@ internal static class RadarSettingsStore
     /// <summary>ImGui face: a round radar (everything cut to a circle) instead of the square one.</summary>
     public static bool RoundRadar;
     public static bool CtrlGatedClickThrough = false;
+    /// <summary>ImGui face, with click-through on: the mouse wheel over the docked radar still zooms it
+    /// (and doesn't reach the game); clicks still go through. Off by default (2026-10-29).</summary>
+    public static bool ClickThroughWheelZoom = false;
     public static bool ShowMonsters = true;
     public static bool ShowNpcs = true;
     public static bool ShowPortals = true;
@@ -37,6 +40,8 @@ internal static class RadarSettingsStore
     // Kinds added 2026-10-04 (RadarKind 4..11). Items on the ground start hidden: noisy.
     public static bool ShowPlayers = true;
     public static bool ShowFellows = true;
+    public static bool ShowKillers = true;
+    public static bool ShowAllies = true;
     public static bool ShowPets = true;
     public static bool ShowVendors = true;
     public static bool ShowCorpses = true;
@@ -46,10 +51,38 @@ internal static class RadarSettingsStore
     /// <summary>ImGui face: a left-click on a dot selects that object in game.</summary>
     public static bool ClickToSelect = true;
 
+    /// <summary>ImGui face: the object selected in game gets a ring round its marker (and an edge arrow
+    /// when it is off the picture). On by default (2026-10-31).</summary>
+    public static bool HighlightSelected = true;
+    /// <summary>...and the hover label (name, distance, health) beside it. Off by default: the box covers
+    /// the radar, and the ring alone says which one is selected (2026-10-31).</summary>
+    public static bool ShowSelectedLabel = false;
+    /// <summary>The ring's colour (ARGB): magenta, a hue none of the kinds use by default.</summary>
+    public const uint DefaultSelectedColor = 0xFFFF2ED9;
+    public static uint SelectedColor = DefaultSelectedColor;
+
     /// <summary>ImGui face: the World Map's picture drawn behind the radar while you're outdoors (off by default).</summary>
     public static bool ShowWorldMap;
     /// <summary>How strongly that picture shows (the radar's own Opacity applies on top).</summary>
     public static float WorldMapOpacity = 0.8f;
+
+    /// <summary>ImGui face: a ring round you at RynthAi's Monster Range, the distance the bot attacks
+    /// from (2026-11-06). On by default; nothing is drawn until RynthAi has sent its settings.</summary>
+    public static bool ShowMonsterRangeRing = true;
+    /// <summary>...and one at its Ring Range (ring spells). Off by default.</summary>
+    public static bool ShowRingRangeRing;
+
+    /// <summary>
+    /// ImGui face: monster names show only while this many monsters or fewer are on the radar; with more,
+    /// the markers stay and their names go (R-20261122-165442-286c: "if there are more than 20 monsters
+    /// on the radar, i don't want to see the names, it is too cluttered"). 0 = always (the default).
+    /// Other kinds' names are not affected.
+    /// </summary>
+    public static int MonsterNamesUpTo;
+    public const int MaxMonsterNamesUpTo = 200;
+
+    /// <summary>Whether monster names are drawn with <paramref name="monstersShown"/> monsters on the radar.</summary>
+    public static bool MonsterNamesFor(int monstersShown) => MonsterNamesUpTo <= 0 || monstersShown <= MonsterNamesUpTo;
 
     // Text sizes of the compass letters and the coordinate strip (px at 100% UI scale).
     public const float DefaultCompassSize = 14f, DefaultCoordSize = 11f, MinText = 8f, MaxText = 28f;
@@ -75,6 +108,8 @@ internal static class RadarSettingsStore
         false, // your corpse
         false, // lifestone
         false, // item on the ground
+        true,  // player killer
+        true,  // allegiance member
     });
 
     /// <summary>
@@ -96,6 +131,8 @@ internal static class RadarSettingsStore
         0xFFF2F2F2, // your corpse: near white
         0xFF99D1FF, // lifestone: light blue
         0xFFD9C78C, // item on the ground: pale tan
+        0xFFFF4DC4, // player killer: hot pink
+        0xFF4D7DFF, // allegiance member: royal blue, a square
     };
 
     /// <summary>Marker colour per <see cref="RadarKind"/> (ARGB); the user's picks, else the defaults.</summary>
@@ -120,6 +157,8 @@ internal static class RadarSettingsStore
             case RadarKind.Corpse:     return ref ShowCorpses;
             case RadarKind.OwnCorpse:  return ref ShowOwnCorpses;
             case RadarKind.Lifestone:  return ref ShowLifestones;
+            case RadarKind.Killer:     return ref ShowKillers;
+            case RadarKind.Ally:       return ref ShowAllies;
             default:                   return ref ShowGroundItems;
         }
     }
@@ -133,7 +172,12 @@ internal static class RadarSettingsStore
     /// <summary>The kind's colour (ARGB); white for a kind this engine doesn't know.</summary>
     public static uint KindColor(byte kind) => kind < KindColors.Length ? KindColors[kind] : 0xFFFFFFFF;
 
-    public static void ResetKindColors() => Array.Copy(DefaultKindColors, KindColors, KindColors.Length);
+    /// <summary>Every kind's colour, and the selection ring's, back to the defaults.</summary>
+    public static void ResetKindColors()
+    {
+        Array.Copy(DefaultKindColors, KindColors, KindColors.Length);
+        SelectedColor = DefaultSelectedColor;
+    }
 
     /// <summary>Every marker size, name box and text size back to its default (show boxes and colours stay).</summary>
     public static void ResetSizes()
@@ -187,12 +231,15 @@ internal static class RadarSettingsStore
                         case "showGoldRim":      ShowGoldRim             = val == "1"; break;
                         case "round":            RoundRadar              = val == "1"; break;
                         case "ctrlClickThrough": CtrlGatedClickThrough   = val == "1"; break;
+                        case "clickThroughWheel": ClickThroughWheelZoom  = val == "1"; break;
                         case "showMonsters":     ShowMonsters            = val == "1"; break;
                         case "showNpcs":     ShowNpcs         = val == "1"; break;
                         case "showPortals":  ShowPortals      = val == "1"; break;
                         case "showDoors":    ShowDoors        = val == "1"; break;
                         case "showPlayers":     ShowPlayers     = val == "1"; break;
                         case "showFellows":     ShowFellows     = val == "1"; break;
+                        case "showKillers":     ShowKillers     = val == "1"; break;
+                        case "showAllies":      ShowAllies      = val == "1"; break;
                         case "showPets":        ShowPets        = val == "1"; break;
                         case "showVendors":     ShowVendors     = val == "1"; break;
                         case "showCorpses":     ShowCorpses     = val == "1"; break;
@@ -200,7 +247,19 @@ internal static class RadarSettingsStore
                         case "showLifestones":  ShowLifestones  = val == "1"; break;
                         case "showGroundItems": ShowGroundItems = val == "1"; break;
                         case "clickSelect":  ClickToSelect    = val == "1"; break;
+                        case "selectHighlight": HighlightSelected = val == "1"; break;
+                        case "selectLabel":     ShowSelectedLabel = val == "1"; break;
+                        case "selectedColor":
+                            if (uint.TryParse(val, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint sc))
+                                SelectedColor = sc;
+                            break;
                         case "worldMap":     ShowWorldMap     = val == "1"; break;
+                        case "monsterRangeRing": ShowMonsterRangeRing = val == "1"; break;
+                        case "ringRangeRing":    ShowRingRangeRing    = val == "1"; break;
+                        case "monsterNamesUpTo":
+                            if (int.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out int mn))
+                                MonsterNamesUpTo = Math.Clamp(mn, 0, MaxMonsterNamesUpTo);
+                            break;
                         case "worldMapOpacity":
                             if (float.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out float wo) && float.IsFinite(wo))
                                 WorldMapOpacity = Math.Clamp(wo, 0.1f, 1.0f);
@@ -249,12 +308,15 @@ internal static class RadarSettingsStore
                 sw.WriteLine($"showGoldRim={(ShowGoldRim ? "1" : "0")}");
                 sw.WriteLine($"round={(RoundRadar ? "1" : "0")}");
                 sw.WriteLine($"ctrlClickThrough={(CtrlGatedClickThrough ? "1" : "0")}");
+                sw.WriteLine($"clickThroughWheel={(ClickThroughWheelZoom ? "1" : "0")}");
                 sw.WriteLine($"showMonsters={(ShowMonsters ? "1" : "0")}");
                 sw.WriteLine($"showNpcs={(ShowNpcs ? "1" : "0")}");
                 sw.WriteLine($"showPortals={(ShowPortals ? "1" : "0")}");
                 sw.WriteLine($"showDoors={(ShowDoors ? "1" : "0")}");
                 sw.WriteLine($"showPlayers={(ShowPlayers ? "1" : "0")}");
                 sw.WriteLine($"showFellows={(ShowFellows ? "1" : "0")}");
+                sw.WriteLine($"showKillers={(ShowKillers ? "1" : "0")}");
+                sw.WriteLine($"showAllies={(ShowAllies ? "1" : "0")}");
                 sw.WriteLine($"showPets={(ShowPets ? "1" : "0")}");
                 sw.WriteLine($"showVendors={(ShowVendors ? "1" : "0")}");
                 sw.WriteLine($"showCorpses={(ShowCorpses ? "1" : "0")}");
@@ -262,8 +324,16 @@ internal static class RadarSettingsStore
                 sw.WriteLine($"showLifestones={(ShowLifestones ? "1" : "0")}");
                 sw.WriteLine($"showGroundItems={(ShowGroundItems ? "1" : "0")}");
                 sw.WriteLine($"clickSelect={(ClickToSelect ? "1" : "0")}");
+                sw.WriteLine($"selectHighlight={(HighlightSelected ? "1" : "0")}");
+                sw.WriteLine($"selectLabel={(ShowSelectedLabel ? "1" : "0")}");
+                // Like the kind colours: only when it differs from the default.
+                if (SelectedColor != DefaultSelectedColor)
+                    sw.WriteLine(FormattableString.Invariant($"selectedColor={SelectedColor:X8}"));
                 sw.WriteLine($"worldMap={(ShowWorldMap ? "1" : "0")}");
                 sw.WriteLine(FormattableString.Invariant($"worldMapOpacity={WorldMapOpacity:0.##}"));
+                sw.WriteLine($"monsterRangeRing={(ShowMonsterRangeRing ? "1" : "0")}");
+                sw.WriteLine($"ringRangeRing={(ShowRingRangeRing ? "1" : "0")}");
+                sw.WriteLine($"monsterNamesUpTo={MonsterNamesUpTo.ToString(CultureInfo.InvariantCulture)}");
                 sw.WriteLine(FormattableString.Invariant($"compassSize={CompassSize:0.##}"));
                 sw.WriteLine(FormattableString.Invariant($"coordSize={CoordSize:0.##}"));
                 var styleLines = new System.Collections.Generic.List<string>();

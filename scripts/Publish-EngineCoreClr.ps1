@@ -111,7 +111,14 @@ if (-not $EngineOnly) {
     $dotnet = Join-Path $Target "dotnet"
     if (-not (Test-Path "$dotnet\coreclr.dll")) {
         $pack = Join-Path $env:USERPROFILE ".nuget\packages\microsoft.netcore.app.runtime.win-x86"
-        $ver = (Get-ChildItem $pack | Where-Object Name -like "10.*" | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1).Name
+        # The version the patched CoreCLR (runtime-patches\coreclr-<ver>-x86, below) was built for, when that pack
+        # is in the cache: a newer pack restored by another build (2026-12-01: 10.0.15 beside 10.0.12) would
+        # otherwise be taken, and the patch refuses to go over a runtime it wasn't built for. Else the newest 10.x.
+        $packs = @(Get-ChildItem $pack | Where-Object Name -like "10.*")
+        $patched = Get-ChildItem (Join-Path $repo "runtime-patches") -Directory -Filter "coreclr-10.*-x86" -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^coreclr-(10\.\d+\.\d+)-x86$' } | ForEach-Object { $Matches[1] } | Select-Object -First 1
+        $ver = if ($patched -and ($packs.Name -contains $patched)) { $patched }
+               else { ($packs | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1).Name }
         if (-not $ver) { throw "microsoft.netcore.app.runtime.win-x86 10.x not in the NuGet cache (restore any win-x86 self-contained project once)" }
         $rt = "$pack\$ver\runtimes\win-x86"
         New-Item -ItemType Directory -Force -Path $dotnet | Out-Null
@@ -139,6 +146,34 @@ if (-not $EngineOnly) {
             Write-Host "Put createdump.exe and the DAC back into $dotnet (CoreCLR crash dumps)."
         }
         else { Write-Warning "createdump.exe is missing from $dotnet and no runtime pack matches coreclr $have; a CoreCLR crash will leave no dump." }
+    }
+
+    # Patched CoreCLR (2026-10-23, runtime-patches\coreclr-10.0.12-x86\README.md): the hot-reload
+    # statics crash, dotnet/runtime #135441. Its coreclr.dll, DAC and DBI go over the runtime pack's;
+    # the official CoreLib and JIT stay. Refused for a runtime of another version: a coreclr has to
+    # match its CoreLib. In use by a running client: moved aside, as the loader and shim are.
+    $patch = Join-Path $repo "runtime-patches\coreclr-10.0.12-x86"
+    if (Test-Path "$patch\coreclr.dll") {
+        $lib = (Get-Item "$dotnet\System.Private.CoreLib.dll").VersionInfo
+        $pv = (Get-Item "$patch\coreclr.dll").VersionInfo
+        if ($lib.FileMajorPart -ne $pv.FileMajorPart -or $lib.FileMinorPart -ne $pv.FileMinorPart -or $lib.FileBuildPart -ne $pv.FileBuildPart) {
+            throw "runtime-patches\coreclr-10.0.12-x86 was built for runtime $($pv.FileMajorPart).$($pv.FileMinorPart).$($pv.FileBuildPart), but $dotnet has CoreLib $($lib.FileMajorPart).$($lib.FileMinorPart).$($lib.FileBuildPart): rebuild the patch for it or remove the folder (see its README)."
+        }
+        $dacName = "mscordaccore_x86_x86_{0}.{1}.{2}.{3}.dll" -f $pv.FileMajorPart, $pv.FileMinorPart, $pv.FileBuildPart, $pv.FilePrivatePart
+        $copied = 0
+        foreach ($pair in @(@('coreclr.dll', 'coreclr.dll'), @('mscordaccore.dll', 'mscordaccore.dll'), @('mscordbi.dll', 'mscordbi.dll'), @('mscordaccore.dll', $dacName))) {
+            $src = Join-Path $patch $pair[0]
+            $dest = Join-Path $dotnet $pair[1]
+            if ((Test-Path $dest) -and (Get-FileHash $dest).Hash -eq (Get-FileHash $src).Hash) { continue }
+            try { Copy-Item $src $dest -Force -ErrorAction Stop }
+            catch {
+                Rename-Item $dest ("{0}.old-{1:yyyyMMddHHmmss}" -f $pair[1], (Get-Date)) -ErrorAction Stop
+                Copy-Item $src $dest -Force -ErrorAction Stop
+                Write-Host "$($pair[1]) was in use: moved the old one aside; new launches get the patched one."
+            }
+            $copied++
+        }
+        if ($copied -gt 0) { Write-Host "Patched CoreCLR $($pv.FileVersion) -> $dotnet ($copied file(s); runtime-patches\coreclr-10.0.12-x86)" }
     }
 }
 

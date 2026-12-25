@@ -22,6 +22,8 @@ internal static class Program
         StepMaxPerRow();
         PickerIndexes();
         ParseAndFormat();
+        VerticalLayout();
+        OpenState();
         Console.WriteLine();
         Console.WriteLine(_fails == 0 ? $"PASS ({_asserts} checks)" : $"FAIL ({_fails} of {_asserts} checks failed)");
         return _fails == 0 ? 0 : 1;
@@ -110,5 +112,79 @@ internal static class Program
         Check(!BarLayout.TryParse("2", out r, out m) && r == 1 && m == 0, "one value: defaults");
         Check(!BarLayout.TryParse("two,8", out r, out m) && r == 1 && m == 0, "not a number: defaults");
         Check(!BarLayout.TryParse("2,8,1", out r, out m) && r == 1 && m == 0, "three values: defaults");
+    }
+
+    private static void VerticalLayout()
+    {
+        Console.WriteLine("VerticalLayout");
+        // Horizontal fills a row left to right, then the next row down; vertical fills a column top to bottom, then the next column right.
+        Eq(BarLayout.Cell(0, 4, false), (0, 0), "horizontal: first icon");
+        Eq(BarLayout.Cell(3, 4, false), (3, 0), "horizontal: last of row 1");
+        Eq(BarLayout.Cell(4, 4, false), (0, 1), "horizontal: a new row starts under the first icon");
+        Eq(BarLayout.Cell(0, 4, true), (0, 0), "vertical: first icon");
+        Eq(BarLayout.Cell(3, 4, true), (0, 3), "vertical: last of column 1");
+        Eq(BarLayout.Cell(4, 4, true), (1, 0), "vertical: a new column starts at the top");
+        Eq(BarLayout.Cell(9, 4, true), (2, 1), "vertical: third column, second icon");
+        Eq(BarLayout.Cell(5, 0, true), (5, 0), "perRow 0 reads as 1 (a column a icon)");
+        Eq(BarLayout.Cell(-3, 4, true), (0, 0), "a negative index reads as 0");
+        // The same per-line count and line count serve both shapes.
+        Eq(BarLayout.PerRow(12, 2, 0), 6, "12 icons, 2 lines: 6 each (rows or columns)");
+        Eq(BarLayout.RowCount(12, 5), 3, "12 icons, 5 a line: 3 lines (rows or columns)");
+        Eq(BarLayout.LinesLabel(false), "Rows", "horizontal label");
+        Eq(BarLayout.LinesLabel(true), "Columns", "vertical label");
+        Eq(BarLayout.PerLineLabel(false), "Icons per row", "horizontal per-line label");
+        Eq(BarLayout.PerLineLabel(true), "Icons per column", "vertical per-line label");
+
+        // The barlayout= row: a third field "v" only while vertical; older rows read as horizontal.
+        Eq(BarLayout.Format(2, 8), "2,8", "horizontal row has no third field");
+        Eq(BarLayout.Format(2, 8, true), "2,8,v", "vertical row ends in v");
+        Eq(BarLayout.Format(1, 0, true), "1,0,v", "a vertical default-sized bar still writes the row");
+        Check(BarLayout.TryParse("2,8,v", out int r, out int m, out bool v) && r == 2 && m == 8 && v, "reads 2,8,v");
+        Check(BarLayout.TryParse(" 3 , 0 , V ", out r, out m, out v) && r == 3 && m == 0 && v, "spaces and capital V");
+        Check(BarLayout.TryParse("2,8", out r, out m, out v) && r == 2 && m == 8 && !v, "an old two-field row is horizontal");
+        Check(BarLayout.TryParse(BarLayout.Format(6, 30, true), out r, out m, out v) && r == 6 && m == 30 && v, "round trip");
+        Check(!BarLayout.TryParse("2,8,x", out r, out m, out v) && r == 1 && m == 0 && !v, "an unknown third field: defaults, horizontal");
+        Check(!BarLayout.TryParse("2,8,v,1", out r, out m, out v) && !v, "four fields: defaults");
+        Check(!BarLayout.TryParse(null, out r, out m, out v) && !v, "no row: horizontal");
+        Check(BarLayout.TryParse("9,99,v", out r, out m, out v) && r == 6 && m == 30 && v, "vertical values clamp too");
+    }
+
+    private static void OpenState()
+    {
+        Console.WriteLine("OpenState");
+        // What ImGuiPanelHost would say: these panels open (case-insensitive, like its set).
+        // A popped-out panel is in the set too (pop out never closes it).
+        var openSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Chat", "Mini Remote", "script:rynthsort", "Guardian" };
+        Func<string, bool> isOpen = openSet.Contains;
+
+        // Which window a one-window button stands for.
+        Eq(BarOpenState.KeyFor("Chat", null), "Chat", "an engine panel: its title");
+        Eq(BarOpenState.KeyFor("Mini Remote", ""), "Mini Remote", "an empty panel key reads as none");
+        Eq(BarOpenState.KeyFor("RynthSort", "script:rynthsort"), "script:rynthsort", "a script window: its panel key, not its title");
+
+        // One-window buttons.
+        Check(BarOpenState.IsOpen(BarOpenState.KeyFor("Chat", null), isOpen), "an open panel's button is lit");
+        Check(BarOpenState.IsOpen(BarOpenState.KeyFor("Mini Remote", null), isOpen), "the remote open: its button is lit");
+        Check(!BarOpenState.IsOpen(BarOpenState.KeyFor("Radar", null), isOpen), "a closed panel's button is not");
+        Check(BarOpenState.IsOpen(BarOpenState.KeyFor("RynthSort", "script:rynthsort"), isOpen), "an open script window's button is lit");
+        Check(!BarOpenState.IsOpen(BarOpenState.KeyFor("Oracle", "script:oracle"), isOpen), "a closed script window's button is not");
+        Check(!BarOpenState.IsOpen("", isOpen), "an empty key is never open");
+        Check(BarOpenState.IsOpen("chat", isOpen), "the open check's case rules apply (the host's set ignores case)");
+
+        // Menu buttons: lit while any window they list is open.
+        Check(BarOpenState.AnyOpen(new[] { "Bounties", "Guardian" }, isOpen), "ILT: Guardian open lights the ILT button");
+        Check(!BarOpenState.AnyOpen(new[] { "Bounties" }, isOpen), "ILT: only Bounties, closed");
+        Check(BarOpenState.AnyOpen(new[] { "script:lua/a", "script:rynthsort" }, isOpen), "Scripts: one window open is enough");
+        Check(!BarOpenState.AnyOpen(new[] { "script:lua/a", "script:lua/b" }, isOpen), "Scripts: none open");
+        Check(!BarOpenState.AnyOpen(Array.Empty<string>(), isOpen), "a menu with nothing listed is not lit");
+
+        // The open check is asked once a key, and the search stops at the first open one.
+        int asked = 0;
+        Func<string, bool> counting = k => { asked++; return openSet.Contains(k); };
+        BarOpenState.AnyOpen(new[] { "Guardian", "Bounties", "Radar" }, counting);
+        Eq(asked, 1, "stops at the first open window");
+        asked = 0;
+        BarOpenState.AnyOpen(new[] { "Radar", "", "Bounties" }, counting);
+        Eq(asked, 2, "every key asked once when none is open; an empty key not at all");
     }
 }

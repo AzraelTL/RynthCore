@@ -98,7 +98,7 @@ internal sealed partial class InventoryFace
     /// </summary>
     private void DropOnSelection(DropKind kind, uint targetId, string targetName, InventoryItem? item, int slot = -1)
     {
-        if (IsGroup(item) && kind is DropKind.Drop or DropKind.Give or DropKind.Pack)
+        if (IsGroup(item) && kind is DropKind.Drop or DropKind.Give or DropKind.Pack or DropKind.Chest)
         {
             GroupAction(kind, targetId, targetName);
             return;
@@ -109,7 +109,7 @@ internal sealed partial class InventoryFace
     /// <summary>Builds the group's requests; Drop and Give ask first, Move starts at once.</summary>
     private void GroupAction(DropKind kind, uint targetId, string targetName)
     {
-        InventoryView view = InventoryModel.Current;
+        InventoryView view = CurrentView;
         InventoryActionKind action = kind switch
         {
             DropKind.Drop => InventoryActionKind.Drop,
@@ -130,7 +130,7 @@ internal sealed partial class InventoryFace
                 // Already there (or the pack itself): skipped quietly, like a single item's drop.
                 if (it.Id == targetId || it.Container == targetId) continue;
                 // Foci and packs go only in the main pack (a side pack has no pack slots).
-                if ((it.RequiresPackSlot || it.IsPack) && targetId != view.PlayerId) { cant++; continue; }
+                if ((it.RequiresPackSlot || it.IsPack) && !IsMainPack(targetId)) { cant++; continue; }
             }
             list.Add(new InventoryRequest
             {
@@ -223,6 +223,7 @@ internal sealed partial class InventoryFace
         bool open = ImGuiNET.ImGui.BeginPopup("##inv_batch_confirm");
         ImGuiNET.ImGui.PopStyleVar();
         if (!open) { PopMenuStyle(); return; }
+        ScaleMenu();
         try
         {
             ImGuiNET.ImGui.PushStyleColor(ImGuiCol.Text, Amber);
@@ -295,9 +296,20 @@ internal sealed partial class InventoryFace
             GroupAction(DropKind.Give, target.Id, target.Name);
         if (ImGuiNET.ImGui.BeginMenu(_menuMove, idle))
         {
+            ScaleMenu();
             foreach (InventoryPack p in view.Packs)
+            {
+                ImGuiNET.ImGui.PushID(unchecked((int)p.Id));   // packs share names: ImGui's IDs come from the label
                 if (ImGuiNET.ImGui.MenuItem(p.Name, p.FillText, false, true))
                     GroupAction(DropKind.Pack, p.Id, p.Name);
+                ImGuiNET.ImGui.PopID();
+            }
+            if (view.OpenChest is InventoryPack chest)
+            {
+                ImGuiNET.ImGui.Separator();
+                if (ImGuiNET.ImGui.MenuItem(chest.Name + "##inv_chest", "open"))
+                    GroupAction(DropKind.Chest, chest.Id, chest.Name);
+            }
             ImGuiNET.ImGui.EndMenu();
         }
         ImGuiNET.ImGui.Separator();

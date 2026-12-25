@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using RynthCore.App;
 using RynthCore.Engine.Plugins;
 using static RynthCore.Engine.UI.AcWindowChromePolicy;
 
@@ -58,11 +59,23 @@ namespace EngineSettingsTests
                 Run(nameof(MaxHotReloadsReadAndKept), MaxHotReloadsReadAndKept);
                 Run(nameof(CloseOnServerDisconnectDefaultOnAndSaved), CloseOnServerDisconnectDefaultOnAndSaved);
                 Run(nameof(TransitionGateDefaultOnAndSaved), TransitionGateDefaultOnAndSaved);
+                Run(nameof(WebPanelDefaultOnAndSaved), WebPanelDefaultOnAndSaved);
                 Run(nameof(HoldReloadInWorldOptInAndSaved), HoldReloadInWorldOptInAndSaved);
                 Run(nameof(IltServerNamesEdit), IltServerNamesEdit);
                 Run(nameof(DisplaySettingsDefaultsAndSaved), DisplaySettingsDefaultsAndSaved);
+                Run(nameof(PanelLayoutPerCharacterDefaultOnAndSaved), PanelLayoutPerCharacterDefaultOnAndSaved);
+                Run(nameof(PopOutReturnsToLastSpotDefaultOnAndSaved), PopOutReturnsToLastSpotDefaultOnAndSaved);
                 Run(nameof(BorderlessDecisions), BorderlessDecisions);
                 Run(nameof(PlacementDecisions), PlacementDecisions);
+                Run(nameof(PlacementRestoreIsPositionOnly), PlacementRestoreIsPositionOnly);
+                Run(nameof(PlacementSaveNeedsAStableInWorldRect), PlacementSaveNeedsAStableInWorldRect);
+                Run(nameof(AcWindowChromeNeverResizes), AcWindowChromeNeverResizes);
+                Run(nameof(PlacementSizeIsAcsResolution), PlacementSizeIsAcsResolution);
+                Run(nameof(PlacementFitWithNothingSaved), PlacementFitWithNothingSaved);
+                Run(nameof(BorderlessFullScreenFillsMonitor), BorderlessFullScreenFillsMonitor);
+                Run(nameof(SavedSizeIgnoredLine), SavedSizeIgnoredLine);
+                Run(nameof(DisplayChangePutsWindowBack), DisplayChangePutsWindowBack);
+                Run(nameof(DisplayChangeBurstIsDebounced), DisplayChangeBurstIsDebounced);
                 Run(nameof(PlacementFilesArePerClient), PlacementFilesArePerClient);
                 Run(nameof(PlacementFileRoundTrips), PlacementFileRoundTrips);
             }
@@ -117,15 +130,25 @@ namespace EngineSettingsTests
                     case "dcclose-on": EngineSettings.CloseOnServerDisconnect = true; break;
                     case "tgate-off": EngineSettings.TransitionGate = false; break;
                     case "tgate-on": EngineSettings.TransitionGate = true; break;
+                    case "webpanel-off": EngineSettings.WebPanel = false; break;
+                    case "webpanel-on": EngineSettings.WebPanel = true; break;
                     case "borderless-on": EngineSettings.BorderlessWindowed = true; break;
                     case "borderless-off": EngineSettings.BorderlessWindowed = false; break;
                     case "layout-on": EngineSettings.RememberWindowLayout = true; break;
                     case "layout-off": EngineSettings.RememberWindowLayout = false; break;
+                    case "charlayout-on": EngineSettings.PanelLayoutPerCharacter = true; break;
+                    case "charlayout-off": EngineSettings.PanelLayoutPerCharacter = false; break;
+                    case "popspot-on": EngineSettings.PopOutReturnsToLastSpot = true; break;
+                    case "popspot-off": EngineSettings.PopOutReturnsToLastSpot = false; break;
                     case "acpos-on": EngineSettings.RememberAcWindowPosition = true; break;
                     case "acpos-off": EngineSettings.RememberAcWindowPosition = false; break;
                     case "hold-on": EngineSettings.HoldReloadInWorld = true; break;
                     case "hold-off": EngineSettings.HoldReloadInWorld = false; break;
                     case "hold-minutes": EngineSettings.HoldReloadInWorldMaxMinutes = int.Parse(args[1]); break;
+                    case "uicost-on": EngineSettings.UiCostLog = true; break;
+                    case "uicost-off": EngineSettings.UiCostLog = false; break;
+                    case "uicost-ms": EngineSettings.UiCostThresholdMs = int.Parse(args[1]); break;
+                    case "textsize": EngineSettings.InterfaceTextSize = int.Parse(args[1]); break;
                     case "autoid":
                         if (!RynthCore.Engine.Compatibility.AutoIdPolicy.TryParseMode(args[1], out var aim)) throw new ArgumentException(args[1]);
                         EngineSettings.AutoIdMode = aim;
@@ -142,8 +165,11 @@ namespace EngineSettingsTests
                         Console.WriteLine("MaxHotReloads=" + EngineSettings.MaxHotReloads);
                         Console.WriteLine("CloseOnServerDisconnect=" + EngineSettings.CloseOnServerDisconnect);
                         Console.WriteLine("TransitionGate=" + EngineSettings.TransitionGate);
+                        Console.WriteLine("WebPanel=" + EngineSettings.WebPanel);
                         Console.WriteLine("BorderlessWindowed=" + EngineSettings.BorderlessWindowed);
                         Console.WriteLine("RememberWindowLayout=" + EngineSettings.RememberWindowLayout);
+                        Console.WriteLine("PanelLayoutPerCharacter=" + EngineSettings.PanelLayoutPerCharacter);
+                        Console.WriteLine("PopOutReturnsToLastSpot=" + EngineSettings.PopOutReturnsToLastSpot);
                         Console.WriteLine("RememberAcWindowPosition=" + EngineSettings.RememberAcWindowPosition);
                         Console.WriteLine("HoldReloadInWorld=" + EngineSettings.HoldReloadInWorld);
                         Console.WriteLine("HoldReloadInWorldMaxMinutes=" + EngineSettings.HoldReloadInWorldMaxMinutes);
@@ -399,12 +425,19 @@ namespace EngineSettingsTests
                 (new[] { "insertrel-on" },               "InsertReleasesUi",            "true"),
                 (new[] { "borderless-on" },              "BorderlessWindowed",          "true"),
                 (new[] { "layout-off" },                 "RememberWindowLayout",        "false"),
+                (new[] { "charlayout-off" },             "PanelLayoutPerCharacter",     "false"),
+                (new[] { "popspot-off" },                "PopOutReturnsToLastSpot",     "false"),
                 (new[] { "acpos-on" },                   "RememberAcWindowPosition",    "true"),
                 (new[] { "hold-on" },                    "HoldReloadInWorld",           "true"),
                 (new[] { "hold-minutes", "90" },         "HoldReloadInWorldMaxMinutes", "90"),
+                (new[] { "uicost-off" },                 "UiCostLog",                   "false"),
+                (new[] { "uicost-ms", "120" },           "UiCostThresholdMs",           "120"),
+                (new[] { "textsize", "150" },            "InterfaceTextSize",           "150"),
+                (new[] { "textsize", "80" },             "InterfaceTextSize",           "75"),    // between steps: the nearest one
                 (new[] { "ilt-add", "Frosthaven" },      "IltServerNames",              null),
                 (new[] { "autoid", "all" },              "AutoIdMode",                  "\"All\""),
                 (new[] { "tgate-off" },                  "TransitionGate",              "false"),
+                (new[] { "webpanel-off" },               "WebPanel",                    "false"),
                 (new[] { "add-plugin", plugin },         "PluginPaths",                 null),
                 (new[] { "remove-plugin", "0" },         "PluginPaths",                 null),
             };
@@ -612,6 +645,36 @@ namespace EngineSettingsTests
             }
         }
 
+        // engine.json WebPanel (2026-11-07, the v94 web panel kill switch): default on, only a hand-set false is
+        // written, other saves keep it, a value that is not a boolean is ignored.
+        private static void WebPanelDefaultOnAndSaved()
+        {
+            string dir = NewDir("webpanel");
+            string path = Path.Combine(dir, "engine.json");
+
+            File.WriteAllText(path, LauncherFile);
+            Eq(DumpValue(RunChild(path, "dump").Out, "WebPanel"), "True", "missing: on");
+            Eq(RunChild(path, "hook-off", "StartTooltip").Exit, 0, "save with the default");
+            Check(!ReadJson(path).TryGetProperty("WebPanel", out _), "the default isn't written to the file");
+
+            var (exit, output) = RunChild(path, "webpanel-off");
+            Eq(exit, 0, "turn off (" + output.Trim() + ")");
+            Eq(ReadJson(path).GetProperty("WebPanel").GetRawText(), "false", "off is saved");
+            Check(ReadJson(path).TryGetProperty("LauncherWindow", out _), "launcher keys kept");
+            Eq(DumpValue(RunChild(path, "dump").Out, "WebPanel"), "False", "off read back at the next start");
+            Eq(RunChild(path, "hook-off", "CheckTooltip").Exit, 0, "another save");
+            Eq(ReadJson(path).GetProperty("WebPanel").GetRawText(), "false", "off survives other saves");
+
+            Eq(RunChild(path, "webpanel-on").Exit, 0, "turn on");
+            Check(!ReadJson(path).TryGetProperty("WebPanel", out _), "on again: dropped from the file");
+
+            foreach (string bad in new[] { "\"no\"", "0", "null" })
+            {
+                File.WriteAllText(path, LauncherFile.Replace("\"LoggingLevel\"", $"\"WebPanel\": {bad}, \"LoggingLevel\""));
+                Eq(DumpValue(RunChild(path, "dump").Out, "WebPanel"), "True", $"{bad}: ignored, on");
+            }
+        }
+
         // Settings > Display (2026-10-18): BorderlessWindowed off and RememberAcWindowPosition off by default,
         // RememberWindowLayout on (panels have always been remembered). Only the non-default is written;
         // other saves keep it; a value that is not a boolean is ignored.
@@ -663,6 +726,61 @@ namespace EngineSettingsTests
                     Eq(DumpValue(d, "RememberWindowLayout"), "True", $"{key}={bad}: layout stays on");
                     Eq(DumpValue(d, "RememberAcWindowPosition"), "False", $"{key}={bad}: position stays off");
                 }
+        }
+
+        // Settings > Display "Panel Layout Per Character" (UI/PanelLayout, 2026-10-30): on by default and
+        // not written while on; off is saved and read back (every client then shares the default layout,
+        // as before); a value that is not a boolean reads as on.
+        private static void PanelLayoutPerCharacterDefaultOnAndSaved()
+        {
+            string dir = NewDir("charlayout");
+            string path = Path.Combine(dir, "engine.json");
+            File.WriteAllText(path, LauncherFile);
+            Eq(DumpValue(RunChild(path, "dump").Out, "PanelLayoutPerCharacter"), "True", "on by default");
+            Eq(RunChild(path, "hook-off", "StartTooltip").Exit, 0, "a save with the default");
+            Check(!ReadJson(path).TryGetProperty("PanelLayoutPerCharacter", out _), "the default isn't written to the file");
+
+            Eq(RunChild(path, "charlayout-off").Exit, 0, "switched off");
+            Eq(ReadJson(path).GetProperty("PanelLayoutPerCharacter").GetRawText(), "false", "off is saved");
+            Check(ReadJson(path).TryGetProperty("LauncherWindow", out _), "launcher keys kept");
+            Eq(DumpValue(RunChild(path, "dump").Out, "PanelLayoutPerCharacter"), "False", "off read back at the next start");
+            Eq(RunChild(path, "hook-off", "CheckTooltip").Exit, 0, "another save");
+            Eq(ReadJson(path).GetProperty("PanelLayoutPerCharacter").GetRawText(), "false", "off survives other saves");
+            Eq(RunChild(path, "charlayout-on").Exit, 0, "back on");
+            Check(!ReadJson(path).TryGetProperty("PanelLayoutPerCharacter", out _), "back at the default: dropped from the file");
+
+            foreach (string bad in new[] { "\"no\"", "0", "null" })
+            {
+                File.WriteAllText(path, LauncherFile.Replace("\"LoggingLevel\"", $"\"PanelLayoutPerCharacter\": {bad}, \"LoggingLevel\""));
+                Eq(DumpValue(RunChild(path, "dump").Out, "PanelLayoutPerCharacter"), "True", $"PanelLayoutPerCharacter={bad}: stays on");
+            }
+        }
+
+        // Settings > Interface > Window Layout "Pop-outs Return to Their Last Spot" (UI/PopOutPlacement):
+        // on by default and not written while on; off is saved and read back; a non-boolean reads as on.
+        private static void PopOutReturnsToLastSpotDefaultOnAndSaved()
+        {
+            string dir = NewDir("popspot");
+            string path = Path.Combine(dir, "engine.json");
+            File.WriteAllText(path, LauncherFile);
+            Eq(DumpValue(RunChild(path, "dump").Out, "PopOutReturnsToLastSpot"), "True", "on by default");
+            Eq(RunChild(path, "hook-off", "StartTooltip").Exit, 0, "a save with the default");
+            Check(!ReadJson(path).TryGetProperty("PopOutReturnsToLastSpot", out _), "the default isn't written to the file");
+
+            Eq(RunChild(path, "popspot-off").Exit, 0, "switched off");
+            Eq(ReadJson(path).GetProperty("PopOutReturnsToLastSpot").GetRawText(), "false", "off is saved");
+            Check(ReadJson(path).TryGetProperty("LauncherWindow", out _), "launcher keys kept");
+            Eq(DumpValue(RunChild(path, "dump").Out, "PopOutReturnsToLastSpot"), "False", "off read back at the next start");
+            Eq(RunChild(path, "hook-off", "CheckTooltip").Exit, 0, "another save");
+            Eq(ReadJson(path).GetProperty("PopOutReturnsToLastSpot").GetRawText(), "false", "off survives other saves");
+            Eq(RunChild(path, "popspot-on").Exit, 0, "back on");
+            Check(!ReadJson(path).TryGetProperty("PopOutReturnsToLastSpot", out _), "back at the default: dropped from the file");
+
+            foreach (string bad in new[] { "\"no\"", "0", "null" })
+            {
+                File.WriteAllText(path, LauncherFile.Replace("\"LoggingLevel\"", $"\"PopOutReturnsToLastSpot\": {bad}, \"LoggingLevel\""));
+                Eq(DumpValue(RunChild(path, "dump").Out, "PopOutReturnsToLastSpot"), "True", $"PopOutReturnsToLastSpot={bad}: stays on");
+            }
         }
 
         // ── AcWindowChromePolicy: borderless windowed ───────────────────────
@@ -736,13 +854,490 @@ namespace EngineSettingsTests
             Eq(EvaluatePlacement(true, false, new Rect(0, 0, 800, MinHeight - 1), one), PlacementVerdict.TooSmall, "shorter than the minimum");
             Eq(EvaluatePlacement(true, false, new Rect(0, 0, MinWidth, MinHeight), one), PlacementVerdict.Ok, "exactly the minimum is fine");
             Eq(EvaluatePlacement(true, false, new Rect(0, 0, MaxExtent + 1, 600), one), PlacementVerdict.TooLarge, "absurdly wide");
+        }
 
-            // Writes only when changed.
-            var r = new Rect(10, 20, 810, 620);
-            Check(ShouldWritePlacement(PlacementVerdict.Ok, r, null), "first rect is written");
-            Check(!ShouldWritePlacement(PlacementVerdict.Ok, r, r), "unchanged rect: no write");
-            Check(ShouldWritePlacement(PlacementVerdict.Ok, r with { Right = 900 }, r), "changed rect: written");
-            Check(!ShouldWritePlacement(PlacementVerdict.OffScreen, r, null), "a refused rect is never written");
+        // ── AcWindowChromePolicy: restore and save (2026-11-15, R-20261115-160655-1201) ──
+        // The report: "restored AC window to (296,51) 806x635" in a 2560x1600 game; the saved rect was
+        // AC's logout / character-select window, and the restore put its size back.
+
+        private static readonly Rect[] Screen2560 = { new Rect(0, 0, 2560, 1560) };   // work area: 2560x1600 minus a 40 px taskbar
+        private static readonly Rect LogoutRect = new(296, 51, 296 + 806, 51 + 635);   // the report's saved rect (800x600 client)
+        private static readonly Rect InGame = new(10, 10, 10 + 1936, 10 + 1119);       // a 1920x1080 game window
+
+        private static TimeSpan S(double s) => TimeSpan.FromSeconds(s);
+
+        private static void PlacementRestoreIsPositionOnly()
+        {
+            // The report's profile: a position saved for the small window never lands on the full-size one,
+            // and no decision carries a size at all (the window is moved with SWP_NOSIZE).
+            for (int t = 0; t <= 120; t += 2)
+            {
+                var d = DecideRestore(LogoutRect, false, false, InGame, S(t), S(t), Screen2560);
+                Check(d.Action != AcWindowPlacementRule.RestoreAction.Move, $"report profile at {t} s: never moved");
+                if (t <= 60) Eq(d.Action, AcWindowPlacementRule.RestoreAction.Wait, $"report profile at {t} s: waits for AC to reach the saved size");
+                else Eq(d.Action, AcWindowPlacementRule.RestoreAction.Skip, $"report profile at {t} s: gives up, window left where AC put it");
+            }
+            var skip = DecideRestore(LogoutRect, false, false, InGame, S(61), S(61), Screen2560);
+            Check(skip.Why.Contains("806x635"), "the skip says which size the position was saved for: " + skip.Why);
+
+            // A position saved for this size: moved there once AC's size held for the settle time.
+            var home = new Rect(100, 80, 100 + 1936, 80 + 1119);
+            Eq(DecideRestore(home, false, false, InGame, S(2), S(2), Screen2560).Action, AcWindowPlacementRule.RestoreAction.Wait, "size held 2 s: still settling");
+            var move = DecideRestore(home, false, false, InGame, S(4), S(4), Screen2560);
+            Eq(move.Action, AcWindowPlacementRule.RestoreAction.Move, "size held 4 s at the saved size: moved");
+            Eq((move.X, move.Y, move.Clamped), (100, 80, false), "to the saved spot");
+            // Borders toggled since the save (a few px either way): still the same window.
+            var framed = new Rect(10, 10, 10 + 1920, 10 + 1080);
+            Eq(DecideRestore(home, false, false, framed, S(4), S(4), Screen2560).Action, AcWindowPlacementRule.RestoreAction.Move, "borderless on/off since the save: still moved");
+
+            // A saved spot half off the screen is pulled onto it at the window's real size.
+            var off = new Rect(2000, 900, 2000 + 1936, 900 + 1119);
+            var pulled = DecideRestore(off, false, false, InGame, S(4), S(4), Screen2560);
+            Eq(pulled.Action, AcWindowPlacementRule.RestoreAction.Move, "half off the screen: moved");
+            Eq((pulled.X, pulled.Y, pulled.Clamped), (2560 - 1936 + AcWindowPlacementRule.EdgeSlack, 1560 - 1119 + AcWindowPlacementRule.EdgeSlack, true), "pulled onto the work area");
+            // A monitor that is gone: onto the one that is left.
+            var gone = new Rect(-2000, 100, -2000 + 1936, 100 + 1119);
+            var back = DecideRestore(gone, false, false, InGame, S(4), S(4), Screen2560);
+            Eq((back.Action, back.X), (AcWindowPlacementRule.RestoreAction.Move, -AcWindowPlacementRule.EdgeSlack), "saved on a monitor that is gone: onto this one");
+
+            // Never touched: nothing saved, minimised / maximised, exclusive fullscreen.
+            Eq(DecideRestore(null, false, false, InGame, S(10), S(10), Screen2560).Action, AcWindowPlacementRule.RestoreAction.Skip, "nothing saved: nothing done");
+            Eq(DecideRestore(home, true, false, InGame, S(10), S(10), Screen2560).Action, AcWindowPlacementRule.RestoreAction.Skip, "minimised or maximised: left alone");
+            Eq(DecideRestore(home, false, true, InGame, S(10), S(10), Screen2560).Action, AcWindowPlacementRule.RestoreAction.Skip, "exclusive fullscreen: left alone");
+            // AC's startup parking spot: wait for the real window, then give up.
+            var parked = new Rect(-32000, -32000, -32000 + 160, -32000 + 28);
+            Eq(DecideRestore(home, false, false, parked, S(10), S(10), Screen2560).Action, AcWindowPlacementRule.RestoreAction.Wait, "parked off-screen: waits");
+            Eq(DecideRestore(home, false, false, parked, S(70), S(70), Screen2560).Action, AcWindowPlacementRule.RestoreAction.Skip, "never shown in 60 s: gives up");
+        }
+
+        /// <summary>Feeds one rect for <paramref name="seconds"/> at 2 s ticks; true if any tick saved.</summary>
+        private static bool Hold(bool inWorld, Rect rect, Rect? reference, ref AcWindowPlacementRule.Pending? pending,
+            ref DateTime now, int seconds, out AcWindowPlacementRule.SaveAction last)
+        {
+            bool saved = false;
+            last = AcWindowPlacementRule.SaveAction.None;
+            for (int t = 0; t < seconds; t += 2, now = now.AddSeconds(2))
+            {
+                last = DecideSave(inWorld, true, false, rect, reference, ref pending, now).Action;
+                if (last == AcWindowPlacementRule.SaveAction.Save) { saved = true; break; }
+            }
+            return saved;
+        }
+
+        private static void PlacementSaveNeedsAStableInWorldRect()
+        {
+            var t0 = new DateTime(2026, 11, 15, 10, 3, 18, DateTimeKind.Utc);
+            AcWindowPlacementRule.Pending? pending = null;
+
+            // Self-heal: the report's profile holds the logout rect; the real window is saved 30 s later.
+            DateTime now = t0;
+            Eq(DecideSave(true, true, false, InGame, LogoutRect, ref pending, now).Action, AcWindowPlacementRule.SaveAction.Waiting, "report profile, first look: waiting");
+            Eq(DecideSave(true, true, false, InGame, LogoutRect, ref pending, now.AddSeconds(29)).Action, AcWindowPlacementRule.SaveAction.Waiting, "29 s: still waiting");
+            Eq(DecideSave(true, true, false, InGame, LogoutRect, ref pending, now.AddSeconds(30)).Action, AcWindowPlacementRule.SaveAction.Save, "30 s: the real window replaces the logout rect");
+            Check(pending == null, "nothing pending after a save");
+
+            // The report's cause: a logout to character select used to save AC's 800x600 window. Out of the
+            // world it never is, for any time, and nothing is left pending.
+            now = t0;
+            Check(!Hold(false, LogoutRect, InGame, ref pending, ref now, 300, out _), "character select for 5 min: never saved");
+            Check(pending == null, "character select: nothing pending");
+            // ...and while the mode is not known yet (counted as the world), the login-shrink guard holds.
+            Check(!Hold(true, LogoutRect, InGame, ref pending, ref now, 300, out var shrink), "the logout window in an unknown mode: never saved");
+            Eq(shrink, AcWindowPlacementRule.SaveAction.LoginShrink, "...refused as the login shrink");
+
+            // Time at character select never counts toward the 30 s: a rect pending at logout starts over.
+            pending = null;
+            now = t0;
+            var moved = new Rect(400, 200, 400 + 1936, 400 + 1119);
+            Check(!Hold(true, moved, InGame, ref pending, ref now, 20, out _), "moved, 20 s in the world: not yet");
+            Check(!Hold(false, moved, InGame, ref pending, ref now, 60, out _), "then a minute at character select: not saved");
+            Check(!Hold(true, moved, InGame, ref pending, ref now, 28, out _), "back in the world at the same rect: the 30 s start again");
+            Eq(DecideSave(true, true, false, moved, InGame, ref pending, now.AddSeconds(2)).Action, AcWindowPlacementRule.SaveAction.Save, "...and it is saved after 30 s in the world");
+
+            // A shrink just before the client closes (the launcher's report: 1008x786, 6 s before the exit,
+            // just over half the area so the guard lets it through) never lasts the 30 s.
+            pending = null;
+            now = t0;
+            var closing = new Rect(296, 76, 296 + 1008, 76 + 786);
+            var game1608 = new Rect(0, 0, 1608, 936);
+            Check(!Hold(true, closing, game1608, ref pending, ref now, 6, out var closingLast), "a rect that lasts 6 s: never saved");
+            Eq(closingLast, AcWindowPlacementRule.SaveAction.Waiting, "...it was only waiting (not the login shrink)");
+
+            // Minimised, maximised or fullscreen: nothing saved, nothing pending.
+            pending = null;
+            Eq(DecideSave(true, false, false, moved, InGame, ref pending, t0).Action, AcWindowPlacementRule.SaveAction.None, "not saveable: nothing");
+            Check(pending == null, "not saveable: nothing pending");
+            // Back where it was: nothing to save.
+            Eq(DecideSave(true, true, false, InGame, InGame, ref pending, t0).Action, AcWindowPlacementRule.SaveAction.None, "the saved rect itself: nothing");
+
+            // Save Layout Now: no 30 s wait, but never at character select and never the login shrink.
+            pending = null;
+            Eq(DecideSave(true, true, true, moved, InGame, ref pending, t0).Action, AcWindowPlacementRule.SaveAction.Save, "Save Layout Now in the world: saved at once");
+            Eq(DecideSave(true, true, true, moved, null, ref pending, t0).Action, AcWindowPlacementRule.SaveAction.Save, "Save Layout Now with nothing saved yet: saved");
+            Eq(DecideSave(false, true, true, LogoutRect, InGame, ref pending, t0).Action, AcWindowPlacementRule.SaveAction.None, "Save Layout Now at character select: nothing");
+            Eq(DecideSave(true, true, true, LogoutRect, InGame, ref pending, t0).Action, AcWindowPlacementRule.SaveAction.LoginShrink, "Save Layout Now on the login-size window: refused");
+        }
+
+        // Source guard: no SetWindowPos on the AC window takes its size from a saved rect
+        // (R-20261115-160655-1201, and 2026-11-21: a saved 1940x1100 stretched a 1600x900 picture).
+        // A call either keeps AC's size (SwpNosize), sizes the window for AC's resolution (the restore
+        // plan's d.Width x d.Height, from the back buffer), or keeps the client area across a borderless
+        // style change (outerW x outerH, from the client rect).
+        private static void AcWindowChromeNeverResizes()
+        {
+            string source = File.ReadAllText(FindUp(Path.Combine("src", "RynthCore.Engine", "UI", "AcWindowChrome.cs")));
+            var calls = Regex.Matches(source, @"^\s*(?:=>\s*)?SetWindowPos\(hwnd,[^;]*;", RegexOptions.Multiline | RegexOptions.Singleline);
+            Check(calls.Count >= 4, $"found the SetWindowPos calls ({calls.Count})");
+            int sized = 0;
+            foreach (Match m in calls)
+            {
+                string call = Regex.Replace(m.Value.Trim(), @"\s+", " ");
+                bool keepsSize = call.Contains("SwpNosize");
+                bool forResolution = call.Contains("d.Width, d.Height");
+                bool keepsClient = call.Contains("outerW, outerH");
+                bool fillsMonitor = call.Contains("fill.Width, fill.Height");   // borderless full screen (2026-11-26)
+                if (!keepsSize) sized++;
+                Check(keepsSize || forResolution || keepsClient || fillsMonitor, "SetWindowPos keeps AC's size or sizes it for AC's resolution: " + call);
+                Check(!Regex.IsMatch(call, @"\b(saved|sv|from|_saved|_reference|rf)\b"), "SetWindowPos never uses a saved rect: " + call);
+            }
+            Eq(sized, 4, "four calls size the window (the restore for AC's resolution, the display change's, the borderless style change, borderless full screen)");
+            // The full screen rect is the monitor's, from BorderlessFill: never a saved rect.
+            Check(Regex.IsMatch(source, @"BorderlessFill(Needed)?\(outer, client, DrawSize\(\), monitor\)"), "the full screen rect comes from the monitor");
+            // The restore plan's size is AC's resolution plus the frame, never the saved size.
+            string policy = File.ReadAllText(FindUp(Path.Combine("src", "RynthCore.Engine", "UI", "AcWindowChromePolicy.cs")));
+            Check(policy.Contains("OuterForDrawSize(d, current, client)"), "the resize target comes from the back buffer's size");
+        }
+
+        // ── 2026-11-21: the window's size is AC's resolution ────────────────
+        // AC drew at 1600x900 (outer 1606x929 at 96 DPI); the saved rect was 1940x1100 (client 1934x1071).
+
+        private static readonly Size Draw1600 = new(1600, 900);
+        private static readonly Rect At1600 = new(200, 100, 200 + 1606, 100 + 929);        // AC's own window for 1600x900
+        private static readonly Size Client1600 = new(1600, 900);
+        private static readonly Rect Saved1940 = new(150, 60, 150 + 1940, 60 + 1100);      // the saved, stretched rect
+        private static readonly Rect Stretched1940 = new(150, 60, 150 + 1940, 60 + 1100);
+        private static readonly Size Client1934 = new(1934, 1071);
+
+        private static void PlacementSizeIsAcsResolution()
+        {
+            // The live case: AC came up at its own size; the saved size is ignored, the position applies.
+            var d = DecideRestore(Saved1940, false, false, At1600, Client1600, Draw1600, S(4), S(4), Screen2560);
+            Eq(d.Action, AcWindowPlacementRule.RestoreAction.Move, "saved 1940x1100, window at AC's 1600x900: moved");
+            Eq((d.X, d.Y, d.Resize), (150, 60, false), "to the saved spot, AC's size kept");
+            Eq(d.SavedSizeIgnored, "saved size 1940x1100 ignored: AC draws at 1600x900", "one plain line for the ignored size");
+
+            // A window that is stretched at the restore (an old build put the saved size back first): once it
+            // held for MismatchHold it is sized back to the resolution plus its frame (6x29 here).
+            Eq(DecideRestore(Saved1940, false, false, Stretched1940, Client1934, Draw1600, S(4), S(4), Screen2560).Action,
+                AcWindowPlacementRule.RestoreAction.Wait, "stretched, held 4 s: AC may still be resizing it");
+            var fix = DecideRestore(Saved1940, false, false, Stretched1940, Client1934, Draw1600, S(10), S(10), Screen2560);
+            Eq((fix.Action, fix.Resize, fix.Width, fix.Height), (AcWindowPlacementRule.RestoreAction.Move, true, 1606, 929),
+                "stretched for 10 s: moved and sized for AC's 1600x900");
+            Eq(fix.SavedSizeIgnored, "saved size 1940x1100 ignored: AC draws at 1600x900", "...and the saved size is said to be ignored");
+            var late = DecideRestore(Saved1940, false, false, Stretched1940, Client1934, Draw1600, S(2), S(61), Screen2560);
+            Eq((late.Action, late.Resize), (AcWindowPlacementRule.RestoreAction.Move, true), "past the watch: no more waiting");
+
+            // Never a saved size: no plan ever carries one.
+            foreach (var (cur, client) in new[] { (At1600, Client1600), (Stretched1940, Client1934) })
+                for (int t = 0; t <= 90; t += 2)
+                {
+                    var p = DecideRestore(Saved1940, false, false, cur, client, Draw1600, S(t), S(t), Screen2560);
+                    Check(!(p.Resize && (p.Width, p.Height) == (1940, 1100)), $"{cur.Width}x{cur.Height} at {t} s: the saved size is never applied");
+                    if (p.Resize) Eq((p.Width - 6, p.Height - 29), (1600, 900), $"{cur.Width}x{cur.Height} at {t} s: a resize is AC's resolution plus the frame");
+                }
+
+            // Borderless (no frame: outer = client): the target is the resolution itself.
+            var borderless = new Rect(0, 0, 1934, 1071);
+            var b = DecideRestore(new Rect(0, 0, 1600, 900), false, false, borderless, new Size(1934, 1071), Draw1600, S(12), S(12), Screen2560);
+            Eq((b.Action, b.Resize, b.Width, b.Height), (AcWindowPlacementRule.RestoreAction.Move, true, 1600, 900), "borderless and stretched: sized to 1600x900 exactly");
+            Eq(b.SavedSizeIgnored, null, "borderless, saved at the resolution: nothing ignored");
+            Eq(OuterForDrawSize(Draw1600, new Rect(0, 0, 1600, 900), new Size(1600, 900)), new Size(1600, 900), "no frame: outer = client");
+            Eq(OuterForDrawSize(Draw1600, Stretched1940, Client1934), new Size(1606, 929), "the frame is kept: 1600x900 + 6x29");
+
+            // A resolution the player picked in AC: the window follows it, not the saved size.
+            var at1920 = new Rect(100, 50, 100 + 1926, 50 + 1109);
+            var r1920 = DecideRestore(At1600, false, false, at1920, new Size(1920, 1080), new Size(1920, 1080), S(4), S(4), Screen2560);
+            Eq((r1920.Action, r1920.Resize, r1920.X, r1920.Y), (AcWindowPlacementRule.RestoreAction.Move, false, 200, 100), "AC at 1920x1080: moved, its size kept");
+            Eq(r1920.SavedSizeIgnored, "saved size 1606x929 ignored: AC draws at 1920x1080", "...the 1600x900 save is the ignored size");
+            var at2560 = new Rect(0, 0, 2566, 1469);
+            var r2560 = DecideRestore(At1600, false, false, at2560, new Size(2560, 1440), new Size(2560, 1440), S(4), S(4), Screen2560);
+            Eq(r2560.Action, AcWindowPlacementRule.RestoreAction.Wait, "AC at 2560x1440, position saved for a much smaller window: waits as before");
+            var r2560late = DecideRestore(At1600, false, false, at2560, new Size(2560, 1440), new Size(2560, 1440), S(61), S(61), Screen2560);
+            Eq((r2560late.Action, r2560late.Resize), (AcWindowPlacementRule.RestoreAction.Skip, false), "...then leaves it where AC put it, at AC's size");
+
+            // The guards still hold with the resolution known.
+            Eq(DecideRestore(Saved1940, true, false, Stretched1940, Client1934, Draw1600, S(30), S(30), Screen2560),
+                RestorePlan.From(DecideRestore(Saved1940, true, false, Stretched1940, S(30), S(30), Screen2560)), "minimised / maximised: the old decision, no resize");
+            Eq(DecideRestore(Saved1940, false, true, Stretched1940, Client1934, Draw1600, S(30), S(30), Screen2560).Resize, false, "exclusive fullscreen: no resize");
+            // Nothing saved (2026-11-28): no position to put back, but the window is still fitted (DecideFit).
+            Eq(DecideRestore(null, false, false, Stretched1940, Client1934, Draw1600, S(30), S(30), Screen2560),
+                DecideFit(false, false, Stretched1940, Client1934, Draw1600, S(30), S(30), Screen2560), "nothing saved: the fit decides");
+            var parked = new Rect(-32000, -32000, -32000 + 160, -32000 + 28);
+            Eq(DecideRestore(Saved1940, false, false, parked, new Size(0, 0), Draw1600, S(10), S(10), Screen2560).Action, AcWindowPlacementRule.RestoreAction.Wait, "parked: waits");
+            var offscreen = new Rect(2400, 1500, 2400 + 1940, 1500 + 1100);
+            var pulled = DecideRestore(offscreen, false, false, At1600, Client1600, Draw1600, S(4), S(4), Screen2560);
+            Eq((pulled.Action, pulled.Clamped, pulled.X, pulled.Y), (AcWindowPlacementRule.RestoreAction.Move, true, 2560 - 1606 + AcWindowPlacementRule.EdgeSlack, 1560 - 929 + AcWindowPlacementRule.EdgeSlack),
+                "off-screen spot: pulled onto the work area at AC's size, not the saved one");
+
+            // Resolution not known yet: exactly the position-only restore.
+            Eq(DecideRestore(Saved1940, false, false, Stretched1940, Client1934, null, S(4), S(4), Screen2560),
+                RestorePlan.From(DecideRestore(Saved1940, false, false, Stretched1940, S(4), S(4), Screen2560)), "no back buffer yet: position only");
+            Eq(DecideRestore(Saved1940, false, false, Stretched1940, Client1934, new Size(0, 0), S(4), S(4), Screen2560).Resize, false, "an unusable back-buffer size: no resize");
+
+            // The save: a stretched window is never saved; AC's own size is.
+            Eq(SaveRefusedForSize(Client1934, Draw1600), "its client area 1934x1071 is not AC's resolution 1600x900", "stretched: refused");
+            Eq(SaveRefusedForSize(Client1600, Draw1600), null, "at the resolution: no objection");
+            Eq(SaveRefusedForSize(Client1934, null), null, "resolution unknown: no objection (position-only rules)");
+            Eq(SaveRefusedForSize(new Size(1600, 899), Draw1600), "its client area 1600x899 is not AC's resolution 1600x900", "one pixel off is still stretched");
+        }
+
+        // ── 2026-11-28: a window with nothing saved is fitted too ────────────
+        // The live case: a new character on a 150% display, with a launcher from before the 2026-11-21 rule
+        // that put a saved size back in its own (physical) pixels: AC drew at 1920x1080 but the window's
+        // client area was 1278x710 in AC's pixels, at (564,5), its right edge past the screen.
+
+        private static readonly Size Draw1920 = new(1920, 1080);
+        private static readonly Rect Shrunk1284 = new(564, 5, 564 + 1284, 5 + 739);
+        private static readonly Size Client1278 = new(1278, 710);
+
+        private static void PlacementFitWithNothingSaved()
+        {
+            // Not at the resolution: waits out the same clocks as the restore, then is sized to it.
+            Eq(DecideFit(false, false, Shrunk1284, Client1278, Draw1920, S(2), S(2), Screen2560).Action,
+                AcWindowPlacementRule.RestoreAction.Wait, "size held 2 s: still settling");
+            Eq(DecideFit(false, false, Shrunk1284, Client1278, Draw1920, S(4), S(4), Screen2560).Action,
+                AcWindowPlacementRule.RestoreAction.Wait, "not at the resolution for 4 s: AC may still be resizing it");
+            var fit = DecideFit(false, false, Shrunk1284, Client1278, Draw1920, S(10), S(10), Screen2560);
+            Eq((fit.Action, fit.Resize, fit.Width, fit.Height), (AcWindowPlacementRule.RestoreAction.Move, true, 1926, 1109),
+                "held 10 s: sized for AC's 1920x1080 plus its 6x29 frame");
+            Eq((fit.X, fit.Y, fit.Clamped), (564, 5, false), "at its own position (it fits there)");
+            Eq(fit.SavedSizeIgnored, null, "nothing saved: no saved size to ignore");
+            var late = DecideFit(false, false, Shrunk1284, Client1278, Draw1920, S(2), S(61), Screen2560);
+            Eq((late.Action, late.Resize), (AcWindowPlacementRule.RestoreAction.Move, true), "past the watch: no more waiting");
+
+            // Growing the window past the screen's edge pulls it back on, at the new size.
+            var nearEdge = new Rect(1500, 600, 1500 + 1284, 600 + 739);
+            var pulled = DecideFit(false, false, nearEdge, Client1278, Draw1920, S(10), S(10), Screen2560);
+            Eq((pulled.Action, pulled.Resize, pulled.Clamped), (AcWindowPlacementRule.RestoreAction.Move, true, true), "near the edge: fitted and pulled on");
+            Eq((pulled.X, pulled.Y), (2560 - 1926 + AcWindowPlacementRule.EdgeSlack, 1560 - 1109 + AcWindowPlacementRule.EdgeSlack),
+                "the fitted window ends on the work area");
+
+            // A stretched window (bigger than the resolution) is sized down the same way.
+            var down = DecideFit(false, false, Stretched1940, Client1934, Draw1600, S(10), S(10), Screen2560);
+            Eq((down.Action, down.Resize, down.Width, down.Height, down.X, down.Y), (AcWindowPlacementRule.RestoreAction.Move, true, 1606, 929, 150, 60),
+                "stretched 1940x1100: sized to 1600x900 plus the frame, in place");
+
+            // Left alone: already at the resolution, minimised / maximised, exclusive fullscreen.
+            var atRes = DecideFit(false, false, At1600, Client1600, Draw1600, S(4), S(4), Screen2560);
+            Eq((atRes.Action, atRes.Resize), (AcWindowPlacementRule.RestoreAction.Skip, false), "at AC's resolution: nothing to do");
+            Eq((DecideFit(true, false, Shrunk1284, Client1278, Draw1920, S(30), S(30), Screen2560).Action,
+                DecideFit(true, false, Shrunk1284, Client1278, Draw1920, S(30), S(30), Screen2560).Resize),
+                (AcWindowPlacementRule.RestoreAction.Skip, false), "minimised or maximised: left alone");
+            Eq(DecideFit(false, true, Shrunk1284, Client1278, Draw1920, S(30), S(30), Screen2560).Resize, false, "exclusive fullscreen: never resized");
+
+            // AC's window not shown yet, or its resolution not known: waits while watching, then gives up.
+            var parked = new Rect(-32000, -32000, -32000 + 160, -32000 + 28);
+            Eq(DecideFit(false, false, parked, new Size(0, 0), Draw1920, S(10), S(10), Screen2560).Action,
+                AcWindowPlacementRule.RestoreAction.Wait, "parked off-screen: waits");
+            Eq(DecideFit(false, false, parked, new Size(0, 0), Draw1920, S(70), S(70), Screen2560).Action,
+                AcWindowPlacementRule.RestoreAction.Skip, "never shown in the watch: gives up");
+            Eq(DecideFit(false, false, Shrunk1284, Client1278, null, S(10), S(10), Screen2560).Action,
+                AcWindowPlacementRule.RestoreAction.Wait, "resolution not known yet: waits (it is read every tick)");
+            var neverKnown = DecideFit(false, false, Shrunk1284, Client1278, null, S(70), S(70), Screen2560);
+            Eq((neverKnown.Action, neverKnown.Resize), (AcWindowPlacementRule.RestoreAction.Skip, false), "never known: left alone");
+            Eq(DecideFit(false, false, Shrunk1284, Client1278, new Size(0, 0), S(70), S(70), Screen2560).Resize, false, "an unusable back-buffer size: no resize");
+
+            // No monitor information: still sized, not moved.
+            var noMon = DecideFit(false, false, Shrunk1284, Client1278, Draw1920, S(10), S(10), Array.Empty<Rect>());
+            Eq((noMon.Action, noMon.Resize, noMon.Width, noMon.Height), (AcWindowPlacementRule.RestoreAction.Skip, true, 1926, 1109), "no monitors: sized in place");
+
+            // The engine runs the fit for every client, not only with Remember Game Window Position on,
+            // and reads a saved rect only with it on.
+            string source = File.ReadAllText(FindUp(Path.Combine("src", "RynthCore.Engine", "UI", "AcWindowChrome.cs")));
+            Check(source.Contains("if (!PlacementDone(hwnd))\n") || source.Contains("if (!PlacementDone(hwnd))\r\n"),
+                "the game-thread job runs the restore whatever the option");
+            Check(source.Contains("Rect? saved = remember ? LoadSaved(key) : null;"), "a saved rect is read only with the option on");
+            Check(!Regex.IsMatch(source, @"if \(EngineSettings\.RememberAcWindowPosition \|\| EngineSettings\.BorderlessWindowed\)\s*\n\s*Interlocked\.Exchange\(ref _drawSize"),
+                "AC's resolution is read for every client");
+        }
+
+        // ── 2026-11-26: borderless full screen fills its monitor ────────────
+        // Discord 11-26: since 2026.11.23.1 a 1920x1080 game made borderless kept its picture at (3,26),
+        // under where the caption had been: a gap at the top and the taskbar showing.
+
+        private static readonly Rect Monitor1080 = new(0, 0, 1920, 1080);
+        private static readonly Rect Monitor2Right = new(1920, 0, 1920 + 2560, 1440);   // a second monitor
+        private static readonly Size Draw1080 = new(1920, 1080);
+
+        private static void BorderlessFullScreenFillsMonitor()
+        {
+            // The report: AC at the monitor's resolution, its framed window at (0,0) (client at (3,26)).
+            var framed = new Rect(0, 0, 1926, 1109);
+            Eq(BorderlessFill(framed, Draw1080, Draw1080, Monitor1080), Monitor1080, "1920x1080 game on a 1920x1080 monitor: fills the monitor, taskbar included");
+            // The 11.23 result itself (borderless at the client's old spot) is put back on the monitor.
+            var gap = new Rect(3, 26, 3 + 1920, 26 + 1080);
+            Eq(BorderlessFillNeeded(gap, Draw1080, Draw1080, Monitor1080), Monitor1080, "borderless with the caption-high gap: moved back onto the monitor");
+            Eq(BorderlessFillNeeded(Monitor1080, Draw1080, Draw1080, Monitor1080), (Rect?)null, "already exactly on the monitor: nothing to do");
+            // Centred by AC, framed window hanging off every edge: still the monitor it is on.
+            Eq(BorderlessFill(new Rect(-3, -14, 1923, 1095), new Size(1920, 1080), Draw1080, Monitor1080), Monitor1080, "centred framed window: fills");
+            // Windows clamped the framed window, so the client is smaller than the game: the game's size decides.
+            Eq(BorderlessFill(new Rect(0, 0, 1926, 1092), new Size(1920, 1063), Draw1080, Monitor1080), Monitor1080, "clamped framed window: fills");
+            // Back buffer not read yet: the client area decides, and so does a window covering the monitor.
+            Eq(BorderlessFill(framed, Draw1080, null, Monitor1080), Monitor1080, "resolution unknown, client at the monitor's size: fills");
+            Eq(BorderlessFill(new Rect(-8, -31, 1928, 1088), new Size(1920, 1050), null, Monitor1080), Monitor1080, "resolution unknown, framed window covers the monitor: fills");
+            // An older borderless window a few pixels bigger than the monitor (the strip kept the outer rect): snapped exactly.
+            Eq(BorderlessFillNeeded(new Rect(0, 0, 1926, 1109), new Size(1926, 1109), Draw1080, Monitor1080), Monitor1080, "a borderless window past the monitor's edges: snapped onto it");
+            // A game bigger than the monitor: fills (the best a borderless window can do).
+            Eq(BorderlessFill(new Rect(0, 0, 1926, 1109), new Size(1920, 1080), new Size(2560, 1440), Monitor1080), Monitor1080, "game above the monitor's size: fills");
+
+            // The monitor the window is on, not the primary one.
+            var onSecond = new Rect(1920, 0, 1920 + 2566, 1469);
+            Eq(BorderlessFill(onSecond, new Size(2560, 1440), new Size(2560, 1440), Monitor2Right), Monitor2Right, "second monitor: fills that monitor");
+
+            // Normal borderless windowed (2026-11-21) is unchanged: a smaller game keeps its client area.
+            Eq(BorderlessFill(At1600, Client1600, Draw1600, Monitor1080), (Rect?)null, "1600x900 on 1920x1080: no fill, the client area stays");
+            Eq(BorderlessFillNeeded(new Rect(203, 129, 1803, 1029), Client1600, Draw1600, Monitor1080), (Rect?)null, "1600x900 borderless: never moved or resized");
+            Eq(BorderlessFill(new Rect(0, 0, 1926, 1109), Draw1080, Draw1080, new Rect(0, 0, 1920, 1200)), (Rect?)null, "1920x1080 on a 1920x1200 monitor: not full screen, no stretch");
+            Eq(BorderlessFill(new Rect(0, 0, 1926, 1109), new Size(1920, 1080), new Size(1920, 1080), new Rect(0, 0, 2560, 1440)), (Rect?)null, "1920x1080 on 2560x1440: no fill");
+            Eq(BorderlessFill(new Rect(0, 0, 1926, 1109), Draw1080, Draw1080, new Rect(0, 0, 0, 0)), (Rect?)null, "no monitor information: no fill");
+            // One dimension at the monitor's size is not full screen.
+            Eq(BorderlessFill(new Rect(0, 0, 1926, 909), new Size(1920, 880), new Size(1920, 880), Monitor1080), (Rect?)null, "full width, short: no fill");
+
+            // Once filled, the window is what LooksExclusiveFullscreen calls full screen, so the strip is not
+            // repeated and the restore / save stand down (the existing guards).
+            Eq(DecideBorderless(true, 0x00CF0000, 0x00CF0000 & ~BorderChromeMask, true).Action, ChromeAction.None, "filled and ours: no further strip");
+            Eq(DecideRestore(Saved1940, false, true, Monitor1080, Draw1080, Draw1080, S(30), S(30), Screen2560).Resize, false, "filled: the restore never resizes it");
+        }
+
+        // The launcher's shared line for the ignored size (AcWindowPlacementRule.SavedSizeIgnored).
+        private static void SavedSizeIgnoredLine()
+        {
+            Eq(AcWindowPlacementRule.SavedSizeIgnored(1940, 1100, 1606, 929, 1600, 900), "saved size 1940x1100 ignored: AC draws at 1600x900", "the line");
+            Eq(AcWindowPlacementRule.SavedSizeIgnored(1606, 929, 1606, 929, 1600, 900), null, "same size: nothing to say");
+            Eq(AcWindowPlacementRule.SavedSizeIgnored(1608, 931, 1606, 929, 1600, 900), null, "within the 2 px frame wobble: nothing to say");
+        }
+
+        // ── 2026-11-27: a monitor unplugged while the game ran ──────────────
+        // Two monitors: DISPLAY2 (primary) 2560x1440 at (0,0), and one to its right. The right one went;
+        // Windows grew the game window from 1926x1109 (client 1920x1080) to 2566x1446 (client 2560x1417)
+        // and AC kept drawing at 1920x1080.
+
+        private static readonly Rect[] OneMonitorWork = { new Rect(0, 0, 2560, 1400) };     // 40 px taskbar
+        private static readonly Rect[] OneMonitor = { new Rect(0, 0, 2560, 1440) };
+        private static readonly Rect[] TwoMonitorsWork = { new Rect(0, 0, 2560, 1400), new Rect(2560, 0, 2560 + 1920, 1040) };
+        private static readonly Rect[] TwoMonitors = { new Rect(0, 0, 2560, 1440), new Rect(2560, 0, 2560 + 1920, 1080) };
+        // Draw1920 (1920x1080) is declared with the fit tests above.
+        private static readonly Rect Before1926 = new(100, 50, 100 + 1926, 50 + 1109);      // framed 1920x1080, before the change
+        private static readonly Rect Grown2566 = new(-3, -3, -3 + 2566, -3 + 1446);           // what Windows made of it
+        private static readonly Size Client2560 = new(2560, 1417);
+
+        private static DisplayChangePlan AfterChange(Rect current, Size client, Size? draw, Rect? before = null,
+            bool optedIn = true, bool minMax = false, bool exclusive = false, bool borderlessFull = false,
+            bool byHand = false, bool fitBefore = true, Rect[]? work = null, Rect[]? monitors = null)
+            => DecideAfterDisplayChange(optedIn, minMax, exclusive, borderlessFull, byHand, fitBefore, before, current, client, draw,
+                work ?? OneMonitorWork, monitors ?? OneMonitor);
+
+        private static void DisplayChangePutsWindowBack()
+        {
+            // The live case: back to the framed size for 1920x1080, where it was before the change.
+            var d = AfterChange(Grown2566, Client2560, Draw1920, Before1926);
+            Eq((d.Act, d.Resize, d.Width, d.Height), (true, true, 1926, 1109), "stretched by the unplug: sized back to 1920x1080 plus the 6x29 frame");
+            Eq((d.X, d.Y, d.Clamped), (100, 50, false), "...at its spot from before the change");
+            Eq(d.Line, "was 2566x1446 (client 2560x1417) over AC's 1920x1080: put back to 1926x1109 at (100,50)", "one plain line");
+            Eq((d.Width - 6, d.Height - 29), (Draw1920.Width, Draw1920.Height), "the client area is AC's resolution again");
+
+            // Its spot from before is unknown, or was another size: from where it is now, on the work area.
+            var fromNow = AfterChange(Grown2566, Client2560, Draw1920, before: null);
+            Eq((fromNow.Act, fromNow.Resize, fromNow.X, fromNow.Y), (true, true, -3, -3), "no spot from before: from where Windows put it (within the edge slack)");
+            var otherSize = AfterChange(Grown2566, Client2560, Draw1920, new Rect(400, 300, 400 + 1606, 300 + 929));
+            Eq((otherSize.X, otherSize.Y), (-3, -3), "a spot from before at another size isn't used");
+
+            // It was on the monitor that went: pulled onto the one left, "pulled onto the screen".
+            var gone = AfterChange(Grown2566, Client2560, Draw1920, new Rect(2700, 100, 2700 + 1926, 100 + 1109));
+            Eq((gone.Act, gone.Resize, gone.Clamped), (true, true, true), "spot from before on the gone monitor: pulled on");
+            Eq((gone.X, gone.Y), (2560 - 1926 + AcWindowPlacementRule.EdgeSlack, 100), "...wholly on the work area left");
+            Check(gone.Line.Contains("pulled onto the screen from (2700,100)"), "...and the line says so: " + gone.Line);
+            var low = AfterChange(Grown2566, Client2560, Draw1920, new Rect(100, 600, 100 + 1926, 600 + 1109));
+            Eq((low.X, low.Y), (100, 1400 - 1109 + AcWindowPlacementRule.EdgeSlack), "a spot from before hanging below the work area: pulled up");
+
+            // Borderless (no frame: outer = client): the resolution itself.
+            var bl = AfterChange(new Rect(0, 0, 2560, 1440), new Size(2560, 1440), Draw1920, new Rect(0, 0, 1920, 1080));
+            Eq((bl.Act, bl.Width, bl.Height, bl.X, bl.Y), (true, 1920, 1080, 0, 0), "borderless and stretched: 1920x1080 exactly, back at (0,0)");
+
+            // Left alone.
+            Eq(AfterChange(Grown2566, Client2560, Draw1920, Before1926, optedIn: false).Act, false, "Remember Game Window Position off (and not our borderless window): hands off");
+            Eq(AfterChange(Grown2566, Client2560, Draw1920, Before1926, optedIn: false).Line, "Remember Game Window Position is off", "...said plainly");
+            Eq(AfterChange(Grown2566, Client2560, Draw1920, Before1926, minMax: true).Act, false, "minimised or maximised: left alone");
+            Eq(AfterChange(Grown2566, Client2560, Draw1920, Before1926, exclusive: true).Act, false, "exclusive full screen: left alone");
+            Eq(AfterChange(Grown2566, Client2560, Draw1920, Before1926, borderlessFull: true).Act, false, "borderless full screen: the borderless rules keep it on its monitor");
+            Eq(AfterChange(Grown2566, Client2560, null, Before1926).Act, false, "AC's resolution not known: nothing to size it to");
+            Eq(AfterChange(Grown2566, Client2560, new Size(0, 0), Before1926).Act, false, "an unusable back-buffer size: nothing either");
+            Eq(AfterChange(Grown2566, Client2560, Draw1920, Before1926, work: Array.Empty<Rect>()).Act, false, "no monitor information: left alone");
+            var hand = AfterChange(Grown2566, Client2560, Draw1920, Before1926, byHand: true);
+            Eq(hand.Act, false, "the player was resizing it by hand during the change: their size");
+            Check(hand.Line.Contains("resized by hand"), "...and the line says why: " + hand.Line);
+            var already = AfterChange(Grown2566, Client2560, Draw1920, Before1926, fitBefore: false);
+            Eq(already.Act, false, "it was not at AC's resolution before the change either: not the change's doing, left alone");
+            Check(already.Line.Contains("before the display changed either"), "...said so: " + already.Line);
+
+            // At AC's resolution: left alone on the screen; moved onto it (its size kept) when the change left it off.
+            var ok = AfterChange(Before1926, Draw1920, Draw1920, Before1926);
+            Eq(ok.Act, false, "at AC's resolution and on the screen: nothing to do (the replug, too)");
+            var offRight = new Rect(2700, 100, 2700 + 1926, 100 + 1109);
+            var moved = AfterChange(offRight, Draw1920, Draw1920, offRight);
+            Eq((moved.Act, moved.Resize, moved.X, moved.Y, moved.Width, moved.Height), (true, false, 2560 - 1926 + AcWindowPlacementRule.EdgeSlack, 100, 1926, 1109),
+                "at AC's resolution but on the gone monitor: moved onto the one left, its size kept");
+            Eq(AfterChange(offRight, Draw1920, Draw1920, offRight, work: TwoMonitorsWork, monitors: TwoMonitors).Act, false,
+                "with that monitor back: it is on the screen, nothing to do");
+            Eq(AfterChange(offRight, Draw1920, Draw1920, offRight, fitBefore: false, byHand: true).Act, true,
+                "an off-screen window at AC's size is brought on whatever the stretch rules say");
+
+            // Plugged back in: Windows may stretch it again; it was at AC's resolution just before, so the same fix.
+            var replug = AfterChange(new Rect(-3, -3, -3 + 4486, -3 + 1446), new Size(4480, 1417), Draw1920, Before1926,
+                work: TwoMonitorsWork, monitors: TwoMonitors);
+            Eq((replug.Act, replug.Width, replug.Height, replug.X, replug.Y), (true, 1926, 1109, 100, 50), "a stretch at the replug: put back the same way");
+
+            // Never a saved size: the plan's size is the resolution plus the frame, or the window's own size.
+            foreach (var (cur, client) in new[] { (Grown2566, Client2560), (Before1926, Draw1920), (new Rect(0, 0, 3000, 2000), new Size(2994, 1971)) })
+                for (int i = 0; i < 1; i++)
+                {
+                    var p = AfterChange(cur, client, Draw1920, Before1926);
+                    if (p.Act && p.Resize) Eq((p.Width - (cur.Width - client.Width), p.Height - (cur.Height - client.Height)), (1920, 1080), $"{cur.Width}x{cur.Height}: a resize is AC's resolution plus the frame");
+                    if (p.Act && !p.Resize) Eq((p.Width, p.Height), (cur.Width, cur.Height), $"{cur.Width}x{cur.Height}: a move keeps the size");
+                }
+        }
+
+        private static void DisplayChangeBurstIsDebounced()
+        {
+            var b = new RynthCore.Engine.UI.DisplayChangeDebounce();
+            Check(!b.Pending && !b.Settling(0) && !b.TakeDue(10_000, out _, out _), "nothing noted: nothing due, not settling");
+
+            // One unplug: three messages within 400 ms.
+            b.Note(1000); b.Note(1100); b.Note(1400);
+            Check(b.Pending && b.Settling(1500), "a burst pending: settling (OS moves are the display change's)");
+            Check(!b.TakeDue(2000, out _, out _), "600 ms after the last message: still waiting");
+            Check(!b.TakeDue(2899, out _, out _), "1499 ms: still waiting");
+            Check(b.TakeDue(2900, out long start, out int count), "1500 ms quiet: due");
+            Eq((start, count), (1000L, 3), "...once, with the burst's first message and how many");
+            Check(!b.TakeDue(2901, out _, out _) && !b.Pending, "...and only once");
+            Check(b.Settling(2900 + RynthCore.Engine.UI.DisplayChangeDebounce.GraceMs - 1), "settling for the grace after the look");
+            Check(!b.Settling(2900 + RynthCore.Engine.UI.DisplayChangeDebounce.GraceMs), "...then not");
+            b.Looked(4000);
+            Check(b.Settling(6999) && !b.Settling(7000), "the look running later starts the grace again");
+
+            // A burst that keeps going (a flapping cable): looked at by MaxWaitMs anyway.
+            var f = new RynthCore.Engine.UI.DisplayChangeDebounce();
+            long due = -1;
+            for (long t = 0; t <= 20_000 && due < 0; t += 1000)
+            {
+                f.Note(t);
+                if (f.TakeDue(t, out long s, out _)) { due = t; Eq(s, 0L, "the burst's first message"); }
+            }
+            Eq(due, RynthCore.Engine.UI.DisplayChangeDebounce.MaxWaitMs, "a message every second: looked at 8 s after the first");
+            f.Note(due + 500);
+            Check(f.Pending, "...and the next message starts a new burst");
+            Check(f.TakeDue(due + 500 + RynthCore.Engine.UI.DisplayChangeDebounce.QuietMs, out long s2, out int c2) && s2 == due + 500 && c2 == 1,
+                "the new burst is looked at on its own");
         }
 
         private static void PlacementFilesArePerClient()

@@ -76,7 +76,14 @@ internal sealed partial class RynthUpdater
     public enum PluginState { UpToDate, NeedsUpdate, LocalBuild, NeedsNewerEngine }
 
     /// <summary>A plugin split out of one the player has, to be installed beside it (see <see cref="Companions"/>).</summary>
-    public sealed record CompanionInstall(PluginEntry Entry, string Path, string Reason);
+    public sealed record CompanionInstall(PluginEntry Entry, string Path, string Reason)
+    {
+        /// <summary>
+        /// A renamed plugin (<see cref="Companions"/> with Renamed): the old name's path in the player's list, which
+        /// the caller takes out once the new one is in (or null: a split, the parent stays).
+        /// </summary>
+        public string? Replaces { get; init; }
+    }
 
     public sealed record CheckResult(Manifest Manifest, int InstalledCoreRelease, IReadOnlyList<PluginStatus> Plugins)
     {
@@ -95,6 +102,15 @@ internal sealed partial class RynthUpdater
         public bool NavDataUpdateAvailable => NavData is { State: NavDataState.NeedsUpdate };
         /// <summary>The optional World Map sizes: what the feed offers and what is installed. Not part of "Update plugins": the player chooses.</summary>
         public IReadOnlyList<MapPackStatus> MapPacks { get; init; } = Array.Empty<MapPackStatus>();
+        /// <summary>
+        /// The release the player went back from with Roll back (0: none; RynthUpdater.Rollback.cs). While
+        /// the feed offers nothing newer and the player hasn't updated past it, updates are held.
+        /// </summary>
+        public int HoldThrough { get; init; }
+        /// <summary>Held after a rollback: no automatic plugin updates; the card says so.</summary>
+        public bool Held => HoldThrough > 0 && Manifest.Release <= HoldThrough && InstalledCoreRelease < HoldThrough;
+        /// <summary>A rollback's hold is over: a newer release is out, or the player updated past it by hand.</summary>
+        public bool HoldEnded => HoldThrough > 0 && !Held;
     }
 
     /// <summary>
@@ -106,10 +122,15 @@ internal sealed partial class RynthUpdater
     /// simply new (RynthOracle, RynthInventory: 2026.10.4.3 auto-installed them this way) is offered
     /// instead, under Available plugins with a "New" badge (<see cref="RecentlyAdded"/>); players who
     /// already got them keep them.
+    ///
+    /// Renamed (2026-12-19): the plugin itself got a new name, so the new one is installed and listed in the old
+    /// one's place (<see cref="CompanionInstall.Replaces"/>); the old file stays on disk, out of the list. The
+    /// plugin carries its settings over itself. Without this the old build would keep loading, never updated.
     /// </summary>
-    private static readonly (string ParentFile, string ChildName, string Reason)[] Companions =
+    private static readonly (string ParentFile, string ChildName, string Reason, bool Renamed)[] Companions =
     {
-        ("RynthCore.Plugin.RynthAi.dll", "RynthLua", "Lua scripting, which moved out of RynthAi"),
+        ("RynthCore.Plugin.RynthAi.dll", "RynthLua", "Lua scripting, which moved out of RynthAi", false),
+        ("RynthCore.Plugin.EhRadar.dll", "RynthRadar", "EhRadar's new name; its settings come along", true),
     };
 
     private static readonly HttpClient Http = CreateHttp();
@@ -152,6 +173,10 @@ internal sealed partial class RynthUpdater
         bool coreBringsIt = core.EngineApi >= e.MinEngineApi && core.Release > InstalledCoreRelease && core.Version.Length > 0;
         return coreBringsIt ? $"needs RynthCore {core.Version}" : $"needs a newer RynthCore (API {e.MinEngineApi})";
     }
+
+    /// <summary>Where installers (and a rollback's plugins) are downloaded: %LOCALAPPDATA%\RynthCore\updates. Tests set it.</summary>
+    internal string UpdatesDir { get; set; } = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RynthCore", "updates");
 
     /// <summary>False until the signing keys exist: with no trusted key nothing can verify.</summary>
     public bool IsConfigured => _trustedKeys.Count > 0;
@@ -220,6 +245,7 @@ internal sealed partial class RynthUpdater
             MapPacks = CheckMapPacks(manifest),
             Available = available,
             NewlyAnnounced = available.Where(a => fresh.Contains(a.Entry.Name)).ToList(),
+            HoldThrough = HeldThroughRelease,
         };
     }
 
@@ -228,7 +254,7 @@ internal sealed partial class RynthUpdater
         var result = new List<CompanionInstall>();
         List<string> paths = pluginPaths.ToList();
         HashSet<string> offered = ReadOfferedCompanions();
-        foreach (var (parentFile, childName, reason) in Companions)
+        foreach (var (parentFile, childName, reason, renamed) in Companions)
         {
             if (offered.Contains(childName)) continue;
             string? parent = paths.FirstOrDefault(p =>
@@ -236,15 +262,18 @@ internal sealed partial class RynthUpdater
             PluginEntry? child = manifest.Plugins.FirstOrDefault(e => string.Equals(e.Name, childName, StringComparison.OrdinalIgnoreCase));
             if (parent == null || child == null) continue;
             if (EngineBlocker(child, manifest).Length > 0) continue;   // not yet: offered once RynthCore is updated
-            if (paths.Any(p => string.Equals(Path.GetFileName(p), child.File, StringComparison.OrdinalIgnoreCase)))
+            string? listed = paths.FirstOrDefault(p => string.Equals(Path.GetFileName(p), child.File, StringComparison.OrdinalIgnoreCase));
+            if (listed != null)
             {
-                MarkCompanionOffered(childName);   // already there: nothing to do, ever
+                // Already there: nothing to do, ever; a renamed one still takes the old name out of the list.
+                if (renamed) result.Add(new CompanionInstall(child, listed, reason) { Replaces = parent });
+                else MarkCompanionOffered(childName);
                 continue;
             }
             // C:\Games\RynthSuite\RynthAi\x.dll -> C:\Games\RynthSuite\RynthLua\<file>
             string? suiteDir = Path.GetDirectoryName(Path.GetDirectoryName(parent));
             if (string.IsNullOrEmpty(suiteDir)) continue;
-            result.Add(new CompanionInstall(child, Path.Combine(suiteDir, childName, child.File), reason));
+            result.Add(new CompanionInstall(child, Path.Combine(suiteDir, childName, child.File), reason) { Replaces = renamed ? parent : null });
         }
         return result;
     }
@@ -317,11 +346,13 @@ internal sealed partial class RynthUpdater
     // ── Core ──────────────────────────────────────────────────────────────────
 
     /// <summary>Downloads (or reuses) the release installer, verified, and returns its path.</summary>
-    public async Task<string> DownloadInstallerAsync(CheckResult check, IProgress<DownloadProgress>? progress = null, CancellationToken ct = default)
+    public Task<string> DownloadInstallerAsync(CheckResult check, IProgress<DownloadProgress>? progress = null, CancellationToken ct = default) =>
+        DownloadInstallerAsync(check.Manifest.Core, progress, ct);
+
+    /// <summary>Downloads (or reuses) <paramref name="core"/>'s installer, verified, and returns its path.</summary>
+    public async Task<string> DownloadInstallerAsync(InstallerEntry core, IProgress<DownloadProgress>? progress = null, CancellationToken ct = default)
     {
-        InstallerEntry core = check.Manifest.Core;
-        string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                                  "RynthCore", "updates", core.Release.ToString());
+        string dir = Path.Combine(UpdatesDir, core.Release.ToString());
         Directory.CreateDirectory(dir);
         string path = Path.Combine(dir, "RynthCore-Setup.exe");
         if (File.Exists(path) && new FileInfo(path).Length == core.Size &&
@@ -355,15 +386,24 @@ internal sealed partial class RynthUpdater
         {
             byte[] spki = Convert.FromBase64String(key);
             string id = KeyId(spki);
-            using var ec = ECDsa.Create();
-            ec.ImportSubjectPublicKeyInfo(spki, out _);
-            foreach (JsonElement s in sigs.EnumerateArray())
+            // Windows' own crypto first. Under Wine / Proton it can't import an EC key (NTE_NOT_SUPPORTED, 0x80090029),
+            // which showed as "Couldn't check for updates" on every Linux install: then the same check in managed code.
+            ECDsa? ec = null;
+            try { ec = ECDsa.Create(); ec.ImportSubjectPublicKeyInfo(spki, out _); }
+            catch (CryptographicException) { ec?.Dispose(); ec = null; }
+            using (ec)
             {
-                if (!string.Equals(s.GetProperty("key").GetString(), id, StringComparison.OrdinalIgnoreCase))
-                    continue;
-                byte[] sig = Convert.FromBase64String(s.GetProperty("sig").GetString() ?? "");
-                if (ec.VerifyData(payload, sig, HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation))
-                    return payload;
+                foreach (JsonElement s in sigs.EnumerateArray())
+                {
+                    if (!string.Equals(s.GetProperty("key").GetString(), id, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    byte[] sig = Convert.FromBase64String(s.GetProperty("sig").GetString() ?? "");
+                    bool ok;
+                    try { ok = ec != null ? ec.VerifyData(payload, sig, HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation)
+                                          : P256Verify.Verify(spki, payload, sig); }
+                    catch (CryptographicException) { ok = P256Verify.Verify(spki, payload, sig); }
+                    if (ok) return payload;
+                }
             }
         }
         throw new InvalidDataException("the update feed's signature is not valid");
@@ -522,24 +562,45 @@ internal sealed partial class RynthUpdater
         catch { }
     }
 
-    private int ReadHighestRelease()
+    private int ReadHighestRelease() => ReadStateInt("highestRelease");
+
+    private void WriteHighestRelease(int release) => WriteState(s => s["highestRelease"] = release);
+
+    // update-state.json holds several values (the replay guard's highest release, a rollback's hold):
+    // each write changes its own keys and keeps the rest.
+
+    private System.Text.Json.Nodes.JsonObject ReadState()
     {
         try
         {
-            if (!File.Exists(StatePath)) return 0;
-            using var doc = JsonDocument.Parse(File.ReadAllText(StatePath));
-            return doc.RootElement.TryGetProperty("highestRelease", out JsonElement v) ? v.GetInt32() : 0;
+            if (File.Exists(StatePath) && System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(StatePath)) is System.Text.Json.Nodes.JsonObject o)
+                return o;
         }
+        catch { }
+        return new System.Text.Json.Nodes.JsonObject();
+    }
+
+    private int ReadStateInt(string key)
+    {
+        try { return ReadState()[key]?.GetValue<int>() ?? 0; }
         catch { return 0; }
     }
 
-    private void WriteHighestRelease(int release)
+    private bool ReadStateBool(string key)
+    {
+        try { return ReadState()[key]?.GetValue<bool>() ?? false; }
+        catch { return false; }
+    }
+
+    private void WriteState(Action<System.Text.Json.Nodes.JsonObject> change)
     {
         try
         {
+            System.Text.Json.Nodes.JsonObject state = ReadState();
+            change(state);
             Directory.CreateDirectory(_stateDir);
             string tmp = StatePath + ".tmp";
-            File.WriteAllText(tmp, $"{{\"highestRelease\": {release}}}", Encoding.UTF8);
+            File.WriteAllText(tmp, state.ToJsonString(), Encoding.UTF8);
             File.Move(tmp, StatePath, overwrite: true);
         }
         catch { }

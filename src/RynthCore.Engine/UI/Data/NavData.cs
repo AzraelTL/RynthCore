@@ -27,10 +27,30 @@ internal sealed class NavPoint
     public double NS { get; set; }
     public double EW { get; set; }
     public double Z { get; set; }
+    // RynthAi 2026-11-29 (the Nav panel's step rows and Jump editor); older plugins omit them.
+    public string Name { get; set; } = string.Empty;    // Portal / Vendor / NPC: the object; Recall: the spell
+    public double Seconds { get; set; }                 // Pause
+    public double Heading { get; set; }                 // Jump: facing, degrees (0 north)
+    public double Ms { get; set; }                      // Jump: hold 0-1000 (the power)
+    public bool Shift { get; set; }                     // Jump: a walking jump
+}
+
+/// <summary>A player near the character (the Follow tab's list).</summary>
+internal sealed class NavNearby
+{
+    public string Name { get; set; } = string.Empty;
+    public double Dist { get; set; }
+    public string Tag { get; set; } = string.Empty;
 }
 
 internal sealed class NavPayload
 {
+    // The step new points go by, shared by the Nav panel and the World Map (RynthAi keeps it: it follows the step
+    // when others are added, moved or deleted). Version 0: an older RynthAi, or nothing selected yet.
+    public int EditSelectedIndex { get; set; } = -1;
+    public int EditAddMode { get; set; }               // 0 = the end, 1 = before it, 2 = after it
+    public long EditSelectionVersion { get; set; }
+    public long EditPick { get; set; }                 // the last selectEditPoint's Pick
     public string ActiveNavName { get; set; } = string.Empty;
     public string NavStatusLine { get; set; } = string.Empty;
     public bool NavIsStuck { get; set; }
@@ -54,6 +74,41 @@ internal sealed class NavPayload
     /// <summary>Map editing commands RynthAi understands (addPointAt, movePointTo, setActive): 1 from
     /// RynthAi 2026-10-12. Older plugins omit it (0) and the Dungeon Map doesn't offer editing.</summary>
     public int MapEdit { get; set; }
+    /// <summary>VirindiTank navs RynthAi found outside its NavProfiles folder (RynthAi 2026-11-22), and
+    /// the line saying where they are. The Nav face shows them with a "Copy them into NavProfiles"
+    /// button (copyStrayNavs). Older plugins omit both (0 / empty: nothing shown).</summary>
+    public int StrayNavCount { get; set; }
+    public string StrayNavText { get; set; } = string.Empty;
+
+    // ── RynthAi 2026-11-29: the Nav panel's Route / Follow / Patrol / Hunt tabs. An older plugin
+    //    omits them all (defaults below): the tabs then show no state, and Hunt stays hidden. ──
+    /// <summary>What moves the character now: "route", "follow", "patrol", "hunt" or "" (nothing).</summary>
+    public string Mode { get; set; } = string.Empty;
+    public double ActiveDist { get; set; } = -1;
+    public bool HereKnown { get; set; }
+    public double HereNS { get; set; }
+    public double HereEW { get; set; }
+    /// <summary>Steps the last delete or clear took out that Undo (undoDelete) puts back.</summary>
+    public int UndoCount { get; set; }
+    public bool FollowOn { get; set; }
+    public int FollowWho { get; set; }                  // 1 the fellowship leader, 2 someone by name
+    public string FollowName { get; set; } = string.Empty;
+    public double FollowDist { get; set; } = -1;
+    public string LeaderName { get; set; } = string.Empty;
+    public double LeaderDist { get; set; } = -1;
+    public string SelectedName { get; set; } = string.Empty;   // the player selected in the game
+    public double SelectedDist { get; set; } = -1;
+    public List<NavNearby> Nearby { get; set; } = new();
+    public bool InDungeon { get; set; }
+    public string PlaceName { get; set; } = string.Empty;
+    public bool PatrolOn { get; set; }
+    /// <summary>False in builds that leave the hunt out of their panels (public releases): no Hunt tab.</summary>
+    public bool HuntAvailable { get; set; }
+    public bool HuntOn { get; set; }
+    public string HuntTarget { get; set; } = string.Empty;
+    public double HuntTargetDist { get; set; } = -1;
+    public string HuntNote { get; set; } = string.Empty;
+    public bool HuntKeepAfterDeath { get; set; }
 
     /// <summary>A copy a face may change (its own point list); the points themselves are shared.</summary>
     public NavPayload Clone()
@@ -72,6 +127,8 @@ internal sealed class NavCmd
     public int RouteType { get; set; }
     public int AddMode { get; set; }
     public int InsertAt { get; set; } = -1;
+    public bool UseEditSelection { get; set; }         // an add: go by the shared selection, AddMode / InsertAt only without one
+    public long Pick { get; set; }                     // selectEditPoint from the Nav panel: its number (0: from the map)
     public string NavName { get; set; } = string.Empty;
     public string Text { get; set; } = string.Empty;   // addChat
     public bool On { get; set; }                       // setBreadcrumbs / setRouteOverlay / setRecording
@@ -83,6 +140,9 @@ internal sealed class NavCmd
     public double NS { get; set; }                     // addPointAt / movePointTo: nav coordinates
     public double EW { get; set; }
     public double Z { get; set; }                      // nav Z (world Z / 240)
+    public double Heading { get; set; } = -1;          // addJump / setJump / tryJump: degrees (-1: unchanged / the way you face)
+    public double Ms { get; set; } = -1;               // addJump / setJump / tryJump: hold 0-1000 (-1: unchanged / 300)
+    public bool Shift { get; set; }                    // addJump / setJump / tryJump: a walking jump
 }
 
 [JsonSerializable(typeof(NavPayload))]
@@ -139,7 +199,11 @@ internal static class NavCommands
     {
         "Replace route with the trail (walk it again)",
         "Replace route with a backtrack (walk it back)",
+        "Clear the trail (start a new one from here)",
     };
+
+    /// <summary>The <see cref="TrailChoices"/> entry that wipes the trail (/ra navtrail clear) instead of making a route.</summary>
+    public const int TrailClearChoice = 2;
 
     /// <summary>Route picker index for the plugin's RouteType (1 Circular, 2 Linear, 3 Follow, else Once).</summary>
     public static int RouteIndex(int routeType) => routeType switch { 1 => 1, 2 => 2, 3 => 3, _ => 0 };

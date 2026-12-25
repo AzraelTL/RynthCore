@@ -191,6 +191,10 @@ internal static class FlightFormat
         FlightOp.InventoryRemoveObject => "InventoryRemoveObject",
         FlightOp.SetStackSize => "SetStackSize",
         FlightOp.PlayerKilled => "PlayerKilled",
+        FlightOp.PublicUpdatePropertyInt => "PublicUpdatePropertyInt",
+        FlightOp.PublicUpdatePropertyInt64 => "PublicUpdatePropertyInt64",
+        FlightOp.PublicUpdatePropertyBool => "PublicUpdatePropertyBool",
+        FlightOp.PublicUpdatePropertyFloat => "PublicUpdatePropertyFloat",
         0xF7C8 => "CharacterEnterWorldRequest",
         0xF657 => "CharacterEnterWorld",
         0xF7DE => "TurbineChat",
@@ -501,6 +505,10 @@ internal static class FlightFormat
             case FlightOp.ParentEvent: { uint p = rd.U32(); uint c = rd.U32(); s = $"ParentEvent {Id(c)} onto {Id(p)} loc {rd.I32()}"; break; }
             case FlightOp.InventoryRemoveObject: s = $"InventoryRemoveObject {Id(rd.U32())}"; break;
             case FlightOp.SetStackSize: { rd.U8(); uint id = rd.U32(); uint n = rd.U32(); s = $"SetStackSize {Id(id)} size {n}"; break; }
+            case FlightOp.PublicUpdatePropertyInt: { rd.U8(); uint id = rd.U32(); uint p = rd.U32(); s = $"PublicUpdatePropertyInt {Id(id)} prop {p} = {rd.I32()}"; break; }
+            case FlightOp.PublicUpdatePropertyInt64:
+            case FlightOp.PublicUpdatePropertyBool:
+            case FlightOp.PublicUpdatePropertyFloat: { rd.U8(); uint id = rd.U32(); uint p = rd.U32(); s = $"{OpcodeName(op)} {Id(id)} prop {p}"; break; }
             case FlightOp.ServerMessage: { string t = rd.Str(); uint ct = rd.U32(); s = $"ServerMessage \"{t}\" (chat type {ct})"; break; }
             case FlightOp.PlayerCreate: s = $"PlayerCreate {Id(rd.U32())}"; break;
             case FlightOp.CharacterLogOff: s = "CharacterLogOff"; break;
@@ -733,7 +741,18 @@ internal static class FlightFormat
             loss = $" | resent in {s.InRetransmits} out {s.OutRetransmits}, resend asks server {s.InResendRequests} client {s.OutResendRequests}" +
                    (s.SendErrors > 0 ? $", SEND ERRORS {s.SendErrors}" : "");
         return $"-- 1s: in {s.InPackets} pk/{s.InMessages} msg ({s.InKept} kept), out {s.OutPackets} pk/{s.OutMessages} msg ({s.OutKept} kept){loss}" +
-               $" | m_cBusy {busy} (engine {s.ShadowBusy}) | item request {req} | attacking {atk} | gesture {ges}";
+               $" | m_cBusy {busy} (engine {s.ShadowBusy}) | item request {req} | attacking {atk} | gesture {ges}" + AnimQueues(s);
+    }
+
+    // The player's animation queues, when they were read (the 12-17 swing backlog, R-20261217-232733-5ad9).
+    private static string AnimQueues(in FlightSummary s)
+    {
+        if (s.AnimRead != 1) return "";
+        static string N(byte n) => n == 255 ? "over 200" : n.ToString(Inv);
+        string fps = float.IsNaN(s.Framerate) ? "nothing playing" : $"playing at {s.Framerate.ToString("0.##", Inv)} fps";
+        return $" | queue: {N(s.Motions)} motion(s)" + (s.Motions > 0 ? $" (first {Hex(s.HeadMotion)})" : "") +
+               $", {N(s.Anims)} anim(s)" + (s.Anims > 0 ? $" (first {Hex(s.HeadAnim)})" : "") +
+               $", counter {s.AnimCounter.ToString(Inv)}, {fps}";
     }
 
     private static string Busy(uint v) => unchecked((int)v) == FlightSummary.Unknown ? "?" : unchecked((int)v).ToString(Inv);

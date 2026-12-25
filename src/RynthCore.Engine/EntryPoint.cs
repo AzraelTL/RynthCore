@@ -338,6 +338,9 @@ public static class EntryPoint
             // Before AC's main thread resumes, so no dat or network unpack runs the stock
             // signed padding; a hot reload finds every site already patched.
             RunInitStep("large-address alignment fix", LargeAddressAlignmentPatch.Initialize);
+            // Palette::makeModifiedPalette's extra reference (eriknihlen's EoR palette leak fix), one
+            // byte per site; only with the launcher's "Fix AC's palette memory leak" checked.
+            RunInitStep("palette leak fix", PaletteLeakFix.Initialize);
             // DatFileShareHooks force-shares AC's data files at the CreateFile
             // layer so we can coexist with Decal-injected clients that other
             // launchers (Thwargle etc.) have already opened against the same
@@ -812,6 +815,12 @@ public static class EntryPoint
                 return;
             }
 
+            // The plugin files' antivirus scans (after an update every one is new) run on
+            // workers from here, during the hook steps, not one file at a time in
+            // LoadPlugins (Plugins/PluginFilePrefetch.cs).
+            if (Plugins.EngineSettings.EnablePlugins)
+                PluginFilePrefetch.Start(Plugins.EngineSettings.PluginPaths);
+
             // One-shot read-only string-anchor diagnostic. Runs only if the
             // user has dropped a candidate-string list at
             // %APPDATA%\RynthCore\string_anchors.txt — otherwise no-ops.
@@ -863,6 +872,13 @@ public static class EntryPoint
                 }
                 RunInitStep(name, action);
             }
+            // The device Reset hook goes in as soon as AC's device exists (login screens), so its
+            // full screen fallback is there for the world-entry Reset (2026-12-04, DeviceResetHook).
+            Step("device Reset hook (full screen fallback)", () =>
+            {
+                if (Plugins.EngineSettings.EnableD3D9Hook)
+                    D3D9.DeviceResetHook.StartEarlyWatch();
+            });
             Step("RynthAi action hooks", ClientActionHooks.Initialize);
             Step("client helper hooks", () => ClientHelperHooks.Probe());
             Step("login lifecycle hooks", LoginLifecycleHooks.Initialize);
@@ -891,6 +907,8 @@ public static class EntryPoint
             Step("account hooks", AccountHooks.Initialize);
             Step("client combat hooks", () => ClientCombatHooks.Probe());
             Step("selected-target hooks", SelectedTargetHooks.Initialize);
+            // A middle-click on the 3D view: the object under the cursor, for plugins (API v100 GetPlayerPick).
+            Step("smartbox mouse hooks", SmartBoxMouseHooks.Initialize);
             // Which item AC is dragging (AC keeps the old selection during a drag).
             Step("drag-start hook", DragDropHooks.Initialize);
             Step("smartbox hooks", SmartBoxHooks.Initialize);
@@ -932,12 +950,22 @@ public static class EntryPoint
             Step("vector-update hooks", VectorUpdateServerDispatchHooks.Initialize);
             Step("update-object-inventory hooks", UpdateObjectInventoryHooks.Initialize);
             Step("view-object-contents hooks", ViewObjectContentsHooks.Initialize);
+            // Loot put straight into a side pack leaves the open corpse's contents list, or the client
+            // deletes it 25 s after the corpse closes (2026-12-01).
+            Step("ground contents release", GroundContentsRelease.Initialize);
             // RenderUI::RenderObjects: the world overlays (nameplates, Nav3D markers) draw at
             // the start of AC's 2D UI pass, after all 3D incl. foliage (2026-10-04).
             Step("UI-pass overlay hook", AcUiPassHook.Initialize);
             // SmartBox::RenderNormalMode: the video patch (/rc video) skips AC's 3D scene on
             // request; off until asked. Kill switch: engine.json DisabledUiHooks ["VideoPatch"].
             Step("video patch hook", VideoPatch.Initialize);
+            // RenderDeviceD3D::SetFFAmbientColor32: a floor under AC's world ambient light that a
+            // plugin can set (API v91; RynthVision's dungeon light). No floor until one is set.
+            // Kill switch: engine.json DisabledUiHooks ["AmbientLight"].
+            Step("ambient light hook", AmbientLight.Initialize);
+            // CEnvCell::GetDrawnThisFrame: where AC keeps its draw stamps, so the nameplates can hide what is
+            // behind walls (2026-11-04, report R-20261105-020337-67aa). A read, not a hook; no match = cell lists only.
+            Step("cell sight (nameplates)", AcCellSight.Initialize);
             Step("vendor hooks", VendorHooks.Initialize);
             Step("chat callback hooks", ChatCallbackHooks.Initialize);
             // Flight recorder (Net/FlightRecorder.cs): before the packet hooks that feed it.
@@ -979,14 +1007,14 @@ public static class EntryPoint
                 RynthLog.Info("InitWorker: stand-down complete - this client runs as a Decal client; RynthCore stays idle.");
                 return;
             }
-            if (Plugins.EngineSettings.EnablePlugins)
-            {
-                RynthLog.Info("InitWorker DIAG — calling PluginManager.LoadPlugins.");
-                PluginManager.LoadPlugins(engineDir);
-                RynthLog.Info("InitWorker DIAG — PluginManager.LoadPlugins returned.");
-            }
-            else
-                RynthLog.Info("InitWorker: plugin loading disabled via engine.json (EnablePlugins=false).");
+            // Panel layout per character (UI/PanelLayout): before the EndScene hook, so the first
+            // frame already asks for the right layout (after a hot reload, the character's).
+            UI.PanelLayout.Initialize();
+
+            // The first font atlas bakes now, during the world load, instead of after the
+            // EndScene hook's warm-up (~2 s of every login; ImGuiFonts.StartInitialBake).
+            if (WillRunImGui())
+                ImGuiBackend.EngineFrameController.StartEarlyFontBake();
 
             // Defer D3D9 hooking until after character login. By that point
             // the game's device is fully initialized and stable, avoiding the
@@ -1002,12 +1030,17 @@ public static class EntryPoint
             // viewport platform/renderer. Avalonia floating panels still
             // work because they ride a separate LayeredWindow (GDI), not
             // the D3D9 swap chain.
+            //
+            // Subscribed before the plugins load (2026-11-02): the EndScene hook, ImGui and the
+            // engine's panels don't need them, and a login during a slow load (15-20 s after an
+            // update) used to wait for all of it. The plugin pump still starts only once they
+            // are loaded (OpenPluginPumpGate), so InitPlugins sees the whole list.
             if (InitAborted()) return;
             LoginLifecycleHooks.LoginComplete += RunPostLoginBootstrap;
 
             // ── Fast-login race guard (first launch, initCount==1) ───────────
             // AC's SendLoginCompleteNotification can fire DURING the ~9 s
-            // hook-init / plugin-load window above — i.e. BEFORE the line above
+            // hook-init window above (before 2026-11-02 the plugin load too) — i.e. BEFORE the line above
             // subscribed RunPostLoginBootstrap. SignalLoginComplete raises the
             // event exactly once and does NOT replay for late subscribers, so a
             // fast login leaves RunPostLoginBootstrap never called: no EndScene
@@ -1023,6 +1056,17 @@ public static class EntryPoint
                 RynthLog.Info("D3D9: LoginComplete already observed before the bootstrap handler subscribed (fast-login race) — starting bootstrapper directly.");
                 RunPostLoginBootstrap();
             }
+
+            if (InitAborted()) return;
+            if (Plugins.EngineSettings.EnablePlugins)
+            {
+                RynthLog.Info("InitWorker DIAG — calling PluginManager.LoadPlugins.");
+                PluginManager.LoadPlugins(engineDir);
+                RynthLog.Info("InitWorker DIAG — PluginManager.LoadPlugins returned.");
+            }
+            else
+                RynthLog.Info("InitWorker: plugin loading disabled via engine.json (EnablePlugins=false).");
+            OpenPluginPumpGate(PumpGatePluginsLoaded);
 
             RynthLog.Info($"InitWorker: post-init checkpoint, _initCount={_initCount}");
             if (InitAborted()) return;
@@ -1207,6 +1251,7 @@ public static class EntryPoint
                 if (HasPluginDll("RynthCore.Plugin.RynthChat.dll"))
                 {
                     ImGuiBackend.Panels.ChatFace.Register();
+                    ImGuiBackend.Panels.ChatWindowFace.RegisterAll();   // "Chat 2".."Chat 7", the extra chat windows
                     ImGuiBackend.Panels.ChatFiltersFace.Register();
                     ImGuiBackend.Panels.ChatDiscordFace.Register();
                 }
@@ -1224,6 +1269,7 @@ public static class EntryPoint
                     ImGuiBackend.Panels.MonstersFace.Register();
                     ImGuiBackend.Panels.NavFace.Register();
                     ImGuiBackend.Panels.ItemsFace.Register();
+                    ImGuiBackend.Panels.ItemToolFace.Register();   // chest looter + Quick give (RynthAi's Item Tool)
                     // Load the dashboard state file here, not on AC's thread. NOT through
                     // RynthAiPanel: see the dispatcher invariant above ChatModel.EnsureSettingsLoaded.
                     RynthAiDashboardState.EnsureLoaded();
@@ -1312,7 +1358,11 @@ public static class EntryPoint
         {
             try
             {
-                if (!EngineThreads.Sleep(DecalCoexistencePluginInitDelay))
+                // In short steps that watch the pump's stop flag: a teardown in these seconds
+                // (a reload right after login) then finds this thread gone at once rather than
+                // after the delay, and plugins are never initialised for a dying generation
+                // (StopTickPumpAndJoin, PluginShutdownGate).
+                if (!SleepUnlessPumpStopRequested(DecalCoexistencePluginInitDelay))
                     return;
 
                 // Reseed the qualities pointer from the live player object
@@ -1468,10 +1518,8 @@ public static class EntryPoint
                 $"D3D9: Decal coexistence — '{DecalDetection.DetectedModule}' loaded, " +
                 "skipping EndScene hook and ImGui init. " +
                 "In-game overlay bars are disabled; Avalonia floating panels still work.");
-            if (Plugins.EngineSettings.EnablePlugins)
-                InitPluginsForDecalCoexistence();
-            else
-                RynthLog.Info("DecalCoexistence: plugin pump disabled via engine.json (EnablePlugins=false).");
+            _pumpForDecal = true;
+            OpenPluginPumpGate(PumpGateLogin);
             return;
         }
 
@@ -1482,6 +1530,41 @@ public static class EntryPoint
         }
         RynthLog.Info("D3D9: Login complete — starting D3D9 bootstrapper.");
         D3D9Bootstrapper.Start();
+        OpenPluginPumpGate(PumpGateLogin);
+    }
+
+    // The plugin pump's two conditions (2026-11-02): login (RunPostLoginBootstrap) and the
+    // plugins loaded (InitWorker, after LoadPlugins, or at once without plugins). The
+    // bootstrap now runs as soon as login comes, which can be while the plugins still load;
+    // the pump waits for both, so InitPlugins never runs on a half-built list.
+    private const int PumpGateLogin = 1;
+    private const int PumpGatePluginsLoaded = 2;
+    private static int _pumpGate;
+    private static bool _pumpForDecal;   // written before the login bit is set
+
+    private static void OpenPluginPumpGate(int condition)
+    {
+        const int both = PumpGateLogin | PumpGatePluginsLoaded;
+        int before = Interlocked.Or(ref _pumpGate, condition);
+        if (before == both)
+            return;   // opened already
+        if ((before | condition) != both)
+        {
+            if (condition == PumpGateLogin && Plugins.EngineSettings.EnablePlugins)
+                RynthLog.Info("NormalPluginPump: login came while the plugins load; it starts once they are loaded (the EndScene hook and ImGui start now).");
+            return;
+        }
+        if (EngineLifecycle.IsShuttingDown)
+            return;
+
+        if (_pumpForDecal)
+        {
+            if (Plugins.EngineSettings.EnablePlugins)
+                InitPluginsForDecalCoexistence();
+            else
+                RynthLog.Info("DecalCoexistence: plugin pump disabled via engine.json (EnablePlugins=false).");
+            return;
+        }
 
         // 2026-05-16: the plugin lifecycle no longer ticks from the EndScene
         // path. The 2026-05-10 design ran InitPlugins/ProcessPendingActions/
@@ -1500,6 +1583,14 @@ public static class EntryPoint
         else
             RynthLog.Info("NormalPluginPump: disabled via engine.json (EnablePlugins=false).");
     }
+
+    /// <summary>
+    /// The D3D9 path will make an ImGui context after login: the EndScene hook and the ImGui
+    /// backend are on, cimgui is loaded and Decal isn't in the way. Init worker.
+    /// </summary>
+    private static bool WillRunImGui() =>
+        Plugins.EngineSettings.EnableD3D9Hook && Plugins.EngineSettings.EnableImGuiBackend
+        && _imGuiNativeHandle != IntPtr.Zero && !UseDecalCoexistencePath();
 
     private static int _decalInGameLogged;
 
@@ -1601,10 +1692,13 @@ public static class EntryPoint
     internal static bool StopTickPumpAndJoin(int timeoutMs = 2000)
     {
         Compatibility.GameTickHooks.HeadlessPrefetch = false;   // no more prefetch work once teardown starts
+        // Before the null check: a pump that starts after this (a login bootstrap racing the
+        // teardown) leaves its loop at once instead of ticking a generation being torn down.
+        Interlocked.Exchange(ref _tickPumpStopRequested, 1);
         if (_tickPumpThread == null)
             return true;
-
-        Interlocked.Exchange(ref _tickPumpStopRequested, 1);
+        if (_tickPumpThread == Thread.CurrentThread)
+            return Volatile.Read(ref _tickPumpExited) != 0;   // never wait for itself
 
         long deadline = Environment.TickCount64 + timeoutMs;
         while (Volatile.Read(ref _tickPumpExited) == 0 && Environment.TickCount64 < deadline)
@@ -1612,8 +1706,29 @@ public static class EntryPoint
 
         bool exited = Volatile.Read(ref _tickPumpExited) != 0;
         if (!exited)
-            RynthLog.Plugin($"DecalCoexistence: tick pump did NOT exit within {timeoutMs}ms.");
+            RynthLog.Plugin($"Plugin tick pump did NOT exit within {timeoutMs}ms{DescribePumpInside()}.");
         return exited;
+    }
+
+    private static string DescribePumpInside()
+    {
+        try { string? inside = Plugins.PluginManager.DescribePumpDispatch(); return inside != null ? " (" + inside + ")" : ""; }
+        catch { return ""; }
+    }
+
+    /// <summary>
+    /// For PluginManager.ShutdownAll: stops the plugin pump if it is still running, waits up
+    /// to <paramref name="timeoutMs"/> for its frame in flight, and says whether the plugins
+    /// may be shut down now (PluginShutdownGate). At once when the pump already stopped (every
+    /// EngineLifecycle.Shutdown stops it first) or never started.
+    /// </summary>
+    internal static Plugins.PluginShutdownGate.Verdict StopTickPumpForPluginShutdown(int timeoutMs)
+    {
+        Thread? pump = _tickPumpThread;
+        bool onPump = pump != null && pump == Thread.CurrentThread;
+        if (pump != null && !onPump && Volatile.Read(ref _tickPumpExited) == 0)
+            StopTickPumpAndJoin(timeoutMs);
+        return Plugins.PluginShutdownGate.Decide(pump != null, Volatile.Read(ref _tickPumpExited) != 0, onPump);
     }
 
     /// <summary>
@@ -1628,6 +1743,22 @@ public static class EntryPoint
     internal static void RequestTickPumpStop()
     {
         Interlocked.Exchange(ref _tickPumpStopRequested, 1);
+    }
+
+    /// <summary>
+    /// Sleeps <paramref name="total"/> in steps of at most 100 ms. False (stop now) as soon as
+    /// the pump's stop is requested or the engine's threads are stopped.
+    /// </summary>
+    private static bool SleepUnlessPumpStopRequested(TimeSpan total)
+    {
+        long end = Environment.TickCount64 + (long)total.TotalMilliseconds;
+        while (Volatile.Read(ref _tickPumpStopRequested) == 0)
+        {
+            long left = end - Environment.TickCount64;
+            if (left <= 0) return true;
+            if (!EngineThreads.Sleep((int)Math.Min(left, 100))) return false;
+        }
+        return false;
     }
 
     private static Thread? _initThread;
@@ -1861,8 +1992,71 @@ public static class EntryPoint
         }
     }
 
+    // The log stays open while the engine runs (2026-11-02). Opened and closed for every line, it made
+    // Windows Defender rescan the whole file (2-4 MB) on each close, dozens of times a second per client
+    // in a fight: two cores for five clients. Each line is still flushed to the OS at once. Delete sharing
+    // lets the next engine's startup rotation rename it; after shutdown (CloseLogFile) every line opens
+    // and closes the file again, so an unloaded engine never holds it. Under LogLock.
+    private static FileStream? _logStream;
+    private static bool _logStreamClosed;
+    // The open handle follows a renamed file: the startup rotation (LogPaths.RotateAtStartup) runs
+    // after the first lines are written, so it lets go first (ReleaseLogFile); and the path is checked
+    // every LogPathCheckMs, so a file moved or deleted by anything else is reopened at its path
+    // (2026-11-02: a reload's rotation left a client writing into its .log.old).
+    private const long LogPathCheckMs = 2000;
+    private static long _logPathCheckedAt;
+
+    /// <summary>Lets go of the open log (the next line opens it again). Before the log is renamed.</summary>
+    internal static void ReleaseLogFile()
+    {
+        lock (LogLock)
+        {
+            try { _logStream?.Dispose(); } catch { }
+            _logStream = null;
+        }
+    }
+
+    /// <summary>EngineLifecycle's last step: lines after it open and close the file each time.</summary>
+    internal static void CloseLogFile()
+    {
+        lock (LogLock)
+        {
+            _logStreamClosed = true;
+            try { _logStream?.Dispose(); } catch { }
+            _logStream = null;
+        }
+    }
+
     private static void AppendWithRetry(string line)
     {
+        byte[] bytes = System.Text.Encoding.UTF8.GetBytes(line);
+        if (!_logStreamClosed)
+        {
+            try
+            {
+                long now = Environment.TickCount64;
+                if (_logStream != null && now - _logPathCheckedAt >= LogPathCheckMs)
+                {
+                    _logPathCheckedAt = now;
+                    if (!File.Exists(LogPaths.LogFilePath)) { try { _logStream.Dispose(); } catch { } _logStream = null; }
+                }
+                _logStream ??= new FileStream(
+                    LogPaths.LogFilePath,
+                    FileMode.Append,
+                    FileAccess.Write,
+                    FileShare.ReadWrite | FileShare.Delete);
+                _logStream.Seek(0, SeekOrigin.End);   // the loader and the injector append to it too
+                _logStream.Write(bytes, 0, bytes.Length);
+                _logStream.Flush();
+                return;
+            }
+            catch
+            {
+                try { _logStream?.Dispose(); } catch { }
+                _logStream = null;   // the open-per-line path below, and a fresh handle next line
+            }
+        }
+
         // Retry briefly to tolerate concurrent writers (loader DLL, injector
         // process). FileShare.ReadWrite on each open lets multiple writers
         // append; the small delays smooth over rare lock collisions.
@@ -1876,7 +2070,6 @@ public static class EntryPoint
                     FileMode.Append,
                     FileAccess.Write,
                     FileShare.ReadWrite);
-                byte[] bytes = System.Text.Encoding.UTF8.GetBytes(line);
                 fs.Write(bytes, 0, bytes.Length);
                 return;
             }

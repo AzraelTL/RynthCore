@@ -10,6 +10,7 @@
                                jump, then stale ones dropped while stops and cancels still run
       AddressSpace.cs          the largest-free-block fold (and one live walk of this process)
       ActionRing.cs            the action ring itself: teardown reserve, refusal in a transition
+      AttackCancelSlot.cs      a cancel goes out at once and takes back the attacks queued before it
       CastStopRules.cs         a cast waits for a movement stop queued at or before it
       MutatorGate.cs           queue-or-call for every mutator (plus a source scan of the call sites)
       ReleasedObjectRetention  identify data kept 10 min after a client release
@@ -22,7 +23,12 @@
       IdRequester.cs           the engine-send marker that tags every engine 0xC8
       DumpBudget.cs            the full OOM dump needs free space and a cap on dumps across clients
       PumpGuards.cs            TickAll's own steps are caught (logged once, then counted); the hang
-                               report names the plugin call the pump is inside
+                               report names the plugin call the pump is inside; PluginShutdownGate:
+                               plugins are shut down only once the pump stopped (plus source scans
+                               of EngineLifecycle's step order and ShutdownAll's gate)
+      NativeAttackRearm.cs     the native attack clears a stuck attack-in-progress flag (after a stance
+                               change, or 2 s with no swing) and only goes out in Melee/Missile (plus
+                               a source scan of ClientCombatHooks / CombatModeHooks using it)
     Run: dotnet run -c Release   (exit 0 = pass, 1 = fail)
   -->
   <PropertyGroup>
@@ -36,11 +42,16 @@
 
   <ItemGroup>
     <Compile Include="..\..\src\RynthCore.Engine\Compatibility\PendingIdQueue.cs" Link="Engine\PendingIdQueue.cs" />
+    <Compile Include="..\..\src\RynthCore.Engine\Compatibility\PlayerDescWait.cs" Link="Engine\PlayerDescWait.cs" />
     <Compile Include="..\..\src\RynthCore.Engine\Compatibility\AutoIdEligibility.cs" Link="Engine\AutoIdEligibility.cs" />
     <Compile Include="..\..\src\RynthCore.Engine\MainThreadFreezeRule.cs" Link="Engine\MainThreadFreezeRule.cs" />
     <Compile Include="..\..\src\RynthCore.Engine\Compatibility\WorldTransitionState.cs" Link="Engine\WorldTransitionState.cs" />
     <Compile Include="..\..\src\RynthCore.Engine\Compatibility\AddressSpace.cs" Link="Engine\AddressSpace.cs" />
     <Compile Include="..\..\src\RynthCore.Engine\Compatibility\ActionRing.cs" Link="Engine\ActionRing.cs" />
+    <Compile Include="..\..\src\RynthCore.Engine\Compatibility\AttackCancelSlot.cs" Link="Engine\AttackCancelSlot.cs" />
+    <Compile Include="..\..\src\RynthCore.Engine\Compatibility\GestureDeferRule.cs" Link="Engine\GestureDeferRule.cs" />
+    <Compile Include="..\..\src\RynthCore.Engine\Compatibility\MotionQueueWatch.cs" Link="Engine\MotionQueueWatch.cs" />
+    <Compile Include="..\..\src\RynthCore.Engine\Compatibility\SwingHoldRule.cs" Link="Engine\SwingHoldRule.cs" />
     <Compile Include="..\..\src\RynthCore.Engine\Compatibility\CastStopRules.cs" Link="Engine\CastStopRules.cs" />
     <Compile Include="..\..\src\RynthCore.Engine\Compatibility\MutatorGate.cs" Link="Engine\MutatorGate.cs" />
     <Compile Include="..\..\src\RynthCore.Engine\Compatibility\ReleasedObjectRetention.cs" Link="Engine\ReleasedObjectRetention.cs" />
@@ -50,8 +61,11 @@
     <Compile Include="..\..\src\RynthCore.Engine\Compatibility\AutoIdPolicy.cs" Link="Engine\AutoIdPolicy.cs" />
     <Compile Include="..\..\src\RynthCore.Engine\Compatibility\AutoIdDrain.cs" Link="Engine\AutoIdDrain.cs" />
     <Compile Include="..\..\src\RynthCore.Engine\DumpBudget.cs" Link="Engine\DumpBudget.cs" />
+    <Compile Include="..\..\src\RynthCore.Engine\HangDumpCommand.cs" Link="Engine\HangDumpCommand.cs" />
+    <Compile Include="..\..\src\RynthCore.Engine\ImGui\FontPixels.cs" Link="Engine\FontPixels.cs" />
     <Compile Include="..\..\src\RynthCore.Engine\Net\IdRequester.cs" Link="Engine\IdRequester.cs" />
     <Compile Include="..\..\src\RynthCore.Engine\Plugins\PumpGuards.cs" Link="Engine\PumpGuards.cs" />
+    <Compile Include="..\..\src\RynthCore.Engine\Compatibility\NativeAttackRearm.cs" Link="Engine\NativeAttackRearm.cs" />
   </ItemGroup>
 
 </Project>

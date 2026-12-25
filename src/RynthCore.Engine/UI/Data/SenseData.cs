@@ -3,12 +3,15 @@
 //  Sense, our take on Virindi Sense: a watch list of names, and every object
 //  the client knows about, anywhere, whose name matches one.
 //
-//    SenseStore    the watch list and the alert settings, in
+//    SenseStore    the watch list, the alert settings and the panel's look
+//                  (full, compact, collapsed), in
 //                  %LocalAppData%\RynthCore\sense.txt (read and written on
-//                  UiBackgroundWriter, never on AC's render thread).
-//    SensePattern  one term, case-insensitive. Without wildcards the name only
-//                  has to contain it ("drake" finds "Dragon's Isle Drake");
-//                  with * or ? the whole name must match ("Drake*", "?ire Ant").
+//                  UiBackgroundWriter, never on AC's render thread; the text
+//                  format is SenseFile in SenseModel.cs).
+//    SensePattern  (SenseModel.cs) one term, case-insensitive. Without wildcards
+//                  the name only has to contain it ("drake" finds "Dragon's Isle
+//                  Drake"); with * or ? the whole name must match ("Drake*");
+//                  Exact (2026-11-26): the whole name is the term ("Drake" only).
 //    SenseSource   the scan: on the plugin pump thread at 2 Hz, reading only the
 //                  engine's main-thread snapshots (LiveObjectIds, the identity,
 //                  position, PWD and attackable snapshots, the player pose),
@@ -43,60 +46,15 @@ using RynthCore.Engine.Compatibility;
 
 namespace RynthCore.Engine.UI.Data;
 
-/// <summary>One watch-list term. Immutable.</summary>
-internal sealed class SensePattern
-{
-    public SensePattern(string text, bool enabled)
-    {
-        Text = (text ?? string.Empty).Trim();
-        Enabled = enabled;
-        IsGlob = Text.IndexOfAny(Wildcards) >= 0;
-    }
-
-    private static readonly char[] Wildcards = { '*', '?' };
-
-    public string Text { get; }
-    public bool Enabled { get; }
-    /// <summary>True when the term has * or ?: the whole name must match it.</summary>
-    public bool IsGlob { get; }
-
-    public bool Matches(string name)
-    {
-        if (Text.Length == 0 || string.IsNullOrEmpty(name)) return false;
-        return IsGlob ? Glob(name, Text) : name.Contains(Text, StringComparison.OrdinalIgnoreCase);
-    }
-
-    /// <summary>
-    /// Case-insensitive whole-string match of <paramref name="s"/> against
-    /// <paramref name="p"/> (* any run, ? one character). Iterative, backtracking
-    /// only to the last *; no allocation.
-    /// </summary>
-    internal static bool Glob(string s, string p)
-    {
-        int si = 0, pi = 0, star = -1, mark = 0;
-        while (si < s.Length)
-        {
-            if (pi < p.Length && p[pi] == '*') { star = pi++; mark = si; }
-            else if (pi < p.Length && (p[pi] == '?' || Same(p[pi], s[si]))) { si++; pi++; }
-            else if (star >= 0) { pi = star + 1; si = ++mark; }
-            else return false;
-        }
-        while (pi < p.Length && p[pi] == '*') pi++;
-        return pi == p.Length;
-    }
-
-    private static bool Same(char a, char b) => a == b || char.ToUpperInvariant(a) == char.ToUpperInvariant(b);
-}
-
 /// <summary>
-/// The watch list and alert settings. Edited on AC's thread (the face, /rc sense),
-/// read by the scan on the pump thread: the term list is an immutable array
+/// The watch list, alert settings and the panel's look. Edited on AC's thread (the face,
+/// /rc sense), read by the scan on the pump thread: the term list is an immutable array
 /// swapped whole, with a version the scan compares. File I/O on UiBackgroundWriter.
 /// </summary>
 internal static class SenseStore
 {
-    public const int MaxTerms = 40;
-    public const int MaxTermLength = 64;
+    public const int MaxTerms = SenseFile.MaxTerms;
+    public const int MaxTermLength = SenseFile.MaxTermLength;
 
     private static readonly object Sync = new();
     private static SensePattern[] _terms = Array.Empty<SensePattern>();
@@ -105,6 +63,7 @@ internal static class SenseStore
     private static bool _loadQueued;
     private static volatile bool _alertChat;
     private static volatile bool _alertBeep;
+    private static volatile int _layout;   // SenseLayoutMode
     private static bool _alertSubscribed;
 
     /// <summary>The current terms (never null; do not modify). Any thread.</summary>
@@ -121,6 +80,9 @@ internal static class SenseStore
     /// <summary>The system beep when a new match appears (off by default).</summary>
     public static bool AlertBeep => _alertBeep;
 
+    /// <summary>How the panel looks: full (the default), compact or collapsed. Any thread.</summary>
+    public static SenseLayoutMode Layout => (SenseLayoutMode)_layout;
+
     public static bool AnyEnabled
     {
         get
@@ -131,8 +93,16 @@ internal static class SenseStore
         }
     }
 
-    private static string FilePath =>
+    /// <summary>Another folder for sense.txt (RynthHost keeps its own copy); null in the engine.</summary>
+    internal static string? FolderOverride;
+
+    /// <summary>The list to start from while <see cref="FolderOverride"/> has none yet (read only): the game's.</summary>
+    internal static string? SeedFile;
+
+    internal static string DefaultPath =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RynthCore", "sense.txt");
+
+    private static string FilePath => FolderOverride is { } folder ? Path.Combine(folder, "sense.txt") : DefaultPath;
 
     /// <summary>Queues the one-time read off the calling thread. Any thread; cheap after the first call.</summary>
     public static void EnsureLoadQueued()
@@ -148,44 +118,12 @@ internal static class SenseStore
 
     private static void LoadNow()
     {
-        var list = new List<SensePattern>();
-        bool chat = false, beep = false;
+        SenseFileData data = new();
         try
         {
             string path = FilePath;
-            if (File.Exists(path))
-            {
-                foreach (string raw in File.ReadAllLines(path))
-                {
-                    string line = raw.Trim();
-                    if (line.Length == 0 || line.StartsWith('#')) continue;
-                    int eq = line.IndexOf('=');
-                    if (eq <= 0) continue;
-                    string key = line[..eq].Trim();
-                    string val = line[(eq + 1)..];
-                    switch (key)
-                    {
-                        case "alertChat": chat = val.Trim() == "1"; break;
-                        case "alertBeep": beep = val.Trim() == "1"; break;
-                        case "term":
-                        {
-                            // term=1|pattern (1 on, 0 off); a bare term=pattern is on.
-                            bool on = true;
-                            string text = val;
-                            int bar = val.IndexOf('|');
-                            if (bar is 1 && (val[0] == '0' || val[0] == '1'))
-                            {
-                                on = val[0] == '1';
-                                text = val[2..];
-                            }
-                            text = Clean(text);
-                            if (text.Length > 0 && list.Count < MaxTerms && IndexOf(list, text) < 0)
-                                list.Add(new SensePattern(text, on));
-                            break;
-                        }
-                    }
-                }
-            }
+            if (!File.Exists(path) && SeedFile is { } seed) path = seed;
+            if (File.Exists(path)) data = SenseFile.Parse(File.ReadAllLines(path));
         }
         catch (Exception ex)
         {
@@ -194,55 +132,110 @@ internal static class SenseStore
 
         lock (Sync)
         {
-            Volatile.Write(ref _terms, list.ToArray());
-            _alertChat = chat;
-            _alertBeep = beep;
+            Volatile.Write(ref _terms, data.Terms.ToArray());
+            _alertChat = data.AlertChat;
+            _alertBeep = data.AlertBeep;
+            _layout = (int)data.Layout;
             Interlocked.Increment(ref _version);
             _loaded = true;
         }
         SyncAlertSubscription();
     }
 
-    private static string Clean(string text)
-    {
-        text = (text ?? string.Empty).Replace('\r', ' ').Replace('\n', ' ').Trim();
-        return text.Length > MaxTermLength ? text[..MaxTermLength] : text;
-    }
-
-    private static int IndexOf(IReadOnlyList<SensePattern> list, string text)
-    {
-        for (int i = 0; i < list.Count; i++)
-            if (string.Equals(list[i].Text, text, StringComparison.OrdinalIgnoreCase)) return i;
-        return -1;
-    }
-
     /// <summary>
-    /// Adds a term (switched on). An existing term with the same text is switched
-    /// on instead. False when the text is empty, the list is full or not loaded yet.
+    /// Adds a term (switched on; <paramref name="exact"/>: whole name only). An existing term with
+    /// the same text is switched on instead, keeping how it matches. False when the text is empty,
+    /// the list is full or not loaded yet.
     /// </summary>
-    public static bool Add(string text, out string message)
+    public static bool Add(string text, out string message, bool exact = false)
     {
-        text = Clean(text);
+        text = SenseFile.Clean(text);
         if (!_loaded) { message = "The watch list is still loading."; return false; }
         if (text.Length == 0) { message = "Type a name first."; return false; }
         lock (Sync)
         {
             SensePattern[] cur = _terms;
-            int at = IndexOf(cur, text);
+            int at = SenseFile.IndexOf(cur, text);
             if (at >= 0)
             {
                 message = cur[at].Enabled ? $"\"{cur[at].Text}\" is already on the list." : $"\"{cur[at].Text}\" switched on.";
-                if (!cur[at].Enabled) Replace(at, new SensePattern(cur[at].Text, true));
+                if (cur[at].Exact != exact)
+                    message += cur[at].Exact ? " It matches the exact name only (Exact is on)." : " It matches names containing it (Exact is off).";
+                if (!cur[at].Enabled) Replace(at, cur[at].WithEnabled(true));
                 return true;
             }
             if (cur.Length >= MaxTerms) { message = $"The list is full ({MaxTerms} terms)."; return false; }
             var next = new SensePattern[cur.Length + 1];
             Array.Copy(cur, next, cur.Length);
-            next[^1] = new SensePattern(text, true);
+            next[^1] = new SensePattern(text, true, exact);
             Publish(next);
-            message = $"Watching for \"{text}\".";
+            message = exact ? $"Watching for \"{text}\" (exact name)." : $"Watching for \"{text}\".";
             return true;
         }
+    }
+
+    /// <summary>
+    /// The selected object's name onto the list (the panel's "Add selected" button and /rc sense
+    /// addselected): a monster, NPC, item, portal, anything the client has a name for. An exact
+    /// term since 2026-11-26 (the name was taken from the very object, so "Drake" doesn't also find
+    /// "Drake Hatchling"); <paramref name="exact"/> false ("/rc sense addselected contains") adds it
+    /// as a contains term. AC's thread (reads the selection and the name snapshot only).
+    /// </summary>
+    public static bool AddSelected(out string message, bool exact = true)
+    {
+        uint id = ClientHelperHooks.GetSelectedItemId();
+        if (id == 0) { message = "Select something in game first (a monster, an item...), then Add selected."; return false; }
+        if (!ClientObjectHooks.TryGetSnapshotName(id, out string name) || string.IsNullOrWhiteSpace(name))
+        {
+            message = "The selected object has no name the client knows yet; try again in a moment.";
+            return false;
+        }
+        return Add(name, out message, exact);
+    }
+
+    /// <summary>Where Virindi Sense keeps its list on this PC.</summary>
+    public static string VirindiSensePath =>
+        _virindiSensePath ??= SenseImport.DefaultPath(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments));
+
+    private static string? _virindiSensePath;
+
+    /// <summary>True when Virindi Sense's list is where it keeps it (a file check; not on AC's thread every frame).</summary>
+    public static bool VirindiSenseListExists()
+    {
+        try { return File.Exists(VirindiSensePath); } catch { return false; }
+    }
+
+    /// <summary>
+    /// Reads a Virindi Sense list (<paramref name="file"/>, or its usual place when empty) on
+    /// UiBackgroundWriter and adds its names (SenseImport). <paramref name="done"/> gets the line to
+    /// show and whether it worked, on that thread. Any thread.
+    /// </summary>
+    public static void ImportVirindiSense(string? file, Action<string, bool> done)
+    {
+        if (!_loaded) { done("The watch list is still loading. Try again in a moment.", false); return; }
+        string path = string.IsNullOrWhiteSpace(file) ? VirindiSensePath : file.Trim();
+        UiBackgroundWriter.Enqueue("sense list (import)", () =>
+        {
+            List<string> names;
+            try
+            {
+                if (!File.Exists(path)) { done(SenseImport.NotFound(path), false); return; }
+                names = SenseImport.Parse(File.ReadAllLines(path));
+            }
+            catch (Exception ex)
+            {
+                done($"Couldn't read {path}: {ex.Message}", false);
+                return;
+            }
+            SenseMerge m;
+            lock (Sync)
+            {
+                m = SenseImport.Merge(_terms, names);
+                if (m.Added > 0) Publish(m.Terms);
+            }
+            RynthLog.UI($"Sense: imported {path}: {names.Count} names, {m.Added} added, {m.AlreadyThere} already there, {m.NoRoom} no room");
+            done(SenseImport.Reply(m, names.Count, path), names.Count > 0);
+        });
     }
 
     public static void SetEnabled(int index, bool enabled)
@@ -251,7 +244,18 @@ internal static class SenseStore
         {
             SensePattern[] cur = _terms;
             if ((uint)index >= (uint)cur.Length || cur[index].Enabled == enabled) return;
-            Replace(index, new SensePattern(cur[index].Text, enabled));
+            Replace(index, cur[index].WithEnabled(enabled));
+        }
+    }
+
+    /// <summary>Exact match on or off for one term (its chip's Exact box). Saved with the list.</summary>
+    public static void SetExact(int index, bool exact)
+    {
+        lock (Sync)
+        {
+            SensePattern[] cur = _terms;
+            if ((uint)index >= (uint)cur.Length || cur[index].Exact == exact) return;
+            Replace(index, cur[index].WithExact(exact));
         }
     }
 
@@ -268,6 +272,16 @@ internal static class SenseStore
         }
     }
 
+    /// <summary>Empties the watch list (the gear's "Remove all names").</summary>
+    public static void Clear()
+    {
+        lock (Sync)
+        {
+            if (_terms.Length == 0) return;
+            Publish(Array.Empty<SensePattern>());
+        }
+    }
+
     public static void SetAlerts(bool chat, bool beep)
     {
         if (chat == _alertChat && beep == _alertBeep) return;
@@ -275,6 +289,19 @@ internal static class SenseStore
         _alertBeep = beep;
         SyncAlertSubscription();
         Save();
+    }
+
+    /// <summary>
+    /// Sets the panel's look and saves it with the list. False (nothing changes) while the list is
+    /// still loading: the file would be written before it was read. Any thread.
+    /// </summary>
+    public static bool SetLayout(SenseLayoutMode mode)
+    {
+        if (!_loaded) return false;
+        if ((int)mode == _layout) return true;
+        _layout = (int)mode;
+        Save();
+        return true;
     }
 
     // Under Sync.
@@ -322,18 +349,11 @@ internal static class SenseStore
     {
         try
         {
-            SensePattern[] terms = Terms;
-            var sb = new StringBuilder();
-            sb.AppendLine("# RynthCore Sense watch list - auto-generated, hand-edits OK. /rc sense in game.");
-            sb.AppendLine("# term=1|name (1 on, 0 off). No * or ?: the name contains it. With * or ?: the whole name matches.");
-            sb.AppendLine(_alertChat ? "alertChat=1" : "alertChat=0");
-            sb.AppendLine(_alertBeep ? "alertBeep=1" : "alertBeep=0");
-            foreach (SensePattern t in terms)
-                sb.Append("term=").Append(t.Enabled ? '1' : '0').Append('|').AppendLine(t.Text);
+            string text = SenseFile.Format(Terms, _alertChat, _alertBeep, Layout);
             string path = FilePath;
             string? dir = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            File.WriteAllText(path, sb.ToString());
+            AtomicFile.WriteAllText(path, text);
         }
         catch (Exception ex)
         {
@@ -673,7 +693,7 @@ internal sealed class SenseSource : UiSource<SenseView>
         if (coords.Length > 0) sb.Append(coords).Append("  ");
         sb.Append("landblock ").Append((cell >> 16).ToString("X4", CultureInfo.InvariantCulture))
           .Append(", cell 0x").Append(cell.ToString("X8", CultureInfo.InvariantCulture)).Append('\n');
-        sb.Append("Matches \"").Append(term.Text).Append("\"\n");
+        sb.Append("Matches \"").Append(term.Text).Append(term.Exact ? "\" (exact name)\n" : "\"\n");
         sb.Append("Click to select it.");
         return sb.ToString();
     }

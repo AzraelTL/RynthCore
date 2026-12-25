@@ -69,11 +69,13 @@ internal sealed class InventoryItem
     /// <summary>The PublicWeenieDesc's object-description flags (ObjectDescriptionFlag).</summary>
     public uint Bitfield;
     public int Burden, Stack, MaxStack, ItemsCapacity, MaterialType;
+    /// <summary>Uses left / most uses: kits, lockpicks, essences (salvage: units). MaxUses 0 = none.</summary>
+    public int Uses, MaxUses;
     public float Workmanship;
     public string Name = string.Empty;
     /// <summary>Lower-case name, for the search box.</summary>
     public string SearchName = string.Empty;
-    /// <summary>The count drawn on the icon ("" for a single item).</summary>
+    /// <summary>The count drawn on the icon: the stack, or a kit's uses left, as AC draws them ("" for neither).</summary>
     public string StackText = string.Empty;
     public InventoryCategory Category;
     public bool IsPack => ItemsCapacity > 0;
@@ -94,7 +96,10 @@ internal sealed class InventoryItem
         && Type == f.Type && Value == f.Value && Icon == f.Icon && Wcid == f.Wcid && SpellId == f.SpellId
         && Useability == f.Useability && Burden == f.Burden && Stack == (int)f.StackSize && MaxStack == (int)f.MaxStackSize
         && ItemsCapacity == f.ItemsCapacity && MaterialType == f.MaterialType && Workmanship == f.Workmanship
-        && Bitfield == f.Bitfield;
+        && Bitfield == f.Bitfield && Uses == f.Structure && MaxUses == f.MaxStructure;
+
+    /// <summary>A salvage bag: its "uses" are units of material.</summary>
+    public bool IsSalvage => (Type & 0x40000000u) != 0;
 }
 
 /// <summary>The main pack or one side pack.</summary>
@@ -127,6 +132,11 @@ internal sealed class InventoryView
     /// <summary>The main pack's pack slots (side packs + pack-slot items): 7, +1 with the extra-pack-slot augmentation.</summary>
     public int ContainerSlots = 7;
     public InventoryItem[] Worn = Array.Empty<InventoryItem>();
+    /// <summary>
+    /// The house storage open on the ground (a chest or vault with a house owner), or null: a Move to and drop target (the panel's Chest
+    /// zone). Its contents aren't read here; on Mattekar AC's chest window is the client's, out of a drag's reach.
+    /// </summary>
+    public InventoryPack? OpenChest;
     public int ItemCount;
     public int Burden, BurdenCapacity;
     public long Pyreals;
@@ -329,6 +339,8 @@ internal static partial class InventoryModel
     private static long _lastCapture, _lastWatch, _lastTarget, _lastTooltip, _lastIdentify;
     private static ulong _lastSignature;
     private static uint _lastPlayer;
+    private static uint _chestId;                      // the open house storage at the last capture
+    private static string _chestName = string.Empty;
     private static string _playerName = string.Empty;
     private static readonly Dictionary<uint, long> _identified = new();
     private static readonly uint[] _spellBuf = new uint[64];
@@ -396,6 +408,7 @@ internal static partial class InventoryModel
                 Volatile.Write(ref _dirty, 0);
                 _lastCapture = now;
                 Capture();
+                ContainerModel.Capture(ClientHelperHooks.GetPlayerId());   // the Chest window's container
             }
             if (now - _lastTarget >= TargetTicks)
             {
@@ -475,7 +488,8 @@ internal static partial class InventoryModel
             }
             _scratchItems.Add(item);
             _kept.Add(id);
-            sig = Mix(sig, id, f.Container, f.Wielder, f.Location, f.StackSize, f.Value, (uint)f.Burden, f.Icon,
+            // A kit's uses left change with no other field (its icon number must follow).
+            sig = Mix(sig, id, f.Container, f.Wielder, f.Location, f.StackSize ^ ((uint)f.Structure * 0x9E3779B1u), f.Value, (uint)f.Burden, f.Icon,
                 (uint)item.Name.Length ^ (f.Bitfield & InventoryItem.RequiresPackSlotFlag));
         }
 
@@ -513,7 +527,12 @@ internal static partial class InventoryModel
             _playerName = name ?? string.Empty;
         }
         sig = Mix(sig, (uint)burden, (uint)pyreals, (uint)capacity, (uint)(pyreals >> 32), (uint)_scratchItems.Count,
-            aetheria, (uint)_playerName.Length, (uint)containerSlots, 0);
+            aetheria, (uint)_playerName.Length, (uint)containerSlots, Net.InventoryOrder.ListHash(player, true));
+        // The open house storage too: opening or closing it changes nothing carried, and the Chest zone
+        // showed only after the next item change.
+        _chestId = OpenChestId(player);
+        _chestName = _chestId != 0 && ClientObjectHooks.TryGetObjectName(_chestId, out string cn) && cn.Length > 0 ? cn : "Chest";
+        sig = Mix(sig, _chestId, (uint)_chestName.Length, 0, 0, 0, 0, 0, 0, 0);
 
         if (sig == _lastSignature && _current.PlayerId == player) return;
         _lastSignature = sig;
@@ -577,7 +596,12 @@ internal static partial class InventoryModel
             packs[p + 1].Used = CountTowardCapacity(packs[p + 1].Items);
             packs[p + 1].FillText = Fill(packs[p + 1].Used, cap);
         }
+        // The side packs in the pack column's order, top first (the server's pack-slot list, as retail's
+        // column and RynthSort's pack numbers have them), when that list names every one; else id order.
+        if (Net.InventoryOrder.TryGetOrder(player, true, out uint[] column))
+            Net.InventoryOrder.SortByColumn(packs, 1, static p => p.Id, column);
         view.Packs = packs;
+        view.OpenChest = _chestId == 0 ? null : new InventoryPack { Id = _chestId, Name = _chestName };
         view.SlotItems = slotItems.ToArray();
         view.Worn = worn.ToArray();
         view.ItemCount = count;
@@ -621,7 +645,8 @@ internal static partial class InventoryModel
     private static string Fill(int items, int capacity) =>
         items.ToString(CultureInfo.InvariantCulture) + "/" + capacity.ToString(CultureInfo.InvariantCulture);
 
-    private static InventoryItem MakeItem(uint id, in ClientObjectHooks.ItemPwdFields f, InventoryItem? old)
+    /// <summary>An item as the panels show it (the Inventory, and the loot window's container items). Main thread.</summary>
+    internal static InventoryItem MakeItem(uint id, in ClientObjectHooks.ItemPwdFields f, InventoryItem? old)
     {
         string name = old?.Name ?? string.Empty;
         if (name.Length == 0 || old!.Wcid != f.Wcid || old.Stack != (int)f.StackSize)
@@ -638,12 +663,20 @@ internal static partial class InventoryModel
             Bitfield = f.Bitfield,
             Burden = f.Burden, Stack = stack, MaxStack = (int)f.MaxStackSize, ItemsCapacity = f.ItemsCapacity,
             MaterialType = f.MaterialType, Workmanship = f.Workmanship,
+            Uses = f.Structure, MaxUses = f.MaxStructure,
             Name = name,
             SearchName = name.ToLowerInvariant(),
-            StackText = stack > 1 ? ShortCount(stack) : string.Empty,
+            StackText = IconCount(stack, f.Structure, f.MaxStructure),
             Category = CategoryOf(f.Type),
         };
     }
+
+    /// <summary>
+    /// The number on an item's icon: a stack's size, else a kit's (or lockpick's, essence's) uses
+    /// left, as AC's own inventory draws it; "" for a single item with no uses.
+    /// </summary>
+    internal static string IconCount(int stack, int uses, int maxUses) =>
+        stack > 1 ? ShortCount(stack) : maxUses > 0 ? ShortCount(Math.Max(0, uses)) : string.Empty;
 
     /// <summary>"25", "1.2k", "25k".</summary>
     internal static string ShortCount(int n)
@@ -819,6 +852,8 @@ internal static partial class InventoryModel
         }
         bool worn = f.Wielder == player;
         bool carried = worn || (f.Wielder == 0 && (f.Container == player || OwnedPack(f.Container, player)));
+        // A move out of the open house storage (the Chest window) takes it from there.
+        if (!carried && r.Kind == InventoryActionKind.Move && f.Wielder == 0 && ContainerModel.InOpenChest(f.Container, player)) carried = true;
         if (!carried)
         {
             Finish($"{r.ItemName} is no longer in your packs.", false, now);
@@ -836,7 +871,7 @@ internal static partial class InventoryModel
 
             case InventoryActionKind.Move:
             {
-                if (r.TargetId != player && !OwnedPack(r.TargetId, player))
+                if (r.TargetId != player && !OwnedPack(r.TargetId, player) && !ContainerModel.InOpenChest(r.TargetId, player))
                 {
                     Finish("That pack is gone.", false, now);
                     return;
@@ -1207,10 +1242,31 @@ internal static partial class InventoryModel
 
     private static InventoryTooltip BuildTooltip(uint id, bool appraised, bool identifying)
     {
-        var lines = new List<string>(8);
         _items.TryGetValue(id, out InventoryItem? item);
+        return BuildItemTooltip(id, item, appraised, identifying);
+    }
+
+    /// <summary>
+    /// An item's extra tooltip lines (salvage's material; a weapon's imbues and slayer, mana and
+    /// spells from its appraisal; the spell it casts), for the Inventory and the loot window. AC's
+    /// main thread (it shares the spell buffer).
+    /// </summary>
+    internal static InventoryTooltip BuildItemTooltip(uint id, InventoryItem? item, bool appraised, bool identifying)
+    {
+        var lines = new List<string>(8);
+        uint itemSpellId = item?.SpellId ?? 0;
+        // Salvage bags share one client name; the material is in the object's description.
+        if (item is { Category: InventoryCategory.Salvage }
+            && UI.Data.WeaponSpecialsText.MaterialLine(InventoryAttributeFilter.MaterialName(item.MaterialType), item.Name) is { } material)
+            lines.Add(material);
+        int beforeSpells = lines.Count;
         if (appraised)
         {
+            AddStatLines(id, item, lines);
+            if (item != null && (item.Type & UI.Data.WeaponSpecialsText.WeaponTypeMask) != 0)
+                AddWeaponSpecials(id, lines);
+            AddRatingLines(id, lines);
+            beforeSpells = lines.Count;
             bool hasCur = ClientObjectHooks.TryGetObjectIntProperty(id, StypeItemCurMana, out int cur);
             bool hasMax = ClientObjectHooks.TryGetObjectIntProperty(id, StypeItemMaxMana, out int max);
             if (hasMax && max > 0)
@@ -1219,30 +1275,178 @@ internal static partial class InventoryModel
             if (n > 0)
             {
                 if (!PortalSpellTable.Ready) PortalSpellTable.EnsureLoadQueued();
-                var sb = new StringBuilder("Spells: ");
-                int shown = Math.Min(n, _spellBuf.Length);
-                for (int i = 0; i < shown; i++)
-                {
-                    if (i > 0) sb.Append(", ");
-                    sb.Append(SpellName(_spellBuf[i]));
-                }
-                lines.Add(sb.ToString());
+                // The item's own spells, then the buffs cast on it (ACE flags those): one list made a
+                // shirt worn under armor look like it carried the player's banes (2026-12-01).
+                lines.AddRange(RynthCore.Engine.UI.Data.ItemSpellText.Lines(_spellBuf, Math.Min(n, _spellBuf.Length), SpellName));
             }
         }
-        if (item != null && item.SpellId != 0 && (lines.Count == 0 || !appraised))
+        // "Casts X" stands in for an item whose appraisal gave no mana or spell lines.
+        if (itemSpellId != 0 && (!appraised || lines.Count == beforeSpells))
         {
             if (!PortalSpellTable.Ready) PortalSpellTable.EnsureLoadQueued();
-            lines.Add("Casts " + SpellName(item.SpellId));
+            lines.Add("Casts " + SpellName(itemSpellId));
         }
         if (identifying) lines.Add("Identifying...");
         else if (!appraised) lines.Add("Not identified yet.");
         return new InventoryTooltip { Id = id, Lines = lines.ToArray(), Identifying = identifying };
     }
 
+    // A weapon's, caster's or armor's own numbers, its wield requirements, tinks and material: what a sell, salvage,
+    // keep or give decision needs (a player's report, 2026-12-23: "we have to be able to see what they have"). From the
+    // appraisal; the weapon profile's damage, speed, variance, damage mod and attack come in as properties (PropertyWire).
+    private const uint StypeArmorLevel = 28, StypeDamage = 44, StypeWeaponTime = 49, StypeMaterialType = 131,
+        StypeNumTimesTinkered = 171, StypeElementalDamageBonus = 204, StypeEquipmentSetId = 265;
+    private const uint FloatDamageVariance = 22, FloatWeaponDefense = 29, FloatWeaponOffense = 62, FloatDamageMod = 63,
+        FloatManaConversionMod = 144, FloatWeaponMissileDefense = 149, FloatWeaponMagicDefense = 150, FloatElementalDamageMod = 152;
+    // WieldRequirements, WieldSkillType, WieldDifficulty, then the 2nd to 4th sets.
+    private static readonly uint[][] WieldSets = { new uint[] { 158, 159, 160 }, new uint[] { 270, 271, 272 },
+        new uint[] { 273, 274, 275 }, new uint[] { 276, 277, 278 } };
+
+    /// <summary>
+    /// "Damage 36-55 · Speed 40", "Attack +20% · Melee D +18% · Magic D +5%", "Armor 500", "Wield: Heavy Weapons 375 ·
+    /// Level 150", "Tinkered 3 times · Silver"; only what the item has. AC's main thread.
+    /// </summary>
+    private static void AddStatLines(uint id, InventoryItem? item, List<string> lines)
+    {
+        var ci = CultureInfo.InvariantCulture;
+        bool Int(uint stype, out int v) => ClientObjectHooks.TryGetObjectIntProperty(id, stype, out v) && v != 0;
+        bool Dbl(uint stype, out double v) => ClientObjectHooks.TryGetObjectDoubleProperty(id, stype, out v) && v != 0 && double.IsFinite(v);
+        static string Pct(double mod) => (mod >= 1 ? "+" : "") + ((mod - 1) * 100).ToString("0.#", CultureInfo.InvariantCulture) + "%";
+        var parts = new List<string>(4);
+
+        bool hasDamage = Int(StypeDamage, out int dmg);
+        if (hasDamage)
+        {
+            double variance = Dbl(FloatDamageVariance, out double var) ? var : 0;
+            int min = (int)Math.Round(dmg * (1 - variance));
+            parts.Add(min < dmg ? $"Damage {min}-{dmg}" : $"Damage {dmg}");
+        }
+        if (Dbl(FloatDamageMod, out double damageMod) && Math.Abs(damageMod - 1) > 0.001)
+            parts.Add(hasDamage ? "x" + damageMod.ToString("0.##", ci) : "Damage x" + damageMod.ToString("0.##", ci));
+        if (Int(StypeElementalDamageBonus, out int elemBonus)) parts.Add("Elemental +" + elemBonus.ToString(ci));
+        if (Dbl(FloatElementalDamageMod, out double elemMod) && elemMod > 1.001) parts.Add("Elemental " + Pct(elemMod));
+        if (Int(StypeWeaponTime, out int speed)) parts.Add("Speed " + speed.ToString(ci));
+        if (parts.Count > 0) lines.Add(string.Join(" · ", parts));
+
+        parts.Clear();
+        if (Dbl(FloatWeaponOffense, out double offense) && Math.Abs(offense - 1) > 0.001) parts.Add("Attack " + Pct(offense));
+        if (Dbl(FloatManaConversionMod, out double manaConv))
+            parts.Add("Mana Conv +" + ((manaConv < 1 ? manaConv : manaConv - 1) * 100).ToString("0.#", ci) + "%");
+        if (Dbl(FloatWeaponDefense, out double melee) && Math.Abs(melee - 1) > 0.001) parts.Add("Melee D " + Pct(melee));
+        if (Dbl(FloatWeaponMissileDefense, out double missile) && Math.Abs(missile - 1) > 0.001) parts.Add("Missile D " + Pct(missile));
+        if (Dbl(FloatWeaponMagicDefense, out double magic) && Math.Abs(magic - 1) > 0.001) parts.Add("Magic D " + Pct(magic));
+        if (parts.Count > 0) lines.Add(string.Join(" · ", parts));
+
+        if (Int(StypeArmorLevel, out int armor)) lines.Add("Armor " + armor.ToString(ci));
+
+        // Its set: a cloak's skill weave ("Weave of Alchemy", EquipmentSet CloakAlchemy; 2026-12-23), else the armor set.
+        if (Int(StypeEquipmentSetId, out int setId) && InventoryAttributeFilter.SetName(setId) is { Length: > 0 } setName)
+            lines.Add(setName.StartsWith("Cloak ", StringComparison.Ordinal) ? "Weave of " + setName[6..] : "Set: " + setName);
+
+        parts.Clear();
+        foreach (uint[] set in WieldSets)
+            if (Int(set[0], out int kind) && Int(set[2], out int difficulty))
+            {
+                Int(set[1], out int which);
+                if (WieldText(kind, which, difficulty) is { } text) parts.Add(text);
+            }
+        if (parts.Count > 0) lines.Add("Wield: " + string.Join(" · ", parts));
+
+        parts.Clear();
+        if (Int(StypeNumTimesTinkered, out int tinks)) parts.Add(tinks == 1 ? "Tinkered once" : $"Tinkered {tinks} times");
+        int material = item?.MaterialType ?? 0;
+        if (material == 0) Int(StypeMaterialType, out material);
+        if (material != 0 && item is not { Category: InventoryCategory.Salvage }
+            && InventoryAttributeFilter.MaterialName(material) is { Length: > 0 } materialName)
+            parts.Add(materialName);
+        if (parts.Count > 0) lines.Add(string.Join(" · ", parts));
+    }
+
+    /// <summary>One wield requirement as words (ACE WieldRequirement): a skill, a level, an attribute, training.</summary>
+    private static string? WieldText(int kind, int which, int difficulty) => kind switch
+    {
+        1 => SkillWord(which) + " " + difficulty.ToString(CultureInfo.InvariantCulture),
+        2 => SkillWord(which) + " " + difficulty.ToString(CultureInfo.InvariantCulture) + " base",
+        3 or 4 => AttributeWord(which) + " " + difficulty.ToString(CultureInfo.InvariantCulture),
+        7 => "Level " + difficulty.ToString(CultureInfo.InvariantCulture),
+        8 => SkillWord(which) + (difficulty >= 3 ? " specialized" : " trained"),
+        _ => null,
+    };
+
+    private static string SkillWord(int skill) => skill switch
+    {
+        1 => "Axe", 2 => "Bow", 3 => "Crossbow", 4 => "Dagger", 5 => "Mace", 6 => "Melee Defense", 7 => "Missile Defense",
+        9 => "Spear", 10 => "Staff", 11 => "Sword", 12 => "Thrown Weapons", 13 => "Unarmed Combat", 15 => "Magic Defense",
+        31 => "Creature Enchantment", 32 => "Item Enchantment", 33 => "Life Magic", 34 => "War Magic", 41 => "Two Handed Combat",
+        43 => "Void Magic", 44 => "Heavy Weapons", 45 => "Light Weapons", 46 => "Finesse Weapons", 47 => "Missile Weapons",
+        48 => "Shield", 49 => "Dual Wield", 50 => "Recklessness", 51 => "Sneak Attack", 52 => "Dirty Fighting", 54 => "Summoning",
+        _ => "skill " + skill.ToString(CultureInfo.InvariantCulture),
+    };
+
+    private static string AttributeWord(int attribute) => attribute switch
+    {
+        1 => "Strength", 2 => "Endurance", 3 => "Quickness", 4 => "Coordination", 5 => "Focus", 6 => "Self",
+        _ => "attribute " + attribute.ToString(CultureInfo.InvariantCulture),
+    };
+
+    // The ratings an item carries (PropertyInt 370-379: a pet essence's pet, armor and jewelry with ratings), and what a
+    // pet essence asks to be used (366/367 UseRequiresSkill / Level). A player's report, 2026-12-23: picking the good
+    // summons out of a pack of essences that all read "Acid Grievver Essence (80), 50 of 50 uses" needs their pets' ratings.
+    private const uint StypeGearDamage = 370, StypeGearDamageResist = 371, StypeGearCrit = 372, StypeGearCritResist = 373,
+        StypeGearCritDamage = 374, StypeGearCritDamageResist = 375, StypeGearHealingBoost = 376, StypeGearNetherResist = 377,
+        StypeGearLifeResist = 378, StypeGearMaxHealth = 379, StypeUseRequiresSkill = 366, StypeUseRequiresSkillLevel = 367;
+
+    /// <summary>
+    /// The ratings as players write them, on one line in the usual order: "D4 · DR4 · CR14 · CD19 · CDR1" (damage, damage
+    /// resist, crit, crit resist, crit damage, crit damage resist; 2026-12-23: words made Crit Damage and its resist read
+    /// as the same thing twice), then healing boost, max health, nether and life resist; and "Needs Summoning 370". Only
+    /// the ratings the item has. From its appraisal. AC's main thread.
+    /// </summary>
+    private static void AddRatingLines(uint id, List<string> lines)
+    {
+        var parts = new List<string>(10);
+        void Add(uint stype, string tag)
+        {
+            if (ClientObjectHooks.TryGetObjectIntProperty(id, stype, out int v) && v != 0) parts.Add(tag + v.ToString(CultureInfo.InvariantCulture));
+        }
+        Add(StypeGearDamage, "D");
+        Add(StypeGearDamageResist, "DR");
+        Add(StypeGearCrit, "C");
+        Add(StypeGearCritResist, "CR");
+        Add(StypeGearCritDamage, "CD");
+        Add(StypeGearCritDamageResist, "CDR");
+        Add(StypeGearHealingBoost, "Heal ");
+        Add(StypeGearMaxHealth, "Health ");
+        Add(StypeGearNetherResist, "Nether Res ");
+        Add(StypeGearLifeResist, "Life Res ");
+        if (parts.Count > 0) lines.Add(string.Join(" · ", parts));
+        if (ClientObjectHooks.TryGetObjectIntProperty(id, StypeUseRequiresSkill, out int skill) && skill > 0
+            && ClientObjectHooks.TryGetObjectIntProperty(id, StypeUseRequiresSkillLevel, out int level) && level > 0)
+            lines.Add("Needs " + SkillWord(skill) + " " + level.ToString(CultureInfo.InvariantCulture));
+    }
+
+    /// <summary>"Imbues: ..." and "Slayer: ..." for an identified weapon (InventoryModel.WeaponSpecials.cs,
+    /// in acclient and in rynth-host).</summary>
+    static partial void AddWeaponSpecials(uint id, List<string> lines);
+
+    /// <summary>
+    /// The container open on the ground (ClientHelperHooks.GetGroundContainerId) when it is house storage: one with a
+    /// house owner (PropertyInstanceId 32, which ACE gives a house's storage chests and hooks, and a server's vaults when it sets one).
+    /// Not a dungeon chest, not a corpse. 0 when none.
+    /// </summary>
+    internal static uint OpenChestId(uint player)
+    {
+        uint id = ClientHelperHooks.GetGroundContainerId();
+        if (id == 0 || id == player) return 0;
+        return ClientObjectHooks.TryGetObjectInstanceIdProperty(id, 32, out uint owner) && owner != 0 ? id : 0;
+    }
+
     private static string SpellName(uint spellId)
     {
         // Spell ids in an appraisal can carry the layer in the high word.
         uint sid = spellId & 0xFFFF;
-        return PortalSpellTable.TryGetName(sid, out string name) ? name : "spell " + sid.ToString(CultureInfo.InvariantCulture);
+        if (PortalSpellTable.TryGetName(sid, out string name)) return name;
+        PortalSpellTable.EnsureLoadQueued();   // not read yet (RynthHost reads it only when asked): the next tooltip names it
+        return "spell " + sid.ToString(CultureInfo.InvariantCulture);
     }
 }
