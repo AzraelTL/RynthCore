@@ -361,10 +361,14 @@ internal static class ChatCallbackHooks
         }
 
         // 3. Call original (map coordinates as links in the game's own chat: UI/Data/GameChatLinks.cs)
-        string? linked = (truncated || stringInfo != IntPtr.Zero) ? null : LinkCoords(raw);
+        //    The fourth argument goes through as it came: AddTextToScroll (0x005649F0) reads the
+        //    line from `text` alone and only hands that argument on to its notice (0x006934A0).
+        //    The client's own command answers pass one (@corpse: this+0x8C at 0x0057917B), and
+        //    those are the lines with coordinates in them.
+        string? linked = truncated ? null : LinkCoords(raw);
         int result = linked == null
             ? pOriginal(thisPtr, text, chatType, unknown, stringInfo)
-            : PrintOwnString(pOriginal, thisPtr, linked, chatType, unknown);
+            : PrintOwnString(pOriginal, thisPtr, linked, chatType, unknown, stringInfo);
 
         // 4. Queue AFTER original returns — game state is consistent
         if (line != null && !handedOver)
@@ -459,12 +463,12 @@ internal static class ChatCallbackHooks
     /// <summary>Hands AC's AddTextToScroll a line of ours (a held line, or one with coordinate links added).</summary>
     private static unsafe int PrintOwnString(
         delegate* unmanaged[Thiscall]<IntPtr, IntPtr, uint, uint, IntPtr, int> pOriginal,
-        IntPtr thisPtr, string line, uint chatType, uint unknown)
+        IntPtr thisPtr, string line, uint chatType, uint unknown, IntPtr fourth = default)
     {
         fixed (char* chars = line) // .NET strings end in a NUL, as the PStringBase ctor needs
         {
             var wide = OutgoingWidePString.Create((ushort*)chars);
-            try { return pOriginal(thisPtr, (IntPtr)(&wide), chatType, unknown, IntPtr.Zero); }
+            try { return pOriginal(thisPtr, (IntPtr)(&wide), chatType, unknown, fourth); }
             finally { wide.Dispose(); }
         }
     }
