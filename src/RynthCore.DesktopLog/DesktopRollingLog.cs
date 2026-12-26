@@ -4,10 +4,10 @@ using System.Text;
 namespace RynthCore;
 
 /// <summary>
-/// Desktop text logs with a fixed size cap and per-day roll retention. Active file lives on the user
-/// desktop as <c>{fileStem}.log</c>. When the active file reaches <see cref="MaxActiveFileBytes"/>,
-/// it is moved into <c>Desktop\RynthLogs\</c> with a time-stamped name, then a new active file is
-/// created. For each <paramref name="fileStem"/> and each calendar day, at most
+/// Text logs with a fixed size cap and per-day roll retention, kept in <c>Documents\RynthLogs\</c>
+/// (they used to sit on the desktop: anything still there is moved over on first use). The active
+/// file is <c>{fileStem}.log</c>. When it reaches <see cref="MaxActiveFileBytes"/> it is renamed in
+/// the same folder with a time-stamped name, then a new active file is created. For each <paramref name="fileStem"/> and each calendar day, at most
 /// <see cref="MaxRolledFilesPerLocalDay"/> archived files are kept (oldest for that day deleted first).
 /// </summary>
 public static class DesktopRollingLog
@@ -19,7 +19,17 @@ public static class DesktopRollingLog
     private static readonly string DesktopDir =
         Environment.GetFolderPath(Environment.SpecialFolder.Desktop);
 
-    private static readonly string ArchiveDir = Path.Combine(DesktopDir, "RynthLogs");
+    /// <summary>Where every log lives now: Documents\RynthLogs (the desktop only when Windows reports
+    /// no Documents folder).</summary>
+    private static readonly string ArchiveDir = Path.Combine(DocumentsOrDesktop(), "RynthLogs");
+
+    private static bool _movedFromDesktop;
+
+    private static string DocumentsOrDesktop()
+    {
+        string docs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+        return string.IsNullOrWhiteSpace(docs) ? DesktopDir : docs;
+    }
 
     /// <summary>Pre-defined stems for the three Rynth products (one file each on the desktop).</summary>
     public const string StemEngine = "RynthCore";
@@ -40,8 +50,13 @@ public static class DesktopRollingLog
         {
             try
             {
-                string active = Path.Combine(DesktopDir, stem + ".log");
+                string active = Path.Combine(ArchiveDir, stem + ".log");
                 Directory.CreateDirectory(ArchiveDir);
+                if (!_movedFromDesktop)
+                {
+                    _movedFromDesktop = true;
+                    MoveFromDesktop();
+                }
 
                 if (File.Exists(active) && new FileInfo(active).Length + Encoding.UTF8.GetByteCount(text) > MaxActiveFileBytes)
                     RotateToArchive(stem, active);
@@ -54,6 +69,46 @@ public static class DesktopRollingLog
             {
                 // Intentionally silent: logging must not crash host.
             }
+        }
+    }
+
+    // One time per run: logs left on the desktop by earlier versions go to Documents\RynthLogs, and the
+    // desktop's RynthLogs folder is removed once it is empty. Best effort; a file in use stays put.
+    private static void MoveFromDesktop()
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(DesktopDir)) return;
+            string oldDir = Path.Combine(DesktopDir, "RynthLogs");
+            if (string.Equals(Path.GetFullPath(oldDir), Path.GetFullPath(ArchiveDir), StringComparison.OrdinalIgnoreCase)) return;
+
+            foreach (string stem in new[] { StemEngine, StemLauncher, StemInjector })
+                MoveOne(Path.Combine(DesktopDir, stem + ".log"), stem);
+
+            if (!Directory.Exists(oldDir)) return;
+            foreach (string f in Directory.GetFiles(oldDir, "*.log", SearchOption.TopDirectoryOnly))
+                MoveOne(f, Path.GetFileNameWithoutExtension(f));
+            if (!Directory.EnumerateFileSystemEntries(oldDir).Any()) Directory.Delete(oldDir);
+        }
+        catch
+        {
+            // ignore: the old files simply stay where they are
+        }
+    }
+
+    private static void MoveOne(string from, string stem)
+    {
+        try
+        {
+            if (!File.Exists(from)) return;
+            string to = Path.Combine(ArchiveDir, Path.GetFileName(from));
+            if (File.Exists(to))
+                to = Path.Combine(ArchiveDir, stem + "-desktop-" + DateTime.Now.ToString("yyyyMMdd-HHmmssfff", CultureInfo.InvariantCulture) + ".log");
+            File.Move(from, to, overwrite: false);
+        }
+        catch
+        {
+            // in use or not allowed: leave it
         }
     }
 
