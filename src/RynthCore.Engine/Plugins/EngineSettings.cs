@@ -32,6 +32,7 @@ internal static class EngineSettings
     private static bool _enableHangMinidump = true;
     private static bool _preventIdleLogoff = true;
     private static bool _closeOnServerDisconnect = true;
+    private static bool _gameChatCoordLinks = true;
     // "FitGameViewToWindow": AC's 3D view put back to the full frame when a saved layout keeps it
     // smaller (D3D9/GameViewFit; default on; Settings > Game Client).
     private static bool _fitGameViewToWindow = true;
@@ -288,6 +289,26 @@ internal static class EngineSettings
         {
             EnsureLoaded();
             return _preventIdleLogoff;
+        }
+    }
+
+    /// <summary>"GameChatCoordLinks" in engine.json (default true, 2026-12-26): map coordinates in the
+    /// game's own chat box ("86.3S, 78.0W") are drawn as links (UI/Data/GameChatLinks.cs). A click points
+    /// RynthNav's arrow there, Ctrl+click walks there (Compatibility/TextTagClickHooks.cs). Off: plain
+    /// text, as the game draws it. Set in game in Settings > Game Client.</summary>
+    public static bool GameChatCoordLinks
+    {
+        get
+        {
+            EnsureLoaded();
+            return _gameChatCoordLinks;
+        }
+        set
+        {
+            EnsureLoaded();   // populate _pluginPaths before Save() rewrites the file
+            if (_gameChatCoordLinks == value) return;
+            _gameChatCoordLinks = value;
+            Save("GameChatCoordLinks");
         }
     }
 
@@ -1039,6 +1060,10 @@ internal static class EngineSettings
                 (cosdEl.ValueKind == JsonValueKind.True || cosdEl.ValueKind == JsonValueKind.False))
                 _closeOnServerDisconnect = cosdEl.GetBoolean();
 
+            if (doc.RootElement.TryGetProperty("GameChatCoordLinks", out var gcclEl) &&
+                (gcclEl.ValueKind == JsonValueKind.True || gcclEl.ValueKind == JsonValueKind.False))
+                _gameChatCoordLinks = gcclEl.GetBoolean();
+
             if (doc.RootElement.TryGetProperty("IltServerNames", out var ilnEl) &&
                 ilnEl.ValueKind == JsonValueKind.Array)
                 _iltServerNames = ReadStringList(ilnEl);
@@ -1098,7 +1123,7 @@ internal static class EngineSettings
         "DecalInGameImGui", "DecalStandDown", "DisabledUiHooks", "ServerMessageStream",
         "FlightRecorder", "InsertReleasesUi", "BorderlessWindowed", "RememberWindowLayout",
         "RememberAcWindowPosition", "IltServerNames", "IltHosts", "EnableLargeAddressAlignmentFix",
-        "MaxHotReloads", "ReportEndpoint", "CloseOnServerDisconnect", "AutoIdMode", "EnablePluginOverlayWindows", "LoggingLevel",
+        "MaxHotReloads", "ReportEndpoint", "CloseOnServerDisconnect", "GameChatCoordLinks", "AutoIdMode", "EnablePluginOverlayWindows", "LoggingLevel",
         "LoadAllServerPlugins", "TransitionGate", "WebPanel",
         "HoldReloadInWorld", "HoldReloadInWorldMaxMinutes",
         "PanelLayoutPerCharacter", "PopOutReturnsToLastSpot",
@@ -1180,6 +1205,8 @@ internal static class EngineSettings
                     w.WriteBoolean("RememberAcWindowPosition", true);
                 if (!_closeOnServerDisconnect)   // default true: leave the file as it was
                     w.WriteBoolean("CloseOnServerDisconnect", false);
+                if (!_gameChatCoordLinks)        // default true: only a hand-set false is written
+                    w.WriteBoolean("GameChatCoordLinks", false);
                 if (!_fitGameViewToWindow)       // default true: only a hand-set false is written
                     w.WriteBoolean("FitGameViewToWindow", false);
                 if (!_transitionGate)      // default true: only a hand-set false is written
