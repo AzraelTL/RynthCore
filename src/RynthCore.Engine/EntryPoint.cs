@@ -968,6 +968,8 @@ public static class EntryPoint
             Step("cell sight (nameplates)", AcCellSight.Initialize);
             Step("vendor hooks", VendorHooks.Initialize);
             Step("chat callback hooks", ChatCallbackHooks.Initialize);
+            // A click on a coordinate link in the game's own chat (UI/Data/GameChatLinks.cs).
+            Step("chat link click hook", TextTagClickHooks.Initialize);
             // Flight recorder (Net/FlightRecorder.cs): before the packet hooks that feed it.
             Step("flight recorder", Net.FlightRecorder.Initialize);
             Step("raw packet hooks", RawPacketHooks.Initialize);

@@ -360,8 +360,11 @@ internal static class ChatCallbackHooks
             // Fall through and print. (If the line was handed over, it isn't handed over twice.)
         }
 
-        // 3. Call original
-        int result = pOriginal(thisPtr, text, chatType, unknown, stringInfo);
+        // 3. Call original (map coordinates as links in the game's own chat: UI/Data/GameChatLinks.cs)
+        string? linked = (truncated || stringInfo != IntPtr.Zero) ? null : LinkCoords(raw);
+        int result = linked == null
+            ? pOriginal(thisPtr, text, chatType, unknown, stringInfo)
+            : PrintOwnString(pOriginal, thisPtr, linked, chatType, unknown);
 
         // 4. Queue AFTER original returns — game state is consistent
         if (line != null && !handedOver)
@@ -447,18 +450,38 @@ internal static class ChatCallbackHooks
         _replayDepth++;
         try
         {
-            fixed (char* chars = h.Raw) // .NET strings end in a NUL, as the PStringBase ctor needs
-            {
-                var wide = OutgoingWidePString.Create((ushort*)chars);
-                try
-                {
-                    // StringInfo is always null here: lines that came with one are never held.
-                    pOriginal(h.This, (IntPtr)(&wide), h.ChatType, h.Unknown, IntPtr.Zero);
-                }
-                finally { wide.Dispose(); }
-            }
+            // StringInfo is always null here: lines that came with one are never held.
+            PrintOwnString(pOriginal, h.This, LinkCoords(h.Raw) ?? h.Raw, h.ChatType, h.Unknown);
         }
         finally { _replayDepth--; }
+    }
+
+    /// <summary>Hands AC's AddTextToScroll a line of ours (a held line, or one with coordinate links added).</summary>
+    private static unsafe int PrintOwnString(
+        delegate* unmanaged[Thiscall]<IntPtr, IntPtr, uint, uint, IntPtr, int> pOriginal,
+        IntPtr thisPtr, string line, uint chatType, uint unknown)
+    {
+        fixed (char* chars = line) // .NET strings end in a NUL, as the PStringBase ctor needs
+        {
+            var wide = OutgoingWidePString.Create((ushort*)chars);
+            try { return pOriginal(thisPtr, (IntPtr)(&wide), chatType, unknown, IntPtr.Zero); }
+            finally { wide.Dispose(); }
+        }
+    }
+
+    /// <summary>
+    /// The line with its map coordinates wrapped in the game's link markup, or null to print it as it
+    /// came: the setting is off, there are no coordinates, the click hook isn't in (a link would start
+    /// a tell), or AC strings can't be built (the same pattern-found pieces the hold needs). Never throws.
+    /// </summary>
+    private static string? LinkCoords(string? raw)
+    {
+        try
+        {
+            if (raw == null || !_replayReady || !TextTagClickHooks.IsInstalled || !EngineSettings.GameChatCoordLinks) return null;
+            return UI.Data.GameChatLinks.Rewrite(raw);
+        }
+        catch { return null; }
     }
 
     /// <summary>

@@ -681,6 +681,14 @@ internal static class SettingsSchema
                 "Off: nothing in the background.\n" +
                 "RynthAi's own identifies (loot, monster weaknesses) are never limited. Applies to all your clients. Also: /rc autoid."),
             Spacer(),
+            Section("Game Chat"),
+            // Stored in engine.json for every client (EngineSettings.GameChatCoordLinks).
+            Bool("Coordinate links in the game's chat", _ => Plugins.EngineSettings.GameChatCoordLinks,
+                (_, v) => Plugins.EngineSettings.GameChatCoordLinks = v,
+                "On (default): map coordinates in the game's own chat box (like 86.3S, 78.0W) are links.\n" +
+                "Click one to point RynthNav's arrow there; Ctrl+click walks there.\n" +
+                "Lines already in the chat box keep how they were drawn. Applies to all your clients; others pick it up when they start."),
+            Spacer(),
             Section("Disconnects And Updates"),
             // Stored in engine.json for every client (EngineSettings), not in the RynthAi profile.
             Bool("Close Client on Server Disconnect", _ => Plugins.EngineSettings.CloseOnServerDisconnect,
