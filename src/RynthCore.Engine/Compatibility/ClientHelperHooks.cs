@@ -13,12 +13,6 @@ internal static class ClientHelperHooks
     private delegate void GetItemIdDelegate(out uint objectId);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate IntPtr GetAcPluginDelegate();
-
-    [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
-    private delegate void UseObjectOnDelegate(IntPtr acPlugin, uint sourceObjectId, uint targetObjectId);
-
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate byte UseWithTargetEventDelegate(uint objectId, uint targetId);
 
     // CM_Inventory::SendNotice_OpenSalvagePanel(uint toolId) — cdecl
@@ -45,9 +39,6 @@ internal static class ClientHelperHooks
     // wire = opcode, toolId, count, ids. ACE: GameActionCreateTinkeringTool -> Player.HandleSalvaging.
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate byte EventCreateTinkeringToolDelegate(uint toolId, IntPtr packableList);
-
-    [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
-    private delegate void UseEquippedItemDelegate(IntPtr acPlugin, uint sourceObjectId, uint targetObjectId);
 
     // NOTE: The stubs at 0x0055A9E0 / 0x0055AA00 are stdcall forwarders that
     // completely ignore their `this` parameter. They read args off the stack
@@ -148,9 +139,6 @@ internal static class ClientHelperHooks
     private const int SetSelectedObjectVa = 0x0058D110;
     private const int SelectedIdVa = 0x00871E54;
     private const int PreviousSelectedIdVa = 0x00871E58;
-    private const int GetAcPluginVa = 0x0055A740;
-    private const int UseObjectOnVa = 0x0055A8C0;
-    private const int UseEquippedItemVa = 0x0055A910;
     private const int MoveItemExternalVa = 0x0055A9E0;
     private const int MoveItemInternalVa = 0x0055AA00;
     // Globals read by FUN_00588f70 to decide whole-move (opcode 0x19) vs
@@ -188,9 +176,6 @@ internal static class ClientHelperHooks
 
     private static SetSelectedObjectDelegate? _setSelectedObject;
     private static UseObjectDelegate? _useObject;
-    private static GetAcPluginDelegate? _getAcPlugin;
-    private static UseObjectOnDelegate? _useObjectOn;
-    private static UseEquippedItemDelegate? _useEquippedItem;
     private static MoveItemExternalDelegate? _moveItemExternal;
     private static MoveItemInternalDelegate? _moveItemInternal;
     private static EventStackableMergeDelegate? _eventStackableMerge;
@@ -219,8 +204,8 @@ internal static class ClientHelperHooks
     public static bool HasGetSelectedItemId => true;
     public static bool HasGetPreviousSelectedItemId => true;
     public static bool HasUseObject => _useObject != null;
-    public static bool HasUseObjectOn => _useObjectOn != null;
-    public static bool HasUseEquippedItem => _useEquippedItem != null;
+    public static bool HasUseObjectOn => _useWithTargetEvent != null;
+    public static bool HasUseEquippedItem => _useWithTargetEvent != null;
     public static bool HasMoveItemExternal => _moveItemExternal != null;
     public static bool HasMoveItemInternal => _moveItemInternal != null;
     public static bool HasSplitStackInternal => _moveItemInternal != null;
@@ -247,13 +232,9 @@ internal static class ClientHelperHooks
     // ── Pattern-resolved binding (1a hardening, 2026-06-05) ─────────────
     // The *Va consts above are FALLBACKs; these signatures (verified unique + landing exactly
     // at the VA offline via tools/pe_pattern.py) are the source of truth, surviving AC-patch /
-    // ACE-rebuild drift. UseObjectOn/UseEquippedItem are sibling templates differing only in a
-    // trailing immediate (0x00 vs 0x01) — both run long to stay unique. null = wildcard (rel32).
+    // ACE-rebuild drift. null = wildcard (rel32).
     private static readonly byte?[] PatSetSelectedObject = [ 0x8B, 0x4C, 0x24, 0x08, 0x85, 0xC9, 0xA1, 0x54 ];
     private static readonly byte?[] PatUseObject = [ 0x8B, 0x44, 0x24, 0x04, 0x85, 0xC0, 0x56, 0x8B, 0xF1, 0x74, 0x11 ];
-    private static readonly byte?[] PatGetAcPlugin = [ 0xA1, 0x54, 0x10, 0x87, 0x00, 0x85, 0xC0, 0x74, 0x03 ];
-    private static readonly byte?[] PatUseObjectOn = [ 0x51, 0x56, 0x8B, 0x74, 0x24, 0x0C, 0x8B, 0x06, 0x8D, 0x4C, 0x24, 0x04, 0x51, 0x56, 0xC7, 0x44, 0x24, 0x0C, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x50, 0x20, 0x8B, 0x44, 0x24, 0x14, 0x8B, 0x16, 0x50, 0x56, 0xFF, 0x52, 0x18, 0x8B, 0x4C, 0x24, 0x10, 0x6A, 0x00 ];
-    private static readonly byte?[] PatUseEquippedItem = [ 0x51, 0x56, 0x8B, 0x74, 0x24, 0x0C, 0x8B, 0x06, 0x8D, 0x4C, 0x24, 0x04, 0x51, 0x56, 0xC7, 0x44, 0x24, 0x0C, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x50, 0x20, 0x8B, 0x44, 0x24, 0x14, 0x8B, 0x16, 0x50, 0x56, 0xFF, 0x52, 0x18, 0x8B, 0x4C, 0x24, 0x10, 0x6A, 0x01 ];
     private static readonly byte?[] PatMoveItemExternal = [ 0x8B, 0x44, 0x24, 0x10, 0x8B, 0x4C, 0x24, 0x0C, 0x8B, 0x54, 0x24, 0x08, 0x50, 0x51, 0x52, 0xE8 ];
     private static readonly byte?[] PatMoveItemInternal = [ 0x8B, 0x44, 0x24, 0x10, 0x8B, 0x4C, 0x24, 0x14, 0x8B, 0x54, 0x24, 0x0C ];
     private static readonly byte?[] PatEventStackableMerge = [ 0x83, 0xEC, 0x0C, 0x53, 0x56, 0x57, 0xE8, null, null, null, null, 0x89, 0x44, 0x24, 0x14, 0x6A, 0x00, 0x8D, 0x44, 0x24, 0x10, 0x50, 0x8D, 0x4C, 0x24, 0x18, 0xC7, 0x44, 0x24, 0x18, 0x2C, 0x2C, 0x80, 0x00, 0xC7, 0x44, 0x24, 0x14, 0x00, 0x00, 0x00, 0x00, 0xE8, null, null, null, null, 0x8B, 0xF0, 0x83, 0xC6, 0x10, 0x56, 0xE8, null, null, null, null, 0x83, 0xC4, 0x04, 0x56, 0x8D, 0x4C, 0x24, 0x10, 0x51, 0x8D, 0x4C, 0x24, 0x18, 0x89, 0x44, 0x24, 0x14, 0x8B, 0xF8, 0xE8, null, null, null, null, 0x8B, 0x54, 0x24, 0x0C, 0x8B, 0x4C, 0x24, 0x1C, 0xC7, 0x02, 0x54 ];
@@ -343,9 +324,6 @@ internal static class ClientHelperHooks
 
             _setSelectedObject = Bind<SetSelectedObjectDelegate>(text, "ClientHelper.SetSelectedObject", PatSetSelectedObject, SetSelectedObjectVa);
             _useObject = Bind<UseObjectDelegate>(text, "ClientHelper.UseObject", PatUseObject, UseObjectVa);
-            _getAcPlugin = Bind<GetAcPluginDelegate>(text, "ClientHelper.GetAcPlugin", PatGetAcPlugin, GetAcPluginVa);
-            _useObjectOn = Bind<UseObjectOnDelegate>(text, "ClientHelper.UseObjectOn", PatUseObjectOn, UseObjectOnVa);
-            _useEquippedItem = Bind<UseEquippedItemDelegate>(text, "ClientHelper.UseEquippedItem", PatUseEquippedItem, UseEquippedItemVa);
             _moveItemExternal = Bind<MoveItemExternalDelegate>(text, "ClientHelper.MoveItemExternal", PatMoveItemExternal, MoveItemExternalVa);
             _moveItemInternal = Bind<MoveItemInternalDelegate>(text, "ClientHelper.MoveItemInternal", PatMoveItemInternal, MoveItemInternalVa);
             _eventStackableMerge = Bind<EventStackableMergeDelegate>(text, "ClientHelper.Event_StackableMerge", PatEventStackableMerge, EventStackableMergeVa);
@@ -537,27 +515,17 @@ internal static class ClientHelperHooks
         }
     }
 
+    /// <summary>
+    /// Casts the wielded wand's own spell, on a target or (target 0) as a plain use, for a wand that takes none.
+    /// The client's spell bar ends in the same two messages (ItemHolder::UseObject), so they are sent directly. The client's
+    /// plugin-interface wrapper isn't called: it wants its own interface object, which only exists with a
+    /// client plugin loaded and isn't what GetACPlugin returns, and it moves the player's selection.
+    /// </summary>
     public static bool UseEquippedItem(uint sourceObjectId, uint targetObjectId)
     {
         if (AcMainThreadQueue.MustQueue(teardown: false))
             return AcMainThreadQueue.EnqueueUseEquippedItem(sourceObjectId, targetObjectId);
-
-        if (_useEquippedItem == null || !IsValidObjectId(sourceObjectId) || !IsValidObjectId(targetObjectId))
-            return false;
-
-        try
-        {
-            IntPtr acPlugin = GetAcPlugin();
-            if (acPlugin == IntPtr.Zero)
-                return false;
-
-            _useEquippedItem(acPlugin, sourceObjectId, targetObjectId);
-            return true;
-        }
-        catch
-        {
-            return false;
-        }
+        return targetObjectId == 0 ? UseObject(sourceObjectId) : UseObjectOn(sourceObjectId, targetObjectId);
     }
 
     public static bool MoveItemExternal(uint objectId, uint targetContainerId, int amount)
@@ -1521,9 +1489,6 @@ internal static class ClientHelperHooks
     {
         _setSelectedObject = null;
         _useObject = null;
-        _getAcPlugin = null;
-        _useObjectOn = null;
-        _useEquippedItem = null;
         _moveItemExternal = null;
         _moveItemInternal = null;
         _eventStackableMerge = null;
@@ -1543,21 +1508,6 @@ internal static class ClientHelperHooks
         _eventCreateTinkeringTool = null;
         _packableListULongVtable = IntPtr.Zero;
         _initialized = false;
-    }
-
-    private static IntPtr GetAcPlugin()
-    {
-        if (_getAcPlugin == null)
-            return IntPtr.Zero;
-
-        try
-        {
-            return _getAcPlugin();
-        }
-        catch
-        {
-            return IntPtr.Zero;
-        }
     }
 
     private static void LogInteraction(string message)

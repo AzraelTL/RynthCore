@@ -5,16 +5,22 @@ namespace RynthCore.Engine.Compatibility;
 
 internal static class MovementActionHooks
 {
+    // The client's bool functions set only AL and leave the rest of EAX as it was. An unmarked bool
+    // return is read as 4 bytes, so a refused send came back as "sent": every one is marked U1.
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.U1)]
     private delegate bool DoMovementCommandDelegate(uint motion, float speed, int holdKey);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.U1)]
     private delegate bool StopMovementCommandDelegate(uint motion, int holdKey);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.U1)]
     private delegate bool JumpNonAutonomousDelegate(float extent);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.U1)]
     private delegate bool AutonomyLevelDelegate(uint level);
 
     public const uint MotionWalkForward = 0x45000005;

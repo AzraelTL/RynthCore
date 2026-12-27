@@ -4590,7 +4590,10 @@ internal static partial class PluginManager
     {
         try
         {
-            return ToAbiBool(ClientActionHooks.SetMotion(motion, enabled != 0));
+            // 2 (2026-12-25): a release that had nothing to let go of. Older callers read any non-zero as done.
+            bool nothingHeld = enabled == 0 && CommandInterpreterHooks.SurelyNotHeld(motion);
+            bool ok = ClientActionHooks.SetMotion(motion, enabled != 0);
+            return ok ? (nothingHeld ? 2 : 1) : 0;
         }
         catch (Exception ex)
         {

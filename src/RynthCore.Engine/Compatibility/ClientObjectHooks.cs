@@ -463,7 +463,7 @@ internal static class ClientObjectHooks
     private delegate IntPtr GetWeenieObjectDelegate(uint objectId);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate IntPtr GetObjectNameStaticDelegate(IntPtr weenieObjPtr, uint objectId, int nameType, int playerIsBackpack);
+    private delegate IntPtr GetObjectNameStaticDelegate(uint objectId, int nameType, int playerIsBackpack);
 
     [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
     private delegate IntPtr GetObjectNameInstanceDelegate(IntPtr weenieObjPtr, int nameType, int playerIsBackpack);
@@ -3691,7 +3691,7 @@ internal static class ClientObjectHooks
             // for some name-modification paths (corpse-of-X, +N enchant suffix), so
             // gate it on qualities too.
             if (TryGetQualitiesPtr(pWeenie, out _) &&
-                TryMarshalName(_getObjectNameStatic(pWeenie, objectId, NameTypeSingular, 0), out name))
+                TryMarshalName(_getObjectNameStatic(objectId, NameTypeSingular, 0), out name))
                 return true;
 
             // PWD-direct fallback: PublicWeenieDesc + 4 = _name (PStringBase<char>).
