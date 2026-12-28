@@ -35,7 +35,10 @@
 //                hosts as panels: header, pop-out, resize, remembered place, a bar
 //                button when "bar" (the icon: a Phosphor glyph, else the title's
 //                letter); the body is "surface" through RynthPluginRenderEmbed.
-//                "title" is the panel key (unique). An engine panel's title is refused,
+//                "title" is the panel key (unique). "displayTitle" (2026-12-28, optional) is
+//                what the header shows instead, e.g. the title with a version number: the
+//                key, and with it the saved place and commands, stays the title.
+//                An engine panel's title is refused,
 //                unless "takeOver": true (2026-10-21): the window then draws in that
 //                panel's place (same key: its saved place, open state and commands)
 //                and the engine's face comes back when the plugin goes. Engines
@@ -136,7 +139,11 @@ internal sealed record SectionWindowDecl(
     // AC window ("layer": "underUi"; frameless windows only). AC's windows cover it and take the clicks there.
     bool UnderUi = false,
     // v95: the bar icon's hover dropdown ("barMenu"); null when the window declares none.
-    SectionBarMenuItem[]? BarMenu = null)
+    SectionBarMenuItem[]? BarMenu = null,
+    // 2026-12-28 (no version bump: older engines ignore the key): what the header shows instead of the title
+    // ("displayTitle", e.g. "JawnRadar 0.4.1"). The title stays the panel key, so the window keeps its saved
+    // place, open state, bar button and /rc ui name when the shown text changes. "" = the title.
+    string DisplayTitle = "")
 {
     /// <summary>For every world, not one server.</summary>
     public bool IsUniversal => Server.Length == 0;
@@ -277,7 +284,8 @@ internal static class SectionManifestParser
                     Corner: Str(e, "corner").Trim() is "topLeft" or "topRight" or "bottomLeft" or "bottomRight" or "top" or "bottom" ? Str(e, "corner").Trim() : "",
                     DrawScale: Str(e, "scale").Trim().Equals("draw", StringComparison.OrdinalIgnoreCase),
                     UnderUi: Str(e, "layer").Trim().Equals("underUi", StringComparison.OrdinalIgnoreCase),
-                    BarMenu: barMenu.Count > 0 ? barMenu.ToArray() : null));
+                    BarMenu: barMenu.Count > 0 ? barMenu.ToArray() : null,
+                    DisplayTitle: Text(Str(e, "displayTitle"), MaxWindowTitleLength)));
             }
 
             return new SectionManifest(plugin, servers.ToArray(), sections.ToArray(), contributions.ToArray())

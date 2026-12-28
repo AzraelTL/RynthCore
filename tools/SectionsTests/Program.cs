@@ -33,6 +33,7 @@ internal static class Program
         WindowPlanChoices();
         WindowTakeOver();
         WindowFrameless();
+        WindowDisplayTitle();
         ManifestBarMenu();
         BarMenuHoverTiming();
         BarMenuReload();
@@ -586,6 +587,28 @@ internal static class Program
         Check(WindowPlan.Signature(m.Windows[0]) != WindowPlan.Signature(m.Windows[0] with { Frameless = false })
               && WindowPlan.Signature(m.Windows[0]) != WindowPlan.Signature(m.Windows[0] with { FitHeight = false }),
             "chrome and fitHeight are in the signature (a change re-registers)");
+    }
+
+    // 2026-12-28: a window's header text apart from its key ("displayTitle").
+    private static void WindowDisplayTitle()
+    {
+        Case("plugin windows: displayTitle (the header text; the title stays the key)");
+        SectionManifest m = SectionManifestParser.Parse("JawnRadar", """
+            { "version": 1, "windows": [
+            { "id": "radar", "title": "JawnRadar", "displayTitle": "JawnRadar 0.4.2", "surface": "window:radar" },
+            { "id": "plain", "title": "Notes", "surface": "window:notes" },
+            { "id": "odd", "title": "Odd", "displayTitle": "  Odd\n1.0  ", "surface": "window:odd" },
+            { "id": "num", "title": "Num", "displayTitle": 7, "surface": "window:num" } ] }
+            """, out string err);
+        Check(err.Length == 0 && m.Windows.Length == 4, "parses: " + err);
+        Check(m.Windows[0].Title == "JawnRadar" && m.Windows[0].DisplayTitle == "JawnRadar 0.4.2", "the key is the title, the header text is read");
+        Check(m.Windows[1].DisplayTitle.Length == 0, "absent: empty (the header shows the title, as before)");
+        Check(m.Windows[2].DisplayTitle == "Odd 1.0", "trimmed, control characters made spaces: '" + m.Windows[2].DisplayTitle + "'");
+        Check(m.Windows[3].DisplayTitle.Length == 0, "not a string: ignored");
+        Check(WindowPlan.Signature(m.Windows[0]) != WindowPlan.Signature(m.Windows[0] with { DisplayTitle = "JawnRadar 0.4.3" }),
+            "the header text is in the signature (a new version re-registers the header)");
+        var plan = WindowPlan.Build(new[] { m }, Array.Empty<ServerState>(), _ => TitleUse.Free, new List<string>(), new HashSet<string>());
+        Check(plan.ContainsKey("JawnRadar") && !plan.ContainsKey("JawnRadar 0.4.2"), "the plan is keyed by the title");
     }
 
     // -- Bar icon dropdown (v95) --

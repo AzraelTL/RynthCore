@@ -126,7 +126,8 @@ internal static class PluginWindows
                 changed = true;
                 continue;
             }
-            ImGuiPanelHost.RegisterDynamic(title, title, Spec(decl), face, renewFace: true);
+            // The header shows the window's "displayTitle" when it has one (a name with a version, say); the key is the title.
+            ImGuiPanelHost.RegisterDynamic(title, decl.DisplayTitle.Length > 0 ? decl.DisplayTitle : title, Spec(decl), face, renewFace: true);
             bool first = h == null;
             Live[title] = new Hosted(decl, sig, TakesOver: false);
             changed = true;
