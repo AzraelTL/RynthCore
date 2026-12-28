@@ -72,7 +72,7 @@ internal static class CommandInterpreterHooks
     private delegate void StopCompletelyDelegate(IntPtr thisPtr);
 
     [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
-    private delegate void TurnToHeadingDelegate(IntPtr thisPtr, float headingDegrees);
+    private delegate int TurnToHeadingDelegate(IntPtr thisPtr, float headingDegrees, int run);
 
     [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
     private delegate void PlayerTeleportedDelegate(IntPtr thisPtr);
@@ -285,13 +285,87 @@ internal static class CommandInterpreterHooks
 
         try
         {
-            _setMotion(_boundCmdInterp, motion, enabled ? 1 : 0);
+            // Pressed or released only when that changes something (MotionKeyRules).
+            IntPtr ci = _boundCmdInterp;
+            MotionKeyList list = MotionKeyRules.ListOf(motion);
+            MotionKeyStep step = list == MotionKeyList.None ? MotionKeyStep.Send : MotionKeyRules.Decide(
+                enabled, list, ReadKeyHeld(ci, list, motion), _motionsPressed.Contains(motion),
+                serverControl: Marshal.ReadInt32(ci + CmdInterpControlledByServerOffset) != 0,
+                forwardOverridden: Marshal.ReadInt32(ci + CmdInterpAutoRunOffset) != 0
+                                   || Marshal.ReadInt32(ci + CmdInterpPoseOffset) != 0);
+            if (enabled) _motionsPressed.Add(motion); else _motionsPressed.Remove(motion);
+            if (step == MotionKeyStep.Nothing) return true;
+            if (step == MotionKeyStep.ReleaseThenPress) _setMotion(ci, motion, 0);
+            _setMotion(ci, motion, enabled ? 1 : 0);
             return true;
         }
         catch
         {
             return false;
         }
+    }
+
+    // The client's lists of held movement keys, one per channel, and its "a pose replaced the
+    // movement" flag (set by a stance or an emote, cleared by the next movement key).
+    internal const int CmdInterpForwardKeysOffset = 0x0C;
+    internal const int CmdInterpTurnKeysOffset = 0x18;
+    internal const int CmdInterpSideStepKeysOffset = 0x24;
+    internal const int CmdInterpPoseOffset = 0x40;
+    // A list: first entry +0, the mouse's own entry +4 (a key release never removes that one).
+    // An entry: next +0, the motion +8.
+    internal const int KeyListMouseEntryOffset = 0x04;
+    internal const int KeyEntryMotionOffset = 0x08;
+    private const int KeyListMaxWalk = 256;
+
+    // Which of MotionKeyRules.Sampled the client had held at the last frame; -1: not known.
+    private static int _heldSample = -1;
+
+    /// <summary>Reads the held movement keys, once a frame on AC's main thread (MainThreadSnapshots.Tick).</summary>
+    internal static void SampleHeldMotions(bool ready)
+    {
+        int sample = -1;
+        try
+        {
+            if (ready && TryBindDelegates())
+            {
+                sample = 0;
+                foreach (uint motion in MotionKeyRules.Sampled)
+                {
+                    int held = ReadKeyHeld(_boundCmdInterp, MotionKeyRules.ListOf(motion), motion);
+                    if (held < 0) { sample = -1; break; }
+                    if (held == 1) sample |= MotionKeyRules.Bit(motion);
+                }
+            }
+        }
+        catch { sample = -1; }
+        System.Threading.Volatile.Write(ref _heldSample, sample);
+    }
+
+    /// <summary>True when nobody (the player, a plugin) had the motion's key held at the last frame. Any thread.</summary>
+    internal static bool SurelyNotHeld(uint motion) => MotionKeyRules.SurelyNotHeld(System.Threading.Volatile.Read(ref _heldSample), motion);
+
+    // Motions SetMotion pressed and has not released. AC's main thread only.
+    private static readonly System.Collections.Generic.HashSet<uint> _motionsPressed = new();
+
+    /// <summary>1 when the client has the motion's key held, 0 when not, -1 when the list can't be read. Main thread.</summary>
+    private static int ReadKeyHeld(IntPtr cmdInterp, MotionKeyList list, uint motion)
+    {
+        IntPtr keys = cmdInterp + list switch
+        {
+            MotionKeyList.Forward => CmdInterpForwardKeysOffset,
+            MotionKeyList.Turn => CmdInterpTurnKeysOffset,
+            _ => CmdInterpSideStepKeysOffset,
+        };
+        if (!MemoryProbe.IsReadable(keys, 8)) return -1;
+        IntPtr mouse = Marshal.ReadIntPtr(keys + KeyListMouseEntryOffset);
+        IntPtr entry = Marshal.ReadIntPtr(keys);
+        for (int i = 0; entry != IntPtr.Zero; i++)
+        {
+            if (i >= KeyListMaxWalk || !MemoryProbe.IsReadable(entry, KeyEntryMotionOffset + 4)) return -1;
+            if (entry != mouse && unchecked((uint)Marshal.ReadInt32(entry + KeyEntryMotionOffset)) == motion) return 1;
+            entry = Marshal.ReadIntPtr(entry);
+        }
+        return 0;
     }
 
     private static MovePlayerDelegate? _movePlayer;
@@ -362,10 +436,11 @@ internal static class CommandInterpreterHooks
 
         try
         {
-            _turnToHeading(_boundCmdInterp, headingDegrees);
+            // Run 0, as the client's own plugin interface passes. 0 back = the client didn't start a turn.
+            bool started = _turnToHeading(_boundCmdInterp, headingDegrees, 0) != 0;
             if (ShouldLogMove(n))
-                RynthLog.Compat($"Move: TurnToHeading({headingDegrees:0.0}) #{n} -> ok");
-            return true;
+                RynthLog.Compat($"Move: TurnToHeading({headingDegrees:0.0}) #{n} -> {(started ? "ok" : "refused")}");
+            return started;
         }
         catch (Exception ex)
         {

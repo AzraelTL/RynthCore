@@ -19,6 +19,7 @@
 
   <ItemGroup>
     <Compile Include="..\..\src\RynthCore.Engine\Compatibility\PreCastStopRules.cs" Link="Engine\PreCastStopRules.cs" />
+    <Compile Include="..\..\src\RynthCore.Engine\Compatibility\MotionKeyRules.cs" Link="Engine\MotionKeyRules.cs" />
   </ItemGroup>
 
 </Project>

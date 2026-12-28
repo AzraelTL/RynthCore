@@ -75,6 +75,8 @@ internal static class MainThreadSnapshots
         {
             try { CastGate.Sample(); } catch { }
         }
+        // Held movement keys: SetMotion tells a plugin whether a release had anything to let go of.
+        CommandInterpreterHooks.SampleHeldMotions(smartBoxReady);
 
         // Player pose + heading (seqlock copy): nav, radar, Jumper, Nav3D, GetCurCoords.
         // Publishes "no pose" while SmartBox is not located.

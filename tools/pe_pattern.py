@@ -117,8 +117,7 @@ GROUPS = {
         ("InqAttribute", 0x00592700), ("GetVitaeValue", 0x0058FE80),
     ],
     "ClientHelperHooks": [
-        ("SetSelectedObject", 0x0058D110), ("GetAcPlugin", 0x0055A740),
-        ("UseObjectOn", 0x0055A8C0), ("UseEquippedItem", 0x0055A910),
+        ("SetSelectedObject", 0x0058D110),
         ("MoveItemExternal", 0x0055A9E0), ("MoveItemInternal", 0x0055AA00),
         ("Event_StackableMerge", 0x006ACDD0), ("Event_GiveObjectRequest", 0x006ACA60),
         ("ClientUISystem_UseObject", 0x00565750),

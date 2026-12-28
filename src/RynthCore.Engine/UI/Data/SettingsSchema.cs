@@ -1022,10 +1022,10 @@ internal static class SettingsSchema
             Section("Weapon Swaps", HasWeaponSwaps),
             Bool("Fast Weapon Swap", s => s.FastWeaponSwap ?? true, (s, v) => s.FastWeaponSwap = v,
                 "Switch weapons through peace mode, every step the moment the server allows:\n" +
-                "the wand is in hand about 0.2 s after the switch begins (4-7 s without),\n" +
-                "and the weapons go back as fast, also when a monster comes while the wand\n" +
-                "is out (swinging again in about 1 s). On by default. Peace mode costs your weapon's defense\n" +
-                "for about half a second; the slow way goes without a weapon for about 3 s.",
+                "to the wand and back, a wand for a wand, a bow for a bow with the same ammo,\n" +
+                "and a melee weapon for a melee weapon. The new weapon is usually in hand well\n" +
+                "under half a second after the switch begins, and you attack about 1 s sooner.\n" +
+                "On by default. Peace mode costs your weapon's defense for about half a second.",
                 when: s => s.FastWeaponSwap.HasValue),
             Int("Weakness Swap Min Gain %", s => s.WeaponSwapMinGainPct ?? 20, (s, v) => s.WeaponSwapMinGainPct = v, 0, 200, 5,
                 "A swap picked for the monster's weakness (Auto) happens only when the new weapon does at least this much\n" +

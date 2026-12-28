@@ -15,14 +15,6 @@ internal static class UpdateObjectInventoryHooks
         0x8B, 0x44, 0x24, 0x04, 0x50, 0xE8, null, null, null, null, 0x8B, 0x4C
     ];
 
-    // Derived from UpdateObjectInventory disasm: lea ecx, [eax+0x3C]
-    // The instruction at sig offset 15 (8D 48 3C) encodes the inventory offset.
-    private const int WeenieObjectInventoryOffset = 0x3C;
-
-    // CObjectInventory layout from Chorizite:
-    //   LongHashData (12) + IDList _itemsList + IDList _containersList + ...
-    private const int ObjectInventoryItemsListOffset = 0x0C;
-
     [UnmanagedFunctionPointer(CallingConvention.ThisCall)]
     private delegate void UpdateObjectInventoryDelegate(IntPtr thisPtr, uint objectId, IntPtr newInventory);
 
@@ -115,67 +107,14 @@ internal static class UpdateObjectInventoryHooks
         return GetContainerContents(containerId, new Span<uint>(itemIds, maxCount));
     }
 
-    private static bool _hasLoggedVtableScan;
-
-    /// <summary>
-    /// Scan weenie object memory in 4-byte steps, logging every in-module pointer (vtable).
-    /// This reveals the sub-object layout — each vtable pointer marks a base class or embedded object.
-    /// </summary>
-    private static void LogWeenieVtableScan(uint containerId, IntPtr weeniePtr)
-    {
-        if (_hasLoggedVtableScan) return;
-        _hasLoggedVtableScan = true;
-
-        RynthLog.Verbose($"Compat: === Vtable scan of weenie 0x{containerId:X8} at 0x{weeniePtr.ToInt32():X8} ===");
-        for (int off = 0; off < 0x80; off += 4)
-        {
-            try
-            {
-                IntPtr addr = weeniePtr + off;
-                if (!IsReadablePointer(addr))
-                {
-                    RynthLog.Verbose($"Compat:   +0x{off:X2} UNREADABLE");
-                    continue;
-                }
-
-                IntPtr val = Marshal.ReadIntPtr(addr);
-                bool inModule = SmartBoxLocator.IsPointerInModule(val);
-                bool readable = val != IntPtr.Zero && IsReadablePointer(val);
-
-                if (inModule)
-                    RynthLog.Verbose($"Compat:   +0x{off:X2} = 0x{val.ToInt32():X8} [VTABLE - in module]");
-                else if (readable && val.ToInt32() > 0x10000)
-                    RynthLog.Verbose($"Compat:   +0x{off:X2} = 0x{val.ToInt32():X8} [heap ptr]");
-                else
-                    RynthLog.Verbose($"Compat:   +0x{off:X2} = 0x{val.ToInt32():X8}");
-            }
-            catch
-            {
-                RynthLog.Verbose($"Compat:   +0x{off:X2} ACCESS VIOLATION");
-                break;
-            }
-        }
-
-        // Also log what's at the current offset we're using
-        try
-        {
-            IntPtr invPtr = Marshal.ReadIntPtr(weeniePtr + WeenieObjectInventoryOffset);
-            RynthLog.Verbose($"Compat: Current WeenieObjectInventoryOffset=0x{WeenieObjectInventoryOffset:X2} -> 0x{invPtr.ToInt32():X8} readable={IsReadablePointer(invPtr)}");
-        }
-        catch (Exception ex)
-        {
-            RynthLog.Compat($"Compat: Failed to read at inventory offset: {ex.Message}");
-        }
-    }
-
     private static int GetContainerContents(uint containerId, Span<uint> itemIds)
     {
         if (containerId == 0 || itemIds.Length == 0)
             return 0;
 
         // Brute-force scan: iterate known object IDs and check containerID ownership.
-        // The embedded CObjectInventory at weenie+0x3C is often empty (especially for
-        // the player object), so we scan all objects and match by ownership instead.
+        // The client's own contents list (CObjectInventory, by pointer) covers only containers it
+        // has opened, so we scan all objects and match by ownership instead.
         return ScanByContainerId(containerId, itemIds);
     }
 
@@ -236,46 +175,4 @@ internal static class UpdateObjectInventoryHooks
 
         return written;
     }
-
-    private static int WalkIdList(uint containerId, IntPtr idList, Span<uint> dest, int expectedCount, string label)
-    {
-        IntPtr node = Marshal.ReadIntPtr(idList + 0x08); // first node
-        int written = 0;
-        int walked = 0;
-
-        while (node != IntPtr.Zero && written < expectedCount && written < dest.Length && walked < 2048)
-        {
-            walked++;
-            uint itemId = unchecked((uint)Marshal.ReadInt32(node));
-            if (itemId != 0)
-            {
-                dest[written++] = itemId;
-            }
-
-            node = Marshal.ReadIntPtr(node + 0x08); // next node
-        }
-
-        return written;
-    }
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern int VirtualQuery(IntPtr lpAddress, out MEMORY_BASIC_INFORMATION lpBuffer, int dwLength);
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct MEMORY_BASIC_INFORMATION
-    {
-        public IntPtr BaseAddress;
-        public IntPtr AllocationBase;
-        public uint AllocationProtect;
-        public IntPtr RegionSize;
-        public uint State;
-        public uint Protect;
-        public uint Type;
-    }
-
-    private const uint MemCommit = 0x1000;
-    private const uint PageNoAccess = 0x01;
-    private const uint PageGuard = 0x100;
-
-    private static bool IsReadablePointer(IntPtr ptr) => MemoryProbe.IsAccessible(ptr);
 }

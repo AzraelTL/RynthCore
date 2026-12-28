@@ -23,25 +23,34 @@ internal static class CombatActionHooks
     private static readonly byte?[] GetMagicSystemPattern = [ 0xA1, 0x4C, 0x14, 0x87, 0x00, 0xC3, 0x90, 0x90 ];
     private static readonly byte?[] FreeHandsAndCastSpellPattern = [ 0xA1, 0x58, 0xDA, 0x83, 0x00, 0x8B, 0x88, 0xB8, 0x00, 0x00, 0x00, 0x8B, 0x11, 0xFF, 0x92, 0xC0, 0x00, 0x00, 0x00, 0x8B, 0x44 ];
 
+    // The client's bool functions set only AL and leave the rest of EAX as it was. An unmarked bool
+    // return is read as 4 bytes, so a refused send came back as "sent": every one is marked U1.
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.U1)]
     private delegate bool TargetedMeleeAttackDelegate(uint targetId, int attackHeight, float powerLevel);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.U1)]
     private delegate bool TargetedMissileAttackDelegate(uint targetId, int attackHeight, float accuracyLevel);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.U1)]
     private delegate bool ChangeCombatModeDelegate(int combatMode);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.U1)]
     private delegate bool CancelAttackDelegate();
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.U1)]
     private delegate bool QueryHealthDelegate(uint targetId);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.U1)]
     private delegate bool RequestIdDelegate(uint objectId);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.U1)]
     private delegate bool CastSpellDelegate(uint targetId, int spellId);
 
     // Chorizite-style: ClientMagicSystem::CastSpell(uint spellId, byte targetIsSelected)

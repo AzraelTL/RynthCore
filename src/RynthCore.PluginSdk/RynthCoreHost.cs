@@ -443,6 +443,14 @@ public readonly unsafe struct RynthCoreHost
                ((delegate* unmanaged[Cdecl]<uint, int, int>)_api.SetMotionFn)(motion, enabled ? 1 : 0) != 0;
     }
 
+    /// <summary>SetMotion(motion, false), and whether it mattered: 0 the call failed, 1 a held motion was let go
+    /// (or this engine can't tell), 2 nobody held it, so nothing went to the server.</summary>
+    public int ReleaseMotion(uint motion)
+    {
+        return _api.SetMotionFn == IntPtr.Zero ? 0 :
+               ((delegate* unmanaged[Cdecl]<uint, int, int>)_api.SetMotionFn)(motion, 0);
+    }
+
     public bool StopCompletely()
     {
         return _api.StopCompletelyFn != IntPtr.Zero &&
