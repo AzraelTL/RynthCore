@@ -101,8 +101,37 @@ internal static class DeleteObjectHooks
 
     public enum RemoveResult { Removed = 1, Refused = 0, Unavailable = -1, Queued = 2 }
 
-    /// <summary>True once AC's own DeleteObject has run (the ACCObjectMaint pointer is known).</summary>
-    public static bool CanRemove => IsInstalled && _objectMaint != IntPtr.Zero;
+    /// <summary>True once the ACCObjectMaint pointer is known: seen on one of AC's own deletes, or read from the
+    /// client's singleton (below), so nothing has to be deleted first.</summary>
+    public static bool CanRemove => IsInstalled && (_objectMaint != IntPtr.Zero || TryFindObjectMaint());
+
+    // Until AC deleted something by itself the pointer was unknown and every RemoveClientObject answered "not bound
+    // yet" (after each engine load: a kill, a portal or a decayed corpse had to come first). The object is the client's
+    // CObjectMaint singleton: ACCObjectMaint is the CObjectMaint inside the client's object system (constructor
+    // 0x005597B0 builds it at +8 and CObjectMaint's own constructor stores it in s_pcInstance), and DeleteObject is
+    // slot 7 of its first vtable (0x007CCAF8). It is taken only when its vtable really holds this very function.
+    private static bool TryFindObjectMaint()
+    {
+        try
+        {
+            IntPtr maint = CObjectMaintHooks.Maintainer;
+            if (maint == IntPtr.Zero || _targetAddress == IntPtr.Zero) return false;
+            IntPtr vtable = Marshal.ReadIntPtr(maint);
+            if (!SmartBoxLocator.IsPointerInModule(vtable) || !SmartBoxLocator.IsMemoryReadable(vtable, 16 * 4)) return false;
+            for (int slot = 0; slot < 16; slot++)
+            {
+                if (Marshal.ReadIntPtr(vtable + slot * 4) != _targetAddress) continue;
+                _objectMaint = maint;
+                RynthLog.Compat($"Compat: delete-object - ACCObjectMaint 0x{maint.ToInt32():X8} taken from the client's singleton (vtable slot {slot}).");
+                return true;
+            }
+        }
+        catch
+        {
+            // not readable right now: the next call looks again
+        }
+        return false;
+    }
 
     /// <summary>Why <paramref name="objectId"/> may not be removed, or null when it may.</summary>
     public static string? RemoveRefusal(uint objectId, long nowMs)

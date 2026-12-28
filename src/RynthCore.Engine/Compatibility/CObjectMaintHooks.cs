@@ -194,6 +194,9 @@ internal static class CObjectMaintHooks
         return _instancePPAddr;
     }
 
+    /// <summary>The client's object maintainer (CObjectMaint::s_pcInstance), or zero while there is none.</summary>
+    internal static IntPtr Maintainer => ReadMaintainer();
+
     private static IntPtr ReadMaintainer()
     {
         IntPtr instancePP = new IntPtr(InstancePPAddr());
