@@ -20,6 +20,7 @@ namespace RynthCore.Engine.Plugins
         public static bool BorderlessWindowed { get; set; }
         public static bool FitGameViewToWindow { get; set; } = true;   // Settings > Display (release line, 2026-12-04); only acclient.exe has a 3D view
         public static bool CloseOnServerDisconnect { get; set; } = true;
+        public static bool GameChatCoordLinks { get; set; } = true;   // Settings > Game Client (2026-12-26); only acclient.exe has the game chat box
         public static bool HoldReloadInWorld { get; set; }
         public static int HoldReloadInWorldMaxMinutes { get; set; } = 30;
         public static bool InsertReleasesUi { get; set; }
