@@ -107,6 +107,8 @@ internal sealed class RynthAiSettings
     public bool? TargetLock { get; set; }
     // Fight the monster I select (RynthAi 2026-11-01). Null: a RynthAi without it; it leaves it alone.
     public bool? FightSelectedTarget { get; set; }
+    // Allow players as lock targets (RynthAi 2026-12-28, off by default). Null: a RynthAi without it; the row is hidden.
+    public bool? AllowPlayerTargets { get; set; }
     // Melee through walls (RynthAi 2026-11-15, on by default). Null until RynthAi sends it; a save from an
     // engine with the row never sends null over an older RynthAi's value (it leaves an absent one alone).
     public bool? MeleeThroughWalls { get; set; }

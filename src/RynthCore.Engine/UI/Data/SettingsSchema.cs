@@ -989,6 +989,15 @@ internal static class SettingsSchema
                 "another monster or deselect. The bot's own selections never count. Ignored (Priority 0) and\n" +
                 "never-attack monsters are not followed (/ra targetlock still forces them). Out to Disengage Range.\n" +
                 "/ra fightselected [on|off]"),
+            // Shown only with a RynthAi that has it (2026-12-28): the row would do nothing otherwise.
+            Bool("Allow players as lock targets", s => s.AllowPlayerTargets ?? false, (s, v) => s.AllowPlayerTargets = v,
+                "On: /ra targetlock may lock onto another PLAYER (select them and type /ra targetlock, or\n" +
+                "/ra targetlock <name>), and the macro fights that one player until they die, get out of reach,\n" +
+                "or the lock is released (/ra targetlock off). The macro never picks a player by itself:\n" +
+                "Targeting, Priority, rings and \"Fight the monster I select\" still leave every player alone.\n" +
+                "Pets and summons are never fought. Off: players can't be targets at all.\n" +
+                "/ra pvplock [on|off]. In a meta: the setting AllowPlayerTargets, then the chat command /ra targetlock <name>.",
+                when: s => s.AllowPlayerTargets != null),
             Bool("Melee through walls", s => s.MeleeThroughWalls ?? true, (s, v) => s.MeleeThroughWalls = v,
                 "On: melee reaches a monster within 4 m even when the line of sight test says a wall is in the way\n" +
                 "(a corner, a pillar, a thin dungeon wall: melee lands where the test is too strict). Not across a\n" +
