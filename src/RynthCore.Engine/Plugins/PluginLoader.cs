@@ -518,6 +518,8 @@ internal static class PluginLoader
         plugin.SectionsJsonPtr = GetProcAddress(handle, "RynthPluginGetSectionsJson");
         // Where another object teleported to (UI/Data/ObjectTeleports.cs); called through the pointer.
         plugin.OnObjectTeleportPtr = GetProcAddress(handle, "RynthPluginOnObjectTeleport");
+        // The server played a visual effect on a player (PlayEffect, 0xF755); called through the pointer.
+        plugin.OnObjectEffectPtr = GetProcAddress(handle, "RynthPluginOnObjectEffect");
 
         // Read name/version from the plugin if available
         if (plugin.GetName != null)

@@ -36,6 +36,8 @@ internal sealed class LoadedPlugin
     public IntPtr OnUpdateObjectPtr { get; set; }
     /// <summary>Optional <c>void RynthPluginOnObjectTeleport(uint objectId, uint cell, float x, float y, float z)</c>, Cdecl (UI/Data/ObjectTeleports.cs).</summary>
     public IntPtr OnObjectTeleportPtr { get; set; }
+    /// <summary>Optional <c>void RynthPluginOnObjectEffect(uint objectId, uint effect, float speed)</c>, Cdecl: the server played a visual effect on a player (a spell landing on them, say).</summary>
+    public IntPtr OnObjectEffectPtr { get; set; }
     public PluginOnUpdateObjectDelegate? OnUpdateObject { get; set; }
     public PluginOnUpdateObjectInventoryDelegate? OnUpdateObjectInventory { get; set; }
     public PluginOnViewObjectContentsDelegate? OnViewObjectContents { get; set; }
@@ -129,6 +131,7 @@ internal sealed class LoadedPlugin
         OnCreateObject = null;
         OnUpdateObjectPtr = IntPtr.Zero;
         OnObjectTeleportPtr = IntPtr.Zero;
+        OnObjectEffectPtr = IntPtr.Zero;
         OnUpdateObject = null;
         OnUpdateObjectInventory = null;
         OnViewObjectContents = null;

@@ -736,6 +736,7 @@ internal static partial class PluginManager
         DispatchQueuedCreateObject();
         DispatchQueuedUpdateObject();
         DispatchQueuedObjectTeleport();   // before the delete: the plugin still knows the object's name
+        DispatchQueuedObjectEffect();
         DispatchQueuedDeleteObject();
         DispatchQueuedSelectedTargetChange();
         DispatchQueuedUpdateHealth();
@@ -997,6 +998,72 @@ internal static partial class PluginManager
                 {
                     plugin.Failed = true;
                     RynthLog.Plugin($"PluginManager: {plugin.DisplayName} OnObjectTeleport threw {ex.GetType().Name}: {ex.Message}{PluginTrace(ex)}");
+                }
+                finally
+                {
+                    LeaveDispatch(outer);
+                }
+            }
+        }
+    }
+
+    // ── The server played a visual effect on a player (PlayEffect 0xF755: a spell landing on them shows as its
+    //    effect): queued on AC's thread, told on the plugins'. Optional export RynthPluginOnObjectEffect. ──
+    private readonly record struct PendingObjectEffect(uint ObjectId, uint Effect, float Speed);
+    private static readonly Queue<PendingObjectEffect> _pendingObjectEffects = new();
+    private static readonly object PendingObjectEffectsLock = new();
+    private const int MaxPendingObjectEffects = 512;
+    private static volatile bool _anyObjectEffectListener;
+
+    public static void QueueObjectEffect(uint objectId, uint effect, float speed)
+    {
+        if (!_anyObjectEffectListener || objectId == 0)
+            return;
+        lock (PendingObjectEffectsLock)
+        {
+            if (_pendingObjectEffects.Count >= MaxPendingObjectEffects)
+                _pendingObjectEffects.Dequeue();
+            _pendingObjectEffects.Enqueue(new PendingObjectEffect(objectId, effect, speed));
+        }
+    }
+
+    private static void DispatchQueuedObjectEffect()
+    {
+        if (!_initialized || _plugins.Count == 0)
+            return;
+        // Whether anybody listens is found here (the plugins' thread), so AC's thread queues nothing for no one.
+        bool any = false;
+        for (int i = 0; i < _plugins.Count; i++)
+            if (_plugins[i].Initialized && !_plugins[i].Failed && _plugins[i].OnObjectEffectPtr != IntPtr.Zero) { any = true; break; }
+        _anyObjectEffectListener = any;
+        PendingObjectEffect[] pending;
+        lock (PendingObjectEffectsLock)
+        {
+            if (_pendingObjectEffects.Count == 0)
+                return;
+            pending = _pendingObjectEffects.ToArray();
+            _pendingObjectEffects.Clear();
+        }
+        if (!any) return;
+        foreach (PendingObjectEffect evt in pending)
+        {
+            for (int i = 0; i < _plugins.Count; i++)
+            {
+                var plugin = _plugins[i];
+                if (!plugin.Initialized || plugin.Failed || plugin.OnObjectEffectPtr == IntPtr.Zero)
+                    continue;
+                LoadedPlugin? outer = EnterDispatch(plugin);
+                try
+                {
+                    unsafe
+                    {
+                        ((delegate* unmanaged[Cdecl]<uint, uint, float, void>)plugin.OnObjectEffectPtr)(evt.ObjectId, evt.Effect, evt.Speed);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    plugin.Failed = true;
+                    RynthLog.Plugin($"PluginManager: {plugin.DisplayName} OnObjectEffect threw {ex.GetType().Name}: {ex.Message}{PluginTrace(ex)}");
                 }
                 finally
                 {
@@ -1739,6 +1806,8 @@ internal static partial class PluginManager
             _pendingUpdateObjectInventory.Clear();
         lock (PendingObjectTeleportsLock)
             _pendingObjectTeleports.Clear();
+        lock (PendingObjectEffectsLock)
+            _pendingObjectEffects.Clear();
         lock (PendingViewObjectContentsLock)
             _pendingViewObjectContents.Clear();
         lock (PendingStopViewingObjectContentsLock)

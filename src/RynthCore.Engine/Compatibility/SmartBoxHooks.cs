@@ -139,6 +139,20 @@ internal static class SmartBoxHooks
         {
             try { PluginManager.QueueObjectTeleport(info.RawObjectId, toCell, toX, toY, toZ); } catch { }
         }
+        // PlayEffect (0xF755) on a player: [opcode][object][effect][speed]. A spell landing on someone shows as
+        // its effect, which is how a plugin knows a debuff took (RynthPluginOnObjectEffect).
+        if (info.Opcode == ObjectPlayEffectOpcode && info.BlobSize >= 16 && UI.Data.ObjectTeleports.IsPlayerId(info.RawObjectId))
+        {
+            try
+            {
+                IntPtr effectPayload = Marshal.ReadIntPtr(IntPtr.Add(blob, NetBlobBufPtrOffset));
+                if (effectPayload != IntPtr.Zero)
+                    PluginManager.QueueObjectEffect(info.RawObjectId,
+                        unchecked((uint)Marshal.ReadInt32(IntPtr.Add(effectPayload, 8))),
+                        BitConverter.Int32BitsToSingle(Marshal.ReadInt32(IntPtr.Add(effectPayload, 12))));
+            }
+            catch { }
+        }
 
         try
         {
@@ -772,6 +786,7 @@ internal static class SmartBoxHooks
     // From: the object's position in the client at this moment (AC's thread). False when it isn't one, is the
     // player's own, is too short, or the client has no position for the object (nothing to measure a jump from).
     private const uint ObjectUpdatePositionOpcode = 0x0000F748;
+    private const uint ObjectPlayEffectOpcode = 0x0000F755;
 
     private static bool TryReadObjectMove(IntPtr blob, SmartBoxEventInfo info, out uint fromCell, out float fromX, out float fromY, out float fromZ,
         out uint toCell, out float toX, out float toY, out float toZ)
