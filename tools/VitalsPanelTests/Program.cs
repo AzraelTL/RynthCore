@@ -32,6 +32,13 @@ foreach (VitalsArrangement a in Enum.GetValues<VitalsArrangement>())
     }
 checks++;
 
+// ── Dragging an edge ──
+Check(VitalsPanelLayout.Resized(540, 44, 100, 30, true, false, 72, 18, 3000, 2000) == (640f, 44f), "right edge: width only");
+Check(VitalsPanelLayout.Resized(540, 44, 100, 30, false, true, 72, 18, 3000, 2000) == (540f, 74f), "bottom edge: height only");
+Check(VitalsPanelLayout.Resized(540, 44, -900, -900, true, false, 72, 18, 3000, 2000) == (72f, 44f), "never under the minimum");
+Check(VitalsPanelLayout.Resized(540, 44, 9000, 9000, false, true, 72, 18, 3000, 2000) == (540f, 2000f), "never past the screen");
+Check(VitalsPanelLayout.Resized(540, 44, 10, 10, true, false, 72, 18, 50, 10) == (72f, 18f), "a maximum under the minimum: the minimum wins");
+
 // ── Values ──
 Check(VitalsPanelLayout.Fraction(50, 200) == 0.25f, "fraction");
 Check(VitalsPanelLayout.Fraction(5, 0) == 0f, "no max reads empty");

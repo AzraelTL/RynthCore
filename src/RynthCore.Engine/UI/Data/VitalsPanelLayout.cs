@@ -97,6 +97,18 @@ internal static class VitalsPanelLayout
         }
     }
 
+    /// <summary>
+    /// The panel's size while an edge is dragged: the size it had when the drag began, plus how far
+    /// the mouse has gone along that edge's axis (the right edge changes the width, the bottom edge
+    /// the height), kept between <paramref name="min"/> and <paramref name="max"/> on each axis.
+    /// </summary>
+    public static (float W, float H) Resized(float startW, float startH, float dx, float dy, bool rightEdge, bool bottomEdge,
+        float minW, float minH, float maxW, float maxH)
+    {
+        float w = rightEdge ? startW + dx : startW, h = bottomEdge ? startH + dy : startH;
+        return (Math.Clamp(w, minW, MathF.Max(minW, maxW)), Math.Clamp(h, minH, MathF.Max(minH, maxH)));
+    }
+
     /// <summary>How full a bar is, 0 to 1 (a current above the max still reads full; no max reads empty).</summary>
     public static float Fraction(uint current, uint max) =>
         max == 0 ? 0f : Math.Clamp((float)current / max, 0f, 1f);

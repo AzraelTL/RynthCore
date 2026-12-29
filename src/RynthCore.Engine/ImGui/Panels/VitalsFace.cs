@@ -4,8 +4,9 @@
 //  The Vitals panel: Health, Stamina and Mana as three bars that fill the
 //  window, whatever size it is dragged to (2026-12-28). Side by side (level or
 //  upright) or stacked; label, numbers and percent on each bar, sized to the
-//  bar. No frame: drag anywhere to move, the corner to resize, right-click for
-//  the choices. Locked, clicks go through to the game and Ctrl brings the
+//  bar. No frame: drag anywhere to move; the corner, the right edge or the
+//  bottom edge to resize (or Width / Height in the menu); right-click for the
+//  choices. Locked, clicks go through to the game and Ctrl brings the
 //  panel back for as long as it is held. It pops out like any panel.
 //
 //  Data: PlayerVitalsHooks.TryGetSnapshot (the buffed values AC's own vital
@@ -30,8 +31,8 @@ internal sealed class VitalsFace : IImGuiPanel
     {
         VitalsPanelSettings.Load();   // file read here, not on AC's thread
         ImGuiPanelHost.Register(Title,
-            new PanelSpec(new Vector2(540, 44), new Vector2(72, 18), PanelChrome.None, Background: 0, Rounding: 6,
-                EdgeToEdge: true, OpenCentered: true, GripOnHover: true),
+            new PanelSpec(new Vector2(540, 44), MinLogical, PanelChrome.None, Background: 0, Rounding: 6,
+                EdgeToEdge: true, OpenCentered: true),
             () => new VitalsFace());
     }
 
@@ -44,7 +45,12 @@ internal sealed class VitalsFace : IImGuiPanel
     private const string MenuId = "##vitals_menu";
     private const string LockTip = "Locked: clicks go through the panel to the game.\nHold Ctrl to move it, resize it or open this menu.";
 
+    private static readonly Vector2 MinLogical = new(72, 18);
+
     private bool _menuOpen, _dragging;
+    // An edge being dragged (0 none, 1 right, 2 bottom): the size and mouse when it began.
+    private int _edge;
+    private Vector2 _edgeStartSize, _edgeStartMouse, _windowSize;
 
     /// <summary>Locked and docked: the game gets the mouse, until Ctrl is held (or while the menu or a drag is on).</summary>
     public bool ClickThrough =>
@@ -64,15 +70,32 @@ internal sealed class VitalsFace : IImGuiPanel
         Vector2 origin = ImGuiNET.ImGui.GetCursorScreenPos();
         Vector2 size = ImGuiNET.ImGui.GetContentRegionAvail();
         if (size.X < 4f || size.Y < 4f) return;
+        _windowSize = ImGuiNET.ImGui.GetWindowSize();
         ImDrawListPtr dl = ImGuiNET.ImGui.GetWindowDrawList();
+
+        // ── Edges: the right edge drags the width, the bottom edge the height (docked; popped out the
+        //    window's own edges do). They stop short of the corner, which is the host's grip (both ways).
+        //    Before the surface, so they win the mouse over it. ──
+        int edgeHot = 0;
+        bool docked = !ImGuiPopOuts.InPopOutFrame;
+        if (docked)
+        {
+            float strip = MathF.Max(6f, 6f * s), corner = 18f * s;
+            if (size.Y - corner >= 4f)
+                edgeHot |= Edge(1, "##vitals_right", origin + new Vector2(size.X - strip, 0), new Vector2(strip, size.Y - corner), origin);
+            if (size.X - corner >= 4f)
+                edgeHot |= Edge(2, "##vitals_bottom", origin + new Vector2(0, size.Y - strip), new Vector2(size.X - corner, strip), origin);
+            if (_edge != 0 && !ImGuiNET.ImGui.IsMouseDown(ImGuiMouseButton.Left)) _edge = 0;
+        }
+        else _edge = 0;
 
         // ── Surface: drag moves the panel, right-click opens the menu ──
         ImGuiNET.ImGui.SetCursorScreenPos(origin);
         ImGuiNET.ImGui.InvisibleButton("##vitals_surface", size);
-        bool hovered = ImGuiNET.ImGui.IsItemHovered();
-        _dragging = ImGuiNET.ImGui.IsItemActive();
+        bool hovered = ImGuiNET.ImGui.IsItemHovered() || edgeHot != 0;
+        _dragging = ImGuiNET.ImGui.IsItemActive() || _edge != 0;
         ImGuiPanelHost.DragWindowWithLastItem();
-        Menu(o);
+        Menu(o, docked);
 
         // ── Backdrop ──
         float round = MathF.Min(6f * s, MathF.Min(size.X, size.Y) * 0.25f);
@@ -81,6 +104,12 @@ internal sealed class VitalsFace : IImGuiPanel
                 RynthTheme.WithAlpha(RynthTheme.Background, (uint)Math.Clamp(o.Backdrop * 255 / 100, 0, 255)), round);
         if (hovered && !ImGuiPopOuts.InPopOutFrame)
             dl.AddRect(origin, origin + size, RynthTheme.WithAlpha(RynthTheme.Accent, 0xA0), round);
+        // The edge under the mouse (or being dragged): a bright line, so it reads as a handle.
+        float line = MathF.Max(2f, 2f * s);
+        if ((edgeHot & 1) != 0)
+            dl.AddRectFilled(origin + new Vector2(size.X - line, 0), origin + size, RynthTheme.Accent);
+        if ((edgeHot & 2) != 0)
+            dl.AddRectFilled(origin + new Vector2(0, size.Y - line), origin + size, RynthTheme.Accent);
 
         // ── Bars ──
         bool have = PlayerVitalsHooks.TryGetSnapshot(out PlayerVitalsSnapshot v);
@@ -162,7 +191,36 @@ internal sealed class VitalsFace : IImGuiPanel
         dl.AddText(font, size, pos, TextCol, text);
     }
 
-    private void Menu(VitalsPanelOptions o)
+    /// <summary>One resize edge: its hit strip, the cursor, and the drag. Returns its bit while hovered or dragged.</summary>
+    private int Edge(int which, string id, Vector2 pos, Vector2 strip, Vector2 windowPos)
+    {
+        ImGuiNET.ImGui.SetCursorScreenPos(pos);
+        ImGuiNET.ImGui.InvisibleButton(id, strip);
+        bool active = ImGuiNET.ImGui.IsItemActive();
+        if (ImGuiNET.ImGui.IsItemActivated())
+        {
+            _edge = which;
+            _edgeStartSize = ImGuiNET.ImGui.GetWindowSize();
+            _edgeStartMouse = ImGuiNET.ImGui.GetMousePos();
+        }
+        bool hot = ImGuiNET.ImGui.IsItemHovered() || (active && _edge == which);
+        if (!hot) return 0;
+        ImGuiNET.ImGui.SetMouseCursor(which == 1 ? ImGuiMouseCursor.ResizeEW : ImGuiMouseCursor.ResizeNS);
+        if (active && _edge == which)
+        {
+            float scale = ImGuiPanelHost.PlacementScale();
+            Vector2 d = ImGuiNET.ImGui.GetMousePos() - _edgeStartMouse, display = ImGuiNET.ImGui.GetIO().DisplaySize;
+            (float w, float h) = VitalsPanelLayout.Resized(_edgeStartSize.X, _edgeStartSize.Y, d.X, d.Y, which == 1, which == 2,
+                MinLogical.X * scale, MinLogical.Y * scale,
+                display.X > 1 ? display.X - windowPos.X : float.MaxValue, display.Y > 1 ? display.Y - windowPos.Y : float.MaxValue);
+            Vector2 now = ImGuiNET.ImGui.GetWindowSize();
+            if (MathF.Abs(w - now.X) >= 0.5f || MathF.Abs(h - now.Y) >= 0.5f)
+                ImGuiPanelHost.RequestSize(Title, new Vector2(w, h) / scale);
+        }
+        return which;
+    }
+
+    private void Menu(VitalsPanelOptions o, bool docked)
     {
         _menuOpen = false;
         if (!ImGuiNET.ImGui.BeginPopupContextItem(MenuId)) return;
@@ -186,6 +244,7 @@ internal sealed class VitalsFace : IImGuiPanel
             o.Backdrop = Math.Clamp(backdrop, VitalsPanelOptions.MinBackdrop, VitalsPanelOptions.MaxBackdrop);
             changed = true;
         }
+        if (docked) SizeSliders();
         ImGuiNET.ImGui.Separator();
         if (ImGuiNET.ImGui.MenuItem("Lock (clicks go through)", "", o.Locked)) { o.Locked = !o.Locked; changed = true; }
         ImGuiNET.ImGui.SetItemTooltip(LockTip);
@@ -195,6 +254,25 @@ internal sealed class VitalsFace : IImGuiPanel
         ImGuiNET.ImGui.EndPopup();
 
         if (changed) VitalsPanelSettings.MarkDirty();
+    }
+
+    /// <summary>Width and Height in the menu: the sure way to size it (the edges and the corner drag too).</summary>
+    private void SizeSliders()
+    {
+        // The menu is its own window: the panel's size is what Draw saw this frame.
+        Vector2 px = _windowSize;
+        if (px.X < 1f || px.Y < 1f) return;
+        float scale = ImGuiPanelHost.PlacementScale(), ui = MathF.Max(1f, EngineFrameController.FontScale);
+        Vector2 display = ImGuiNET.ImGui.GetIO().DisplaySize;
+        int w = (int)MathF.Round(px.X / scale), h = (int)MathF.Round(px.Y / scale);
+        int maxW = Math.Max((int)MinLogical.X + 1, (int)(display.X / scale)), maxH = Math.Max((int)MinLogical.Y + 1, (int)(display.Y / scale));
+        bool changed = false;
+        ImGuiNET.ImGui.SetNextItemWidth(140f * ui);
+        changed |= ImGuiNET.ImGui.SliderInt("Width", ref w, (int)MinLogical.X, maxW);
+        ImGuiNET.ImGui.SetNextItemWidth(140f * ui);
+        changed |= ImGuiNET.ImGui.SliderInt("Height", ref h, (int)MinLogical.Y, maxH);
+        if (changed)
+            ImGuiPanelHost.RequestSize(Title, new Vector2(Math.Clamp(w, (int)MinLogical.X, maxW), Math.Clamp(h, (int)MinLogical.Y, maxH)));
     }
 
     private static bool Pick<T>(string label, ref T field, T value) where T : struct, Enum
