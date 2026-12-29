@@ -1258,6 +1258,7 @@ public static class EntryPoint
                     ImGuiBackend.Panels.ChatDiscordFace.Register();
                 }
                 ImGuiBackend.Panels.RadarFace.Register();
+                ImGuiBackend.Panels.VitalsFace.Register();   // your three bars, any size (engine data only)
                 ImGuiBackend.Panels.SettingsFace.Register();
                 ImGuiBackend.Panels.MetaFace.Register();
                 RadarSettingsStore.Load(); // file read here, not on AC's thread

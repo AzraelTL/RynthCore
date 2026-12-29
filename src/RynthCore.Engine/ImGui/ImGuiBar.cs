@@ -115,7 +115,7 @@ internal static class ImGuiBar
     // tabs can't be reached (SkillsRouting.ShowSkillsBarIcon), so nobody loses the way in. Mini Remote stays.
     private static readonly string[] ImGuiOnlyBarPanels =
         { Panels.InventoryFace.Title, Panels.SkillsFace.Title, Panels.SenseFace.Title, Panels.MiniRemoteFace.Title,
-          Panels.ItemToolFace.Title };
+          Panels.ItemToolFace.Title, Panels.VitalsFace.Title };
 
     /// <summary>An ImGui-only panel's bar button is wanted: it has a face, and Skills only while Oracle can't host it.</summary>
     private static bool ImGuiOnlyWanted(string title) =>

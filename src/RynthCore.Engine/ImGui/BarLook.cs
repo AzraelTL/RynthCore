@@ -44,6 +44,7 @@ internal static class BarLook
         ["Mini Remote"] = PhosphorIcons.SquaresFour,
         ["Characters"] = PhosphorIcons.UsersThree,
         ["Item Tool"] = PhosphorIcons.Wrench,   // RynthAi's chest looter + Quick give
+        ["Vitals"] = PhosphorIcons.Heartbeat,   // the Vitals panel: your three bars, any size
         // Plugin windows with a bar button of their own (script windows, by title).
         ["RynthSort"] = PhosphorIcons.SortAscending,
         ["Oracle"] = PhosphorIcons.Sparkle,
