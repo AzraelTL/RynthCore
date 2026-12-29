@@ -34,6 +34,8 @@ internal sealed class LoadedPlugin
     public PluginOnDeleteObjectDelegate? OnDeleteObject { get; set; }
     public PluginOnCreateObjectDelegate? OnCreateObject { get; set; }
     public IntPtr OnUpdateObjectPtr { get; set; }
+    /// <summary>Optional <c>void RynthPluginOnObjectTeleport(uint objectId, uint cell, float x, float y, float z)</c>, Cdecl (UI/Data/ObjectTeleports.cs).</summary>
+    public IntPtr OnObjectTeleportPtr { get; set; }
     public PluginOnUpdateObjectDelegate? OnUpdateObject { get; set; }
     public PluginOnUpdateObjectInventoryDelegate? OnUpdateObjectInventory { get; set; }
     public PluginOnViewObjectContentsDelegate? OnViewObjectContents { get; set; }
@@ -126,6 +128,7 @@ internal sealed class LoadedPlugin
         OnDeleteObject = null;
         OnCreateObject = null;
         OnUpdateObjectPtr = IntPtr.Zero;
+        OnObjectTeleportPtr = IntPtr.Zero;
         OnUpdateObject = null;
         OnUpdateObjectInventory = null;
         OnViewObjectContents = null;

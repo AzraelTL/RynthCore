@@ -735,6 +735,7 @@ internal static partial class PluginManager
         DispatchQueuedUpdateObjectInventory();
         DispatchQueuedCreateObject();
         DispatchQueuedUpdateObject();
+        DispatchQueuedObjectTeleport();   // before the delete: the plugin still knows the object's name
         DispatchQueuedDeleteObject();
         DispatchQueuedSelectedTargetChange();
         DispatchQueuedUpdateHealth();
@@ -943,6 +944,65 @@ internal static partial class PluginManager
                 _pendingDeleteObjects.Dequeue();
 
             _pendingDeleteObjects.Enqueue(new PendingDeleteObject(objectId));
+        }
+    }
+
+    // ── Another object teleported (UI/Data/ObjectTeleports.cs): queued on AC's thread, told on the plugins' ──
+    private readonly record struct PendingObjectTeleport(uint ObjectId, uint Cell, float X, float Y, float Z);
+    private static readonly Queue<PendingObjectTeleport> _pendingObjectTeleports = new();
+    private static readonly object PendingObjectTeleportsLock = new();
+    private const int MaxPendingObjectTeleports = 256;
+
+    public static void QueueObjectTeleport(uint objectId, uint cell, float x, float y, float z)
+    {
+        if (_plugins.Count == 0 || objectId == 0 || cell == 0)
+            return;
+        lock (PendingObjectTeleportsLock)
+        {
+            if (_pendingObjectTeleports.Count >= MaxPendingObjectTeleports)
+                _pendingObjectTeleports.Dequeue();
+            _pendingObjectTeleports.Enqueue(new PendingObjectTeleport(objectId, cell, x, y, z));
+        }
+    }
+
+    private static void DispatchQueuedObjectTeleport()
+    {
+        if (!_initialized || _plugins.Count == 0)
+            return;
+        PendingObjectTeleport[] pending;
+        lock (PendingObjectTeleportsLock)
+        {
+            if (_pendingObjectTeleports.Count == 0)
+                return;
+            pending = _pendingObjectTeleports.ToArray();
+            _pendingObjectTeleports.Clear();
+        }
+        foreach (PendingObjectTeleport evt in pending)
+        {
+            for (int i = 0; i < _plugins.Count; i++)
+            {
+                var plugin = _plugins[i];
+                if (!plugin.Initialized || plugin.Failed || plugin.OnObjectTeleportPtr == IntPtr.Zero)
+                    continue;
+                LoadedPlugin? outer = EnterDispatch(plugin);
+                try
+                {
+                    unsafe
+                    {
+                        ((delegate* unmanaged[Cdecl]<uint, uint, float, float, float, void>)plugin.OnObjectTeleportPtr)(
+                            evt.ObjectId, evt.Cell, evt.X, evt.Y, evt.Z);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    plugin.Failed = true;
+                    RynthLog.Plugin($"PluginManager: {plugin.DisplayName} OnObjectTeleport threw {ex.GetType().Name}: {ex.Message}{PluginTrace(ex)}");
+                }
+                finally
+                {
+                    LeaveDispatch(outer);
+                }
+            }
         }
     }
 
@@ -1677,6 +1737,8 @@ internal static partial class PluginManager
         }
         lock (PendingUpdateObjectInventoryLock)
             _pendingUpdateObjectInventory.Clear();
+        lock (PendingObjectTeleportsLock)
+            _pendingObjectTeleports.Clear();
         lock (PendingViewObjectContentsLock)
             _pendingViewObjectContents.Clear();
         lock (PendingStopViewingObjectContentsLock)

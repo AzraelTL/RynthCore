@@ -130,7 +130,15 @@ internal static class SmartBoxHooks
 
         SmartBoxEventInfo info = ReadSmartBoxEventInfo(blob);
         DiagEvent("SB", false, blob, info);
+        // Another object's UpdatePosition: where the client has it now, and where the server says it is, read
+        // before AC handles the message (a teleport drops the object from view, and the position with it).
+        bool moved = TryReadObjectMove(blob, info, out uint fromCell, out float fromX, out float fromY, out float fromZ,
+            out uint toCell, out float toX, out float toY, out float toZ);
         uint status = pOriginal(thisPtr, blob);
+        if (moved && UI.Data.ObjectTeleports.IsTeleport(fromCell, fromX, fromY, fromZ, toCell, toX, toY, toZ))
+        {
+            try { PluginManager.QueueObjectTeleport(info.RawObjectId, toCell, toX, toY, toZ); } catch { }
+        }
 
         try
         {
@@ -758,6 +766,35 @@ internal static class SmartBoxHooks
                 AcMainThreadQueue.NotePlayerMotionEcho();
         }
         catch { }
+    }
+
+    // UpdatePosition (0xF748) for an object other than the player: [opcode][object][flags][cell][x][y][z]...
+    // From: the object's position in the client at this moment (AC's thread). False when it isn't one, is the
+    // player's own, is too short, or the client has no position for the object (nothing to measure a jump from).
+    private const uint ObjectUpdatePositionOpcode = 0x0000F748;
+
+    private static bool TryReadObjectMove(IntPtr blob, SmartBoxEventInfo info, out uint fromCell, out float fromX, out float fromY, out float fromZ,
+        out uint toCell, out float toX, out float toY, out float toZ)
+    {
+        fromCell = toCell = 0;
+        fromX = fromY = fromZ = toX = toY = toZ = 0f;
+        if (info.Opcode != ObjectUpdatePositionOpcode || info.RawObjectId == 0 || info.BlobSize < UI.Data.ObjectTeleports.MinMessageBytes || blob == IntPtr.Zero)
+            return false;
+        try
+        {
+            // Players only: theirs are the teleports worth telling, and position updates for everything else
+            // are far too many to look each object up for.
+            if (!UI.Data.ObjectTeleports.IsPlayerId(info.RawObjectId) || info.RawObjectId == ClientHelperHooks.CachedPlayerId) return false;
+            IntPtr payloadPtr = Marshal.ReadIntPtr(IntPtr.Add(blob, NetBlobBufPtrOffset));
+            if (payloadPtr == IntPtr.Zero) return false;
+            toCell = unchecked((uint)Marshal.ReadInt32(IntPtr.Add(payloadPtr, 12)));
+            toX = BitConverter.Int32BitsToSingle(Marshal.ReadInt32(IntPtr.Add(payloadPtr, 16)));
+            toY = BitConverter.Int32BitsToSingle(Marshal.ReadInt32(IntPtr.Add(payloadPtr, 20)));
+            toZ = BitConverter.Int32BitsToSingle(Marshal.ReadInt32(IntPtr.Add(payloadPtr, 24)));
+            if (toCell == 0) return false;
+            return ClientObjectHooks.TryGetObjectPosition(info.RawObjectId, out fromCell, out fromX, out fromY, out fromZ) && fromCell != 0;
+        }
+        catch { return false; }
     }
 
     private static void TryQueueHealthUpdate(IntPtr blob, SmartBoxEventInfo info)

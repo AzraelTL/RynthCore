@@ -516,6 +516,8 @@ internal static class PluginLoader
         // Called through a function pointer (PluginManager.RenderEmbed), so no delegate here.
         plugin.RenderEmbedPtr = GetProcAddress(handle, "RynthPluginRenderEmbed");
         plugin.SectionsJsonPtr = GetProcAddress(handle, "RynthPluginGetSectionsJson");
+        // Where another object teleported to (UI/Data/ObjectTeleports.cs); called through the pointer.
+        plugin.OnObjectTeleportPtr = GetProcAddress(handle, "RynthPluginOnObjectTeleport");
 
         // Read name/version from the plugin if available
         if (plugin.GetName != null)
