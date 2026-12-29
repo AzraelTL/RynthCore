@@ -5766,6 +5766,14 @@ internal static partial class PluginManager
                 return ok ? 1 : 0;
             }
 
+            // And how see-through a plugin's hosted window is (UI/Data/PluginWindowOpacity.cs, 2026-12-29).
+            if (name == UI.Data.PluginWindowOpacity.CommandTarget)
+            {
+                string? action = actionAnsi != IntPtr.Zero ? Marshal.PtrToStringAnsi(actionAnsi) : null;
+                string? value = valueAnsi != IntPtr.Zero ? Marshal.PtrToStringAnsi(valueAnsi) : null;
+                return UI.Data.PluginWindowOpacity.HandlePluginCommand(action, value) ? 1 : 0;
+            }
+
             IntPtr export = ResolvePluginExport(name, "RynthPluginApplyRemoteCommand");
             if (export == IntPtr.Zero)
                 return 0;

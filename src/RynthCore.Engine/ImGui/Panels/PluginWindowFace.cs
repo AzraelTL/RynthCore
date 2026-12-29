@@ -47,6 +47,22 @@ internal sealed class PluginWindowFace : IImGuiPanel
     private readonly float _minWidth;
     private float _contentHeight, _fitK, _fitWidth;
 
+    /// <summary>
+    /// The plugin asked for a see-through window (PluginWindowOpacity): the panel background at that opacity.
+    /// Null (the spec's own background) when it never asked, so a frameless window stays as it draws itself.
+    /// </summary>
+    public uint? WindowBackground
+    {
+        get
+        {
+            float opacity = UI.Data.PluginWindowOpacity.Get(_title);
+            // Popped out, the window is an OS window of its own with nothing behind it to show through.
+            if (opacity >= 0.999f || ImGuiPanelHost.IsPopped(_title)) return null;
+            uint glass = RynthTheme.PanelGlass;
+            return RynthTheme.WithAlpha(glass, UI.Data.PluginWindowOpacity.Alpha(_title, glass >> 24));
+        }
+    }
+
     public PluginWindowFace(string plugin, string surface, string title, bool fitHeight = false, float minWidth = 0f,
         bool drawScale = false)
     {
