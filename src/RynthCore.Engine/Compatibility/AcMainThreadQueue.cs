@@ -1358,6 +1358,9 @@ internal static class AcMainThreadQueue
     // Pump-thread enqueue. Returns false (caller retries next tick) if a cast is
     // already pending, or during a world transition (CastSlot): the drain would only hold
     // it and then drop it, and the slot would refuse every newer cast meanwhile.
+    /// <summary>A queued cast has not gone to AC yet (it is waiting for the game tick, or behind a motion). Any thread.</summary>
+    public static bool CastPending => Volatile.Read(ref _cast.Pending) != 0;
+
     public static bool EnqueueCast(uint targetId, uint spellId)
     {
         CastSlot.Admit admit;

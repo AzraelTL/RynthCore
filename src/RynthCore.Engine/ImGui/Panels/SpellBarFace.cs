@@ -12,7 +12,7 @@
 //    pencil     (only while Hide retail spell bar is on) "Edit in AC's bar":
 //               AC's bar shows again until it is pressed again, to drag
 //               spells onto it from the spellbook or move them there
-//    hourglass  a cast is in progress (the icons dim), or one is waiting
+//    hourglass  a cast from this bar is waiting its turn
 //
 //  A click casts as AC's spell bar does: through RynthCore's cast queue (the
 //  one RynthAi's casts take: AcMainThreadQueue, drained on AC's game tick) as
@@ -116,7 +116,10 @@ internal sealed class SpellBarFace : IImGuiPanel
         float w = Begin(out Vector2 origin, out Vector2 size);
         uint[][]? tabs = AcSpellFavorites.Tabs;
         long now = Environment.TickCount64;
-        bool busy = CastGate.GetCastBusyState() == 1 || (_castSpell != 0 && now < _castUntilMs);
+        // 2026-12-29: only a cast of this bar's that has not gone to AC yet. It used to follow the character's
+        // motion queue as well (CastGate), which has something in it whenever you move, so the whole bar went dim
+        // while walking about with nothing being cast.
+        bool busy = AcMainThreadQueue.CastPending;
 
         DrawStrip(w, k, tabs, busy, now);
 
@@ -172,7 +175,7 @@ internal sealed class SpellBarFace : IImGuiPanel
                 new Vector2(right, start.Y), new Vector2(h, h), Amber);
             ImGuiNET.ImGui.SetCursorScreenPos(new Vector2(right, start.Y));
             ImGuiNET.ImGui.InvisibleButton("##spellbar_busy", new Vector2(h, h));
-            ImGuiNET.ImGui.SetItemTooltip("Casting (or a cast is waiting its turn).");
+            ImGuiNET.ImGui.SetItemTooltip("A cast from this bar is waiting its turn (a motion is finishing).");
             right -= gap;
         }
 
@@ -246,7 +249,6 @@ internal sealed class SpellBarFace : IImGuiPanel
                 dl.AddImage(tex, p, p + new Vector2(cell, cell));
             else
                 dl.AddRectFilled(p, p + new Vector2(cell, cell), BtnFill, 3);
-            if (busy) dl.AddRectFilled(p, p + new Vector2(cell, cell), 0x80000000u);
             bool justCast = spell == _castSpell && now < _castUntilMs;
             uint border = justCast ? Teal : hot ? Lighten(BtnBord) : BtnBord;
             dl.AddRect(p, p + new Vector2(cell, cell), border, 3, ImDrawFlags.None, justCast || hot ? 2f : 1f);
@@ -259,7 +261,7 @@ internal sealed class SpellBarFace : IImGuiPanel
             if (selects)
             {
                 if (twice) Cast(spell, now);
-                else if (click) RetailSpellbarHooks.RequestSelect(spell);
+                else if (click) RetailSpellbarHooks.SelectNowOrRequest(spell);
             }
             else if (click) Cast(spell, now);
         }

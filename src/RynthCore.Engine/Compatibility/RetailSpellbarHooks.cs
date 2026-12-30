@@ -375,6 +375,31 @@ internal static unsafe class RetailSpellbarHooks
         WantAcTab();
     }
 
+    /// <summary>
+    /// Selects <paramref name="spell"/> in AC's open tab right now when called on AC's main thread with AC's bar
+    /// found (the Rynth spell bar draws there), so the square moves in the same frame as the click; otherwise it is
+    /// asked for (<see cref="RequestSelect"/>) and done at the next frame.
+    /// </summary>
+    public static void SelectNowOrRequest(uint spell)
+    {
+        if (spell == 0 || _setSelected == IntPtr.Zero) return;
+        if (_ready && !_logoffInProgress && _requestTab < 0 && MainThreadGuard.IsOnMainThread())
+        {
+            for (int i = 0; i < Windows.Length; i++)
+            {
+                ref Window w = ref Windows[i];
+                if (w.Instance == IntPtr.Zero || w.Spellcasting == IntPtr.Zero || !StillAlive(w)) continue;
+                int tab = ReadAcTab(w.Spellcasting);
+                if (tab < 0) break;
+                SelectInAc(w.Spellcasting, tab, spell);
+                _acSelected = ReadAcSelected(w.Spellcasting, tab);
+                _selectSpell = 0;
+                return;
+            }
+        }
+        RequestSelect(spell);
+    }
+
     private static IntPtr SubMenu(IntPtr spellUi, int tab) =>
         tab < 0 || tab >= SpellBarModel.TabCount ? IntPtr.Zero : IntPtr.Add(spellUi, SubMenuOffset + tab * SubMenuStride);
 
