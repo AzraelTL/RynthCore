@@ -47,6 +47,13 @@ internal sealed class SpellBarFace : IImGuiPanel
     private const string TabValueKey = "spellbar.tab";
     private const string ClickValueKey = "spellbar.click";
     private const string SkipWandValueKey = "spellbar.skipwand";
+    private const string MagicOnlyValueKey = "spellbar.magiconly";
+    private bool _magicOnly = true;
+    // 2026-12-29: out of magic mode the bar is not drawn at all (no frame, clicks pass through), as AC's own spell
+    // bar only shows with a wand out. Answered by the last Draw.
+    private bool _hiddenNow;
+    public bool Bare => _hiddenNow;
+    public bool ClickThrough => _hiddenNow;
     private bool _clickSelects = true;
 
     public static void Register() =>
@@ -79,6 +86,7 @@ internal sealed class SpellBarFace : IImGuiPanel
         _tab = SpellBarModel.ParseTab(PanelStateStore.TryGetValue(TabValueKey, out string v) ? v : null);
         _clickSelects = SpellBarModel.ClickSelects(PanelStateStore.TryGetValue(ClickValueKey, out string c) ? c : null);
         RetailSpellbarHooks.SkipWandSlot = SpellBarModel.SkipWand(PanelStateStore.TryGetValue(SkipWandValueKey, out string sw) ? sw : null);
+        _magicOnly = SpellBarModel.MagicOnly(PanelStateStore.TryGetValue(MagicOnlyValueKey, out string mo) ? mo : null);
     }
 
     // AC's open tab as last seen, to follow a change made with AC's own tab keys (-1 not seen yet).
@@ -113,6 +121,10 @@ internal sealed class SpellBarFace : IImGuiPanel
         RetailSpellbarHooks.WantAcTab();
         if (PanelStateStore.Generation != _readGeneration) ReadTab();
         FollowAcTab();
+
+        _hiddenNow = !ImGuiPopOuts.InPopOutFrame && SpellBarModel.HiddenNow(_magicOnly, CombatModeHooks.ReadCurrentCombatMode(),
+            LoginLifecycleHooks.HasObservedLoginComplete, RetailSpellbarHooks.EditingInAcBar);
+        if (_hiddenNow) return;
 
         float k = PanelTextScale.Factor(ImGuiFonts.CurrentStep);
         float w = Begin(out Vector2 origin, out Vector2 size);
@@ -296,6 +308,13 @@ internal sealed class SpellBarFace : IImGuiPanel
         if (ImGuiNET.ImGui.MenuItem("Click selects, double-click casts (as AC's bar)", "", _clickSelects)) SetClickSelects(true);
         if (ImGuiNET.ImGui.MenuItem("Click casts at once", "", !_clickSelects)) SetClickSelects(false);
         ImGuiNET.ImGui.Separator();
+        if (ImGuiNET.ImGui.MenuItem("Show only in magic mode (wand out)", "", _magicOnly))
+        {
+            _magicOnly = !_magicOnly;
+            PanelStateStore.SetValue(MagicOnlyValueKey, _magicOnly ? "1" : "0");
+        }
+        if (ImGuiNET.ImGui.IsItemHovered())
+            SafeImGui.SetTooltip("On: the bar disappears unless you are in magic combat mode, as AC's own spell bar does.\nIt comes back when you take your wand out.");
         bool skip = RetailSpellbarHooks.SkipWandSlot;
         if (ImGuiNET.ImGui.MenuItem("First-spell key skips the wand's spell", "", skip))
         {

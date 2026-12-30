@@ -61,6 +61,22 @@ internal static class SpellBarModel
     /// <summary>The saved value "spellbar.skipwand": true only for "1" (AC's first-spell key skips the wand's own spell).</summary>
     public static bool SkipWand(string? saved) => saved?.Trim() == "1";
 
+    /// <summary>
+    /// The saved value "spellbar.magiconly": the bar shows only in magic combat mode (a wand out), as AC's own spell
+    /// bar does. On unless the saved choice is "0".
+    /// </summary>
+    public static bool MagicOnly(string? saved) => saved?.Trim() != "0";
+
+    /// <summary>AC's combat mode for magic (1 peace, 2 melee, 4 missile, 8 magic).</summary>
+    public const int MagicCombatMode = 8;
+
+    /// <summary>
+    /// Whether the bar is hidden this frame: only with the choice on, out of magic mode, in the world, and not while
+    /// AC's own bar is shown for editing (the pencil).
+    /// </summary>
+    public static bool HiddenNow(bool magicOnly, int combatMode, bool inWorld, bool editing) =>
+        magicOnly && inWorld && !editing && combatMode != MagicCombatMode;
+
     public static int AcTabFromElementId(uint id)
     {
         if (id == 0x100005C3) return 7;

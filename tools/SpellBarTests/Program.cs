@@ -144,6 +144,12 @@ internal static class Program
               && !SpellBarModel.ClickSelects("cast") && !SpellBarModel.ClickSelects(" CAST "), "a click selects unless the saved choice is cast");
         Check(SpellBarModel.SkipWand("1") && SpellBarModel.SkipWand(" 1 ") && !SpellBarModel.SkipWand(null) && !SpellBarModel.SkipWand("0") && !SpellBarModel.SkipWand("yes"),
               "the wand's slot is skipped only when the saved choice is 1");
+        Check(SpellBarModel.MagicOnly(null) && SpellBarModel.MagicOnly("1") && SpellBarModel.MagicOnly("") && !SpellBarModel.MagicOnly("0") && !SpellBarModel.MagicOnly(" 0 "),
+              "magic mode only is on unless the saved choice is 0");
+        Check(SpellBarModel.HiddenNow(true, 1, true, false) && SpellBarModel.HiddenNow(true, 2, true, false) && SpellBarModel.HiddenNow(true, 4, true, false)
+              && !SpellBarModel.HiddenNow(true, 8, true, false), "hidden in peace, melee and missile mode; shown in magic mode");
+        Check(!SpellBarModel.HiddenNow(false, 1, true, false) && !SpellBarModel.HiddenNow(true, 1, false, false) && !SpellBarModel.HiddenNow(true, 1, true, true),
+              "never hidden with the choice off, out of the world, or while AC's bar is shown for editing");
         Check(SpellBarModel.ParseTab("5") == 5 && SpellBarModel.ParseTab(null) == 0 && SpellBarModel.ParseTab("x") == 0 && SpellBarModel.ParseTab("12") == 0,
             "a saved tab is read safely");
 
