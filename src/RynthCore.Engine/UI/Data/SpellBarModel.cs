@@ -58,6 +58,9 @@ internal static class SpellBarModel
     /// </summary>
     public static bool ClickSelects(string? saved) => !string.Equals(saved?.Trim(), "cast", StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>The saved value "spellbar.skipwand": true only for "1" (AC's first-spell key skips the wand's own spell).</summary>
+    public static bool SkipWand(string? saved) => saved?.Trim() == "1";
+
     public static int AcTabFromElementId(uint id)
     {
         if (id == 0x100005C3) return 7;

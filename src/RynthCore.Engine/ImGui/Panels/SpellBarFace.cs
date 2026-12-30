@@ -46,6 +46,7 @@ internal sealed class SpellBarFace : IImGuiPanel
     public const string Title = "Spell Bar";
     private const string TabValueKey = "spellbar.tab";
     private const string ClickValueKey = "spellbar.click";
+    private const string SkipWandValueKey = "spellbar.skipwand";
     private bool _clickSelects = true;
 
     public static void Register() =>
@@ -77,6 +78,7 @@ internal sealed class SpellBarFace : IImGuiPanel
         _readGeneration = PanelStateStore.Generation;
         _tab = SpellBarModel.ParseTab(PanelStateStore.TryGetValue(TabValueKey, out string v) ? v : null);
         _clickSelects = SpellBarModel.ClickSelects(PanelStateStore.TryGetValue(ClickValueKey, out string c) ? c : null);
+        RetailSpellbarHooks.SkipWandSlot = SpellBarModel.SkipWand(PanelStateStore.TryGetValue(SkipWandValueKey, out string sw) ? sw : null);
     }
 
     // AC's open tab as last seen, to follow a change made with AC's own tab keys (-1 not seen yet).
@@ -271,7 +273,8 @@ internal sealed class SpellBarFace : IImGuiPanel
             if (wand)
             {
                 // Using the wand casts its spell, as AC's cast key does with this slot selected.
-                if (selects && !twice) { if (click) RetailSpellbarHooks.SelectNowOrRequest(RetailSpellbarHooks.WandSlot); }
+                // With the slot skipped it can't stay selected, so a click uses the wand at once.
+                if (selects && !twice && !RetailSpellbarHooks.SkipWandSlot) { if (click) RetailSpellbarHooks.SelectNowOrRequest(RetailSpellbarHooks.WandSlot); }
                 else if (twice || click) AcMainThreadQueue.EnqueueUseObject(wandId);
             }
             else if (selects)
@@ -292,6 +295,15 @@ internal sealed class SpellBarFace : IImGuiPanel
         if (!ImGuiNET.ImGui.BeginPopupContextItem("##spell_menu")) return;
         if (ImGuiNET.ImGui.MenuItem("Click selects, double-click casts (as AC's bar)", "", _clickSelects)) SetClickSelects(true);
         if (ImGuiNET.ImGui.MenuItem("Click casts at once", "", !_clickSelects)) SetClickSelects(false);
+        ImGuiNET.ImGui.Separator();
+        bool skip = RetailSpellbarHooks.SkipWandSlot;
+        if (ImGuiNET.ImGui.MenuItem("First-spell key skips the wand's spell", "", skip))
+        {
+            RetailSpellbarHooks.SkipWandSlot = !skip;
+            PanelStateStore.SetValue(SkipWandValueKey, skip ? "0" : "1");
+        }
+        if (ImGuiNET.ImGui.IsItemHovered())
+            SafeImGui.SetTooltip("On: AC's first-spell key lands on the tab's first spell, not on the wand's own spell\n(the slot with the gold corner). Click that slot to use the wand.");
         ImGuiNET.ImGui.EndPopup();
     }
 

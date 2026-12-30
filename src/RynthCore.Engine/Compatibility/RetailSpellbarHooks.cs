@@ -373,6 +373,21 @@ internal static unsafe class RetailSpellbarHooks
     /// <summary>The wand's slot is the one selected in AC's open tab (its cast key uses the wand).</summary>
     public static bool AcWandSelected => _acWandSelected;
 
+    /// <summary>
+    /// The Rynth spell bar's "first spell skips the wand's spell" choice: while on, the wand's slot is never left
+    /// selected; AC's first-spell key (and next from the last spell, previous from the first) lands on the tab's
+    /// first spell instead. Applied each frame the Rynth spell bar is open.
+    /// </summary>
+    public static volatile bool SkipWandSlot;
+
+    /// <summary>The wand's slot is selected and is to be skipped: select the tab's first spell. AC's main thread.</summary>
+    private static void SkipWand(IntPtr spellUi, int tab)
+    {
+        uint[] spells = SpellBarModel.Spells(AcSpellFavorites.Tabs, tab);
+        if (spells.Length == 0 || spells[0] == 0) return;   // an empty tab: the wand's slot is all there is
+        SelectInAc(spellUi, tab, spells[0]);
+    }
+
     private static void ReadWand(IntPtr spellUi, int tab, out uint id, out uint spell, out bool selected)
     {
         id = spell = 0; selected = false;
@@ -583,6 +598,12 @@ internal static unsafe class RetailSpellbarHooks
                     if (pick != 0 && _requestTab < 0) { SelectInAc(w.Spellcasting, tab, pick); _selectSpell = 0; }
                     selected = ReadAcSelected(w.Spellcasting, tab);
                     ReadWand(w.Spellcasting, tab, out wandId, out wandSpell, out wandSelected);
+                    if (wandSelected && SkipWandSlot)
+                    {
+                        SkipWand(w.Spellcasting, tab);
+                        selected = ReadAcSelected(w.Spellcasting, tab);
+                        ReadWand(w.Spellcasting, tab, out wandId, out wandSpell, out wandSelected);
+                    }
                 }
             }
 
