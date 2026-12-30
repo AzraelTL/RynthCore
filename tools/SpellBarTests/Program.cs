@@ -140,6 +140,8 @@ internal static class Program
         Check(SpellBarModel.TabCount == 8, "AC's spell bar has 8 tabs (PlayerModule::AddSpellFavorite refuses tab 8+)");
         Check(SpellBarModel.TabLabel(0) == "1" && SpellBarModel.TabLabel(7) == "8" && SpellBarModel.TabLabel(8) == "?", "tab labels 1..8");
         Check(SpellBarModel.ClampTab(3) == 3 && SpellBarModel.ClampTab(-1) == 0 && SpellBarModel.ClampTab(8) == 0, "a tab outside 0..7 is the first");
+        Check(SpellBarModel.ClickSelects(null) && SpellBarModel.ClickSelects("") && SpellBarModel.ClickSelects("select") && SpellBarModel.ClickSelects("junk")
+              && !SpellBarModel.ClickSelects("cast") && !SpellBarModel.ClickSelects(" CAST "), "a click selects unless the saved choice is cast");
         Check(SpellBarModel.ParseTab("5") == 5 && SpellBarModel.ParseTab(null) == 0 && SpellBarModel.ParseTab("x") == 0 && SpellBarModel.ParseTab("12") == 0,
             "a saved tab is read safely");
 

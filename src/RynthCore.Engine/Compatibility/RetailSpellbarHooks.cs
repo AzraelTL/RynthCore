@@ -101,6 +101,22 @@ internal static unsafe class RetailSpellbarHooks
     ];
     private static IntPtr _openTab, _updateEndowment, _updateCastTooltip;
 
+    // The selected spell (2026-12-29: the square AC's bar draws round it; its "cast the current spell" key casts
+    // it, next / previous spell move it). gmSpellcastingUI keeps one SpellCastSubMenu per tab, 0x1C bytes each from
+    // + 0x628, indexed as the tabs are (GetOpenSubMenuIndex 0x004C6500): + 0x0C the selected spell's id, + 0x18 set
+    // while the wand's own spell is the one selected instead (gmSpellcastingUI::Cast 0x004C6C40 reads both).
+    // SpellCastSubMenu::SetSelected(spell id) (0x004C66F0) is what AC's own keys select with.
+    private const int SubMenuOffset = 0x628, SubMenuStride = 0x1C, SubMenuSelectedOffset = 0x0C, SubMenuEndowmentOffset = 0x18;
+    private const int SetSelectedFallbackVa = 0x004C66F0;
+    private static readonly byte?[] SetSelectedPattern =
+    [
+        0x56, 0x8B, 0xF1, 0x8B, 0x46, 0x04,
+        0x8B, 0x88, 0x10, 0x06, 0x00, 0x00,   // mov ecx, [eax+0x610]
+        0x57, 0x33, 0xFF, 0x85, 0xC9, 0x7E, null, 0x55,
+        0x8B, 0x6C, 0x24, 0x10
+    ];
+    private static IntPtr _setSelected;
+
     private const int CombatPanelWindowType = 0x10000054, SpellcastingType = 0x10000015;
     private const int TableOffset = 0x5FC, CountOffset = 0x604, CurrentOffset = 0x608, Stride = 12, MaxPanels = 64;
     private const int RegionFlagsOffset = 0xA4, RegionVisibleBit = 0x2;
@@ -312,6 +328,7 @@ internal static unsafe class RetailSpellbarHooks
         _openTab = ResolveOptional(text, "UIElement_Panel::OpenTab", OpenTabPattern, OpenTabFallbackVa);
         _updateEndowment = ResolveOptional(text, "gmSpellcastingUI::UpdateEndowmentIcon", EndowmentPattern, EndowmentFallbackVa);
         _updateCastTooltip = ResolveOptional(text, "gmSpellcastingUI::UpdateCastButtonTooltip", CastTooltipPattern, CastTooltipFallbackVa);
+        _setSelected = ResolveOptional(text, "SpellCastSubMenu::SetSelected", SetSelectedPattern, SetSelectedFallbackVa);
         _ready = true;
         _status = $"ready (SetVisible @ 0x{r.Address.ToInt32():X8}).";
         RynthLog.Compat($"RetailSpellbarHooks: {_status} Hide retail spell bar={_hide}.");
@@ -334,6 +351,61 @@ internal static unsafe class RetailSpellbarHooks
 
     /// <summary>AC's open spell bar tab (0-based; its number keys cast from it), or -1 when it isn't known.</summary>
     public static int AcOpenTab => _acTab;
+
+    // The spell selected in AC's open tab (0 none or unknown). Written in TickHide, read by the Rynth spell bar.
+    private static volatile uint _acSelected;
+    /// <summary>The spell AC's bar has selected in its open tab (its "cast the current spell" key casts it), or 0.</summary>
+    public static uint AcSelectedSpell => _acSelected;
+    /// <summary>The Rynth spell bar can select a spell in AC's bar (the routine was found).</summary>
+    public static bool CanSelect => _setSelected != IntPtr.Zero;
+
+    // A spell the Rynth spell bar asked AC's bar to select in its open tab (0 none), and until when to keep trying.
+    private static volatile uint _selectSpell;
+    private static long _selectUntilMs;
+
+    /// <summary>
+    /// A click on the Rynth spell bar: select <paramref name="spell"/> in AC's open tab, as AC's own next / previous
+    /// spell keys do, so its cast key casts it. Done on AC's main thread at the next frame (within 2 s). Any thread.
+    /// </summary>
+    public static void RequestSelect(uint spell)
+    {
+        if (spell == 0 || _setSelected == IntPtr.Zero) return;
+        _selectUntilMs = Environment.TickCount64 + 2000;
+        _selectSpell = spell;
+        WantAcTab();
+    }
+
+    private static IntPtr SubMenu(IntPtr spellUi, int tab) =>
+        tab < 0 || tab >= SpellBarModel.TabCount ? IntPtr.Zero : IntPtr.Add(spellUi, SubMenuOffset + tab * SubMenuStride);
+
+    /// <summary>The spell selected in <paramref name="tab"/> of AC's bar; 0 when none is, or the wand's own spell is.</summary>
+    private static uint ReadAcSelected(IntPtr spellUi, int tab)
+    {
+        IntPtr menu = SubMenu(spellUi, tab);
+        if (menu == IntPtr.Zero || !ClientObjectHooks.IsReadableSpan(menu, SubMenuStride)) return 0;
+        if (Marshal.ReadByte(menu, SubMenuEndowmentOffset) != 0) return 0;
+        return unchecked((uint)Marshal.ReadInt32(menu, SubMenuSelectedOffset));
+    }
+
+    /// <summary>Selects <paramref name="spell"/> in <paramref name="tab"/> of AC's bar. AC's main thread.</summary>
+    private static void SelectInAc(IntPtr spellUi, int tab, uint spell)
+    {
+        IntPtr menu = SubMenu(spellUi, tab);
+        if (_setSelected == IntPtr.Zero || menu == IntPtr.Zero || !ClientObjectHooks.IsReadableSpan(menu, SubMenuStride)) return;
+        // SetSelected walks the tab's item list (the sub menu's + 4): it must be there.
+        IntPtr list = Marshal.ReadIntPtr(menu, 4);
+        if (list == IntPtr.Zero || !ClientObjectHooks.IsReadableSpan(list, 0x614)) return;
+        try
+        {
+            ((delegate* unmanaged[Thiscall]<IntPtr, uint, void>)_setSelected)(menu, spell);
+            if (_updateEndowment != IntPtr.Zero) ((delegate* unmanaged[Thiscall]<IntPtr, void>)_updateEndowment)(spellUi);
+            if (_updateCastTooltip != IntPtr.Zero) ((delegate* unmanaged[Thiscall]<IntPtr, void>)_updateCastTooltip)(spellUi);
+        }
+        catch (Exception ex)
+        {
+            if (++_openLogs <= 8) RynthLog.Compat($"RetailSpellbarHooks: selecting spell {spell} in AC's bar threw {ex.GetType().Name}: {ex.Message}");
+        }
+    }
 
     /// <summary>The Rynth spell bar is open: keep finding AC's bar for its open tab. Any thread.</summary>
     public static void WantAcTab() => _tabWantedUntilMs = Environment.TickCount64 + 2000;
@@ -395,7 +467,8 @@ internal static unsafe class RetailSpellbarHooks
             if (++_openLogs <= 8) RynthLog.Compat($"RetailSpellbarHooks: couldn't open AC's spell tab {_requestTab + 1} within 5 s (AC's bar not found).");
             _requestTab = -1;
         }
-        bool tabWanted = now < _tabWantedUntilMs || _requestTab >= 0;
+        if (_selectSpell != 0 && now > _selectUntilMs) _selectSpell = 0;
+        bool tabWanted = now < _tabWantedUntilMs || _requestTab >= 0 || _selectSpell != 0;
         bool anyHidden = AnyHiddenByUs();
         if (!_earlierChecked && string.IsNullOrEmpty(Environment.GetEnvironmentVariable(HiddenEnv))) _earlierChecked = true;
         bool earlier = !_earlierChecked;
@@ -414,6 +487,7 @@ internal static unsafe class RetailSpellbarHooks
         }
 
         int tab = -1;
+        uint selected = 0;
         for (int i = 0; i < Windows.Length; i++)
         {
             ref Window w = ref Windows[i];
@@ -439,6 +513,12 @@ internal static unsafe class RetailSpellbarHooks
                                 + (ok ? "done" : "AC's open tab is " + (tab + 1)) + ").");
                     }
                     _requestTab = -1;
+                }
+                if (tab >= 0)
+                {
+                    uint pick = _selectSpell;
+                    if (pick != 0 && _requestTab < 0) { SelectInAc(w.Spellcasting, tab, pick); _selectSpell = 0; }
+                    selected = ReadAcSelected(w.Spellcasting, tab);
                 }
             }
 
@@ -469,6 +549,7 @@ internal static unsafe class RetailSpellbarHooks
             }
         }
         _acTab = tab;
+        _acSelected = selected;
     }
 
     /// <summary>

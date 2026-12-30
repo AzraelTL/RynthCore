@@ -45,6 +45,8 @@ internal sealed class SpellBarFace : IImGuiPanel
 {
     public const string Title = "Spell Bar";
     private const string TabValueKey = "spellbar.tab";
+    private const string ClickValueKey = "spellbar.click";
+    private bool _clickSelects = true;
 
     public static void Register() =>
         ImGuiPanelHost.Register(Title,
@@ -74,6 +76,7 @@ internal sealed class SpellBarFace : IImGuiPanel
     {
         _readGeneration = PanelStateStore.Generation;
         _tab = SpellBarModel.ParseTab(PanelStateStore.TryGetValue(TabValueKey, out string v) ? v : null);
+        _clickSelects = SpellBarModel.ClickSelects(PanelStateStore.TryGetValue(ClickValueKey, out string c) ? c : null);
     }
 
     // AC's open tab as last seen, to follow a change made with AC's own tab keys (-1 not seen yet).
@@ -216,6 +219,10 @@ internal sealed class SpellBarFace : IImGuiPanel
         int cols = SpellBarModel.Columns(avail, cell, gap);
         Vector2 start = ImGuiNET.ImGui.GetCursorScreenPos();
         var dl = ImGuiNET.ImGui.GetWindowDrawList();
+        // Selecting needs AC's bar on the same tab (it selects in its open tab) and the routine found; else a click casts.
+        bool sameTab = RetailSpellbarHooks.AcOpenTab == _tab;
+        bool selects = _clickSelects && RetailSpellbarHooks.CanSelect && sameTab;
+        uint marked = sameTab ? RetailSpellbarHooks.AcSelectedSpell : 0;
         for (int i = 0; i < spells.Length; i++)
         {
             uint spell = spells[i];
@@ -224,11 +231,15 @@ internal sealed class SpellBarFace : IImGuiPanel
             ImGuiNET.ImGui.PushID(i);
             bool click = ImGuiNET.ImGui.InvisibleButton("##spell", new Vector2(cell, cell));
             bool hot = ImGuiNET.ImGui.IsItemHovered();
+            bool twice = hot && ImGuiNET.ImGui.IsMouseDoubleClicked(ImGuiMouseButton.Left);
+            ClickMenu();
             ImGuiNET.ImGui.PopID();
             if (hot)
             {
                 string name = PortalSpellTable.TryGetName(spell, out string n) ? n : $"Spell {spell}";
-                SafeImGui.SetItemTooltip(name + "\nClick to cast: on you for a spell cast on yourself, else on your selected target.");
+                SafeImGui.SetItemTooltip(name + (selects
+                    ? "\nClick to select it (AC's cast key then casts it); double-click to cast.\nRight-click for the click setting."
+                    : "\nClick to cast: on you for a spell cast on yourself, else on your selected target.\nRight-click for the click setting."));
             }
 
             if (ScriptIcons.TryGet(ScriptIconKind.Spell, spell, out IntPtr tex))
@@ -239,11 +250,37 @@ internal sealed class SpellBarFace : IImGuiPanel
             bool justCast = spell == _castSpell && now < _castUntilMs;
             uint border = justCast ? Teal : hot ? Lighten(BtnBord) : BtnBord;
             dl.AddRect(p, p + new Vector2(cell, cell), border, 3, ImDrawFlags.None, justCast || hot ? 2f : 1f);
-            if (click) Cast(spell, now);
+            // AC's own mark: a square round the spell its bar has selected in this tab (its cast key casts it).
+            if (marked != 0 && spell == marked)
+            {
+                dl.AddRect(p - new Vector2(1, 1), p + new Vector2(cell + 1, cell + 1), 0xFF000000u, 0, ImDrawFlags.None, 3.5f);
+                dl.AddRect(p - new Vector2(1, 1), p + new Vector2(cell + 1, cell + 1), 0xFFFFFFFFu, 0, ImDrawFlags.None, 2f);
+            }
+            if (selects)
+            {
+                if (twice) Cast(spell, now);
+                else if (click) RetailSpellbarHooks.RequestSelect(spell);
+            }
+            else if (click) Cast(spell, now);
         }
         int rows = SpellBarModel.Rows(spells.Length, cols);
         ImGuiNET.ImGui.SetCursorScreenPos(start);
         ImGuiNET.ImGui.Dummy(new Vector2(cols * (cell + gap) - gap, Math.Max(0, rows * (cell + gap) - gap)));
+    }
+
+    /// <summary>The right-click menu on a spell: what a click does.</summary>
+    private void ClickMenu()
+    {
+        if (!ImGuiNET.ImGui.BeginPopupContextItem("##spell_menu")) return;
+        if (ImGuiNET.ImGui.MenuItem("Click selects, double-click casts (as AC's bar)", "", _clickSelects)) SetClickSelects(true);
+        if (ImGuiNET.ImGui.MenuItem("Click casts at once", "", !_clickSelects)) SetClickSelects(false);
+        ImGuiNET.ImGui.EndPopup();
+    }
+
+    private void SetClickSelects(bool on)
+    {
+        _clickSelects = on;
+        PanelStateStore.SetValue(ClickValueKey, on ? "select" : "cast");
     }
 
     private void Cast(uint spell, long now)

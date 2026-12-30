@@ -52,6 +52,12 @@ internal static class SpellBarModel
     /// AC's open tab (0-based) from the tab group's open element id
     /// (gmSpellcastingUI::GetOpenSubMenuIndex); -1 when the id isn't one of the tabs.
     /// </summary>
+    /// <summary>
+    /// What a click on a spell does (the saved value "spellbar.click"): true = it selects the spell, as AC's bar
+    /// does (a double click casts it), false ("cast") = it casts at once. Selecting is the default.
+    /// </summary>
+    public static bool ClickSelects(string? saved) => !string.Equals(saved?.Trim(), "cast", StringComparison.OrdinalIgnoreCase);
+
     public static int AcTabFromElementId(uint id)
     {
         if (id == 0x100005C3) return 7;
