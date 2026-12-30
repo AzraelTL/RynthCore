@@ -1013,7 +1013,7 @@ internal sealed class RadarFace : IImGuiPanel
     internal static readonly (byte Kind, string Label)[] KindRowsOrder =
     {
         (RadarKind.Monster, "Monsters"), (RadarKind.Player, "Players"), (RadarKind.Killer, "Player killers"),
-        (RadarKind.Ally, "Allegiance"), (RadarKind.Fellow, "Fellows"),
+        (RadarKind.Ally, "Allegiance PKs"), (RadarKind.Fellow, "Fellows"),
         (RadarKind.Npc, "NPCs"), (RadarKind.Vendor, "Vendors"), (RadarKind.Pet, "Your pets"),
         (RadarKind.Corpse, "Corpses"), (RadarKind.OwnCorpse, "Your corpses"), (RadarKind.Lifestone, "Lifestones"),
         (RadarKind.Portal, "Portals"), (RadarKind.Door, "Doors"), (RadarKind.GroundItem, "Items on the ground"),

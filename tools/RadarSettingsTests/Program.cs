@@ -139,7 +139,7 @@ namespace RadarSettingsTests
             RadarSnapshot? pk = RadarSnapshot.Parse("{\"mapVersion\":1,\"markers\":[{\"kind\":4,\"pk\":true},{\"kind\":4,\"pk\":false},{\"kind\":4},{\"kind\":5,\"pk\":true}]}");
             Check(pk != null && string.Join(",", pk.Markers.Select(m => m.Kind)) == "12,4,4,5", "pk: only a player outside the fellowship turns into a player killer");
             RadarSnapshot? ally = RadarSnapshot.Parse("{\"mapVersion\":1,\"markers\":[{\"kind\":4,\"ally\":true},{\"kind\":4,\"pk\":true,\"ally\":true},{\"kind\":4,\"ally\":false},{\"kind\":5,\"ally\":true}]}");
-            Check(ally != null && string.Join(",", ally.Markers.Select(m => m.Kind)) == "13,13,4,5", "ally: a player outside the fellowship, player killer or not");
+            Check(ally != null && string.Join(",", ally.Markers.Select(m => m.Kind)) == "4,13,4,5", "ally: only a player killer of your allegiance; one who isn't a player killer stays a plain player");
 
             RadarSettingsStore.ShowMonsters = false;
             RadarSettingsStore.ShowPlayers = false;

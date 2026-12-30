@@ -40,7 +40,8 @@ internal sealed class RadarSnapshot
         RadarSnapshot? snap = JsonSerializer.Deserialize(json, RadarJsonContext.Default.RadarSnapshot);
         if (snap?.Markers != null)
             foreach (RadarMarker m in snap.Markers)
-                if (m.Kind == RadarKind.Player) m.Kind = m.Ally ? RadarKind.Ally : m.Pk ? RadarKind.Killer : m.Kind;
+                // Player killers split by side (allegiance or not); anyone who isn't one stays a plain player.
+                if (m.Kind == RadarKind.Player) m.Kind = !m.Pk ? RadarKind.Player : m.Ally ? RadarKind.Ally : RadarKind.Killer;
         return snap;
     }
 }
@@ -100,7 +101,7 @@ internal static class RadarKind
     public const byte Lifestone  = 10;
     public const byte GroundItem = 11;  // an item lying on the ground
     public const byte Killer     = 12;  // a player killer (PK or PK Lite) outside your fellowship; RynthAi sends a Player with "pk"
-    public const byte Ally       = 13;  // a member of your allegiance outside your fellowship, player killer or not; a Player with "ally"
+    public const byte Ally       = 13;  // a player killer of your own allegiance, outside your fellowship; a Player with "pk" and "ally"
     public const int Count = 14;
 
     /// <summary>A creature (has health, can be hovered for a health reading).</summary>
@@ -123,7 +124,7 @@ internal static class RadarKind
         Lifestone => "Lifestone",
         GroundItem => "Item",
         Killer => "Player killer",
-        Ally => "Allegiance member",
+        Ally => "Allegiance player killer",
         _ => "Object",
     };
 }
