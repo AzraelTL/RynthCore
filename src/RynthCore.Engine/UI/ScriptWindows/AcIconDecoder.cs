@@ -239,6 +239,45 @@ internal static class AcIconDecoder
         return new AcIconImage { Width = w, Height = h, Pixels = outPx };
     }
 
+    /// <summary>
+    /// A spell's picture as AC draws it (AcIconPlates.ForSpell): the orb, the spell's icon with its white texels
+    /// taking the <paramref name="rim"/> texture's (red for a debuff, black for the rest), the corner badge.
+    /// Null when the icon itself can't be decoded; a piece that can't be is left out.
+    /// </summary>
+    public static AcIconImage? ComposeSpell(AcDatFile dat, uint icon, uint background, uint rim, uint badge)
+    {
+        AcIconImage? baseImage = Decode(dat, icon);
+        if (baseImage == null) return null;
+        RepaintWhite(baseImage, rim != 0 ? RimImage(dat, rim) : null);
+        AcIconImage? under = background != 0 ? Decode(dat, background) : null;
+        AcIconImage? over = badge != 0 ? Decode(dat, badge) : null;
+        if (under == null && over == null) return baseImage;
+        int w = baseImage.Width, h = baseImage.Height;
+        var outPx = new byte[w * h * 4];
+        if (under != null) Over(outPx, w, h, under);
+        Over(outPx, w, h, baseImage);
+        if (over != null) Over(outPx, w, h, over);
+        return new AcIconImage { Width = w, Height = h, Pixels = outPx };
+    }
+
+    /// <summary>Every opaque white texel takes the texture's texel at the same place (AC replaces the colour white, wherever it is).</summary>
+    internal static void RepaintWhite(AcIconImage img, AcIconImage? rim)
+    {
+        if (rim == null || rim.Width <= 0 || rim.Height <= 0) return;
+        int w = img.Width, h = img.Height;
+        byte[] px = img.Pixels;
+        if (px.Length < w * h * 4) return;
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+            {
+                int o = (y * w + x) * 4;
+                if (px[o + 3] < 128 || px[o] < 250 || px[o + 1] < 250 || px[o + 2] < 250) continue;
+                int ro = ((y * rim.Height / h) * rim.Width + x * rim.Width / w) * 4;
+                if (ro + 2 >= rim.Pixels.Length) continue;
+                px[o] = rim.Pixels[ro]; px[o + 1] = rim.Pixels[ro + 1]; px[o + 2] = rim.Pixels[ro + 2];
+            }
+    }
+
     /// <summary>The outline colour retail paints over an icon's authored white band (measured in AcClientReborn's IconOutline).</summary>
     private const byte OutlineR = 0x30, OutlineG = 0x2D, OutlineB = 0x7B;
     // The outline of an item with effects (magical, an element...) is not one colour: retail lets the dat's

@@ -77,6 +77,8 @@ internal static class PortalSpellTable
         public readonly Dictionary<string, DebuffSpell> ByName = new(StringComparer.OrdinalIgnoreCase);
         /// <summary>Every spell's icon (0x06 texture id), for script windows' spell icons.</summary>
         public readonly Dictionary<uint, uint> IconById = new();
+        /// <summary>What a spell's icon is drawn with (2026-12-29): its flags and the scarab its formula starts with.</summary>
+        public readonly Dictionary<uint, (uint Flags, uint Scarab)> LookById = new();
         /// <summary>Every spell's name, for item tooltips (Inventory panel) and buff lists (Skills panel).</summary>
         public readonly Dictionary<uint, string> NameById = new();
         /// <summary>Beneficial enchantments' family (category), by spell id.</summary>
@@ -145,6 +147,40 @@ internal static class PortalSpellTable
         if (t != null && t.IconById.TryGetValue(spellId, out icon)) return true;
         icon = 0;
         return false;
+    }
+
+    /// <summary>
+    /// What AC draws a spell's icon with, once the table is loaded: the spell's flags (0x10 Reversed: a debuff's
+    /// red outline; 0x8 self and 0x2000 fellowship: the corner badge) and the scarab its formula starts with (the
+    /// orb behind the icon, by spell level). Any thread.
+    /// </summary>
+    public static bool TryGetLook(uint spellId, out uint flags, out uint scarab)
+    {
+        Table? t = _table;
+        if (t != null && t.LookById.TryGetValue(spellId, out var look)) { flags = look.Flags; scarab = look.Scarab; return true; }
+        flags = scarab = 0;
+        return false;
+    }
+
+    /// <summary>AC's string hash (the spell formulas are stored less a key made of the name's and the description's).</summary>
+    internal static uint FormulaHash(string text)
+    {
+        long result = 0;
+        foreach (char c in text)
+        {
+            result = (sbyte)(byte)c + (result << 4);
+            if ((result & 0xF0000000) != 0)
+                result = (result ^ ((result & 0xF0000000) >> 24)) & 0x0FFFFFFF;
+        }
+        return (uint)result;
+    }
+
+    /// <summary>A formula component as stored, made plain (ACE SpellBase.DecryptFormula): 198 is the highest component id.</summary>
+    internal static uint PlainComponent(uint stored, string name, string description)
+    {
+        uint key = unchecked(FormulaHash(name) % 0x12107680u + FormulaHash(description) % 0xBEADCF45u);
+        uint comp = unchecked(stored - key);
+        return comp > 198 ? comp & 0xFF : comp;
     }
 
     /// <summary>Any spell's name once the table is loaded. Any thread.</summary>
@@ -258,7 +294,7 @@ internal static class PortalSpellTable
         {
             uint id = r.U32();
             string name = r.ObfuscatedString();
-            r.ObfuscatedString();        // description
+            string description = r.ObfuscatedString();
             r.U32();                     // school
             uint icon = r.U32();
             uint category = r.U32();
@@ -279,8 +315,10 @@ internal static class PortalSpellTable
             {
                 r.Skip(8);
             }
-            r.Skip(8 * 4 + 12 + 8 + 4 + 12);   // components, effects, recovery, display order, target type, mana mod
+            uint firstComponent = r.U32();     // the formula's first component (its scarab), stored less a key
+            r.Skip(7 * 4 + 12 + 8 + 4 + 12);   // the other components, effects, recovery, display order, target type, mana mod
             if (!r.Ok) break;
+            t.LookById[id] = (flags, PlainComponent(firstComponent, name, description));
 
             if (icon != 0) t.IconById[id] = icon;
             if (name.Length > 0) t.NameById[id] = name;

@@ -59,6 +59,8 @@ internal static class ScriptIcons
 
     /// <summary>What one picture is made of: icon, underlay and overlay texture ids (0 = none).</summary>
     // Effects / ItemType (Object icons only) pick the plate the icon is drawn on when the server sent no underlay.
+    /// <summary>Set in a spell's Layers.Effects, beside its flags: the picture is a spell's (no real effect uses the bit).</summary>
+    private const uint SpellLayersMark = 0x80000000u;
     private readonly record struct Layers(uint Icon, uint Underlay, uint Overlay, uint Effects = 0, uint ItemType = 0);
 
     /// <summary>One asked-for (kind, id): the layers it resolved to.</summary>
@@ -456,7 +458,10 @@ internal static class ScriptIcons
         {
             PortalSpellTable.EnsureLoadQueued();
             bool ok = PortalSpellTable.TryGetIcon(r.Id, out uint icon) && icon != 0;
-            return new Result(Work.Resolve, key, ok ? new Layers(icon, 0, 0) : default, ok, null, r.Generation);
+            // The flags and the scarab ride in the item fields (a spell has neither): they pick the orb, the outline
+            // and the badge when it is decoded (AcIconPlates.ForSpell).
+            PortalSpellTable.TryGetLook(r.Id, out uint spellFlags, out uint scarab);
+            return new Result(Work.Resolve, key, ok ? new Layers(icon, 0, 0, spellFlags | SpellLayersMark, scarab) : default, ok, null, r.Generation);
         }
         return new Result(Work.Resolve, key, new Layers(AcIconDecoder.NormalizeIconId(r.Id), 0, 0), true, null, r.Generation);
     }
@@ -478,6 +483,12 @@ internal static class ScriptIcons
         }
         // An object's icon sits on its plate (the server's underlay, else the one its effects / type ask for).
         uint under = dat != null && r.Kind == ScriptIconKind.Object ? AcIconPlates.For(dat, r.Layers.Underlay, r.Layers.Effects, r.Layers.ItemType) : r.Layers.Underlay;
+        if (dat != null && r.Kind == ScriptIconKind.Spell && (r.Layers.Effects & SpellLayersMark) != 0)
+        {
+            AcIconPlates.ForSpell(dat, r.Layers.Effects & ~SpellLayersMark, r.Layers.ItemType, out uint back, out uint rim, out uint badge);
+            AcIconImage? spell = AcIconDecoder.ComposeSpell(dat, r.Layers.Icon, back, rim, badge);
+            return new Result(Work.Decode, key, r.Layers, spell != null, spell, r.Generation);
+        }
         AcIconImage? image = dat == null ? null : AcIconDecoder.Compose(dat, r.Layers.Icon, under, r.Layers.Overlay, dat != null && r.Kind == ScriptIconKind.Object ? AcIconPlates.RimFor(dat, r.Layers.Effects) : 0u);
         return new Result(Work.Decode, key, r.Layers, image != null, image, r.Generation);
     }

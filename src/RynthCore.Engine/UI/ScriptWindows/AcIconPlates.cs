@@ -59,6 +59,58 @@ internal static class AcIconPlates
         return _byEffect.TryGetValue(DefaultKey, out uint d) ? d : 0;
     }
 
+    // ── Spell icons (2026-12-29) ────────────────────────────────────────────────────────────────────────
+    // ClientMagicSystem::CompositeSpellIcon (0x005682F0) draws a spell's icon from four pieces: an orb for the
+    // scarab its formula starts with (the spell's level; mapper 0x2500000A UISpellBackgrounds), the spell's
+    // icon over it, the icon's white texels repainted from a texture (mapper 0x2500000B UISpellOverlays: key 1
+    // "Reversed", a red glow, for a spell with the Reversed flag 0x10 - the debuffs - and key 2 "NonReversed",
+    // black, for the rest), and a corner badge for a fellowship spell (flag 0x2000, key 4) or else a spell cast
+    // on yourself (flag 0x8, key 3). The same picture serves a buff and its debuff, so without the repaint
+    // Armor and Imperil look alike.
+    public const uint SpellBackgrounds = 0x2500000Au, SpellOverlays = 0x2500000Bu;
+    public const uint SpellReversed = 0x10, SpellSelf = 0x8, SpellFellowship = 0x2000;
+    private static Dictionary<uint, uint>? _spellBack, _spellOver;
+    private static bool _spellLoaded;
+
+    /// <summary>The background table's key for a formula's first component: the scarabs in the table's order; 0 for anything else.</summary>
+    internal static uint ScarabKey(uint component) => component switch
+    {
+        >= 1 and <= 6 => component,   // lead, iron, copper, silver, gold, pyreal
+        110 => 7,                     // diamond
+        112 => 8,                     // platinum
+        192 => 9,                     // dark
+        193 => 10,                    // mana
+        _ => 0,
+    };
+
+    /// <summary>The three textures a spell's icon is drawn with (0 = none): the orb behind, what its white texels take, the corner badge.</summary>
+    public static void ForSpell(AcDatFile dat, uint flags, uint scarab, out uint background, out uint rim, out uint badge)
+    {
+        if (!_spellLoaded)
+        {
+            _spellLoaded = true;
+            _spellBack = ReadMapper(dat.Read(SpellBackgrounds, 64 * 1024));
+            _spellOver = ReadMapper(dat.Read(SpellOverlays, 64 * 1024));
+        }
+        SpellLayers(flags, scarab, _spellBack, _spellOver, out background, out rim, out badge);
+    }
+
+    /// <summary>The choice itself, apart from the dat (testable).</summary>
+    internal static void SpellLayers(uint flags, uint scarab, Dictionary<uint, uint>? backs, Dictionary<uint, uint>? overs,
+        out uint background, out uint rim, out uint badge)
+    {
+        background = rim = badge = 0;
+        if (backs != null)
+        {
+            uint key = ScarabKey(scarab);
+            if (key == 0 || !backs.TryGetValue(key, out background)) backs.TryGetValue(DefaultKey, out background);
+        }
+        if (overs == null) return;
+        overs.TryGetValue((flags & SpellReversed) != 0 ? 1u : 2u, out rim);
+        if ((flags & SpellFellowship) != 0) overs.TryGetValue(4, out badge);
+        else if ((flags & SpellSelf) != 0) overs.TryGetValue(3, out badge);
+    }
+
     /// <summary>The lookup order, apart from the dat (testable).</summary>
     internal static uint PlateFor(uint underlay, uint uiEffects, uint itemType,
         Dictionary<uint, uint>? effects, Dictionary<uint, uint>? types)
