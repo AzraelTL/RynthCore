@@ -108,6 +108,13 @@ internal static unsafe class RetailSpellbarHooks
     // SpellCastSubMenu::SetSelected(spell id) (0x004C66F0) is what AC's own keys select with.
     private const int SubMenuOffset = 0x628, SubMenuStride = 0x1C, SubMenuSelectedOffset = 0x0C, SubMenuEndowmentOffset = 0x18;
     private const int SetSelectedFallbackVa = 0x004C66F0;
+    // The wand's own spell (AC's "endowment" icon, left of the first spell): gmSpellcastingUI + 0x620 the wielded
+    // caster's id and + 0x624 its spell, both 0 without one (UpdateEndowmentIcon 0x004C6D10 keeps them). AC's
+    // "first spell" key selects that slot while there is one (RecvNotice_FirstSpellSelection 0x004C8390: the
+    // sub menu's + 0x18 set, no spell selected), and its cast key then uses the wand.
+    private const int WandIdOffset = 0x620, WandSpellOffset = 0x624;
+    /// <summary>What <see cref="RequestSelect"/> takes for the wand's own slot.</summary>
+    public const uint WandSlot = uint.MaxValue;
     private static readonly byte?[] SetSelectedPattern =
     [
         0x56, 0x8B, 0xF1, 0x8B, 0x46, 0x04,
@@ -356,6 +363,27 @@ internal static unsafe class RetailSpellbarHooks
     private static volatile uint _acSelected;
     /// <summary>The spell AC's bar has selected in its open tab (its "cast the current spell" key casts it), or 0.</summary>
     public static uint AcSelectedSpell => _acSelected;
+    // The wielded caster with a spell of its own, and that spell (0 none); whether its slot is the one selected.
+    private static volatile uint _acWandId, _acWandSpell;
+    private static volatile bool _acWandSelected;
+    /// <summary>The wielded wand that has a spell of its own (AC's bar shows it left of the first spell), or 0.</summary>
+    public static uint AcWandId => _acWandId;
+    /// <summary>That wand's spell, or 0.</summary>
+    public static uint AcWandSpell => _acWandSpell;
+    /// <summary>The wand's slot is the one selected in AC's open tab (its cast key uses the wand).</summary>
+    public static bool AcWandSelected => _acWandSelected;
+
+    private static void ReadWand(IntPtr spellUi, int tab, out uint id, out uint spell, out bool selected)
+    {
+        id = spell = 0; selected = false;
+        if (!ClientObjectHooks.IsReadableSpan(spellUi, WandSpellOffset + 4)) return;
+        id = unchecked((uint)Marshal.ReadInt32(spellUi, WandIdOffset));
+        spell = unchecked((uint)Marshal.ReadInt32(spellUi, WandSpellOffset));
+        if (id == 0 || spell == 0) { id = spell = 0; return; }
+        IntPtr menu = SubMenu(spellUi, tab);
+        selected = menu != IntPtr.Zero && ClientObjectHooks.IsReadableSpan(menu, SubMenuStride) && Marshal.ReadByte(menu, SubMenuEndowmentOffset) != 0;
+    }
+
     /// <summary>The Rynth spell bar can select a spell in AC's bar (the routine was found).</summary>
     public static bool CanSelect => _setSelected != IntPtr.Zero;
 
@@ -393,6 +421,8 @@ internal static unsafe class RetailSpellbarHooks
                 if (tab < 0) break;
                 SelectInAc(w.Spellcasting, tab, spell);
                 _acSelected = ReadAcSelected(w.Spellcasting, tab);
+                ReadWand(w.Spellcasting, tab, out uint wid, out uint wsp, out bool wsel);
+                _acWandId = wid; _acWandSpell = wsp; _acWandSelected = wsel;
                 _selectSpell = 0;
                 return;
             }
@@ -422,6 +452,13 @@ internal static unsafe class RetailSpellbarHooks
         if (list == IntPtr.Zero || !ClientObjectHooks.IsReadableSpan(list, 0x614)) return;
         try
         {
+            // The wand's slot, as AC's own first-spell key picks it: the flag, then no spell selected.
+            if (spell == WandSlot)
+            {
+                if (unchecked((uint)Marshal.ReadInt32(spellUi, WandIdOffset)) == 0) return;
+                Marshal.WriteByte(menu, SubMenuEndowmentOffset, 1);
+                spell = 0;
+            }
             ((delegate* unmanaged[Thiscall]<IntPtr, uint, void>)_setSelected)(menu, spell);
             if (_updateEndowment != IntPtr.Zero) ((delegate* unmanaged[Thiscall]<IntPtr, void>)_updateEndowment)(spellUi);
             if (_updateCastTooltip != IntPtr.Zero) ((delegate* unmanaged[Thiscall]<IntPtr, void>)_updateCastTooltip)(spellUi);
@@ -512,7 +549,8 @@ internal static unsafe class RetailSpellbarHooks
         }
 
         int tab = -1;
-        uint selected = 0;
+        uint selected = 0, wandId = 0, wandSpell = 0;
+        bool wandSelected = false;
         for (int i = 0; i < Windows.Length; i++)
         {
             ref Window w = ref Windows[i];
@@ -544,6 +582,7 @@ internal static unsafe class RetailSpellbarHooks
                     uint pick = _selectSpell;
                     if (pick != 0 && _requestTab < 0) { SelectInAc(w.Spellcasting, tab, pick); _selectSpell = 0; }
                     selected = ReadAcSelected(w.Spellcasting, tab);
+                    ReadWand(w.Spellcasting, tab, out wandId, out wandSpell, out wandSelected);
                 }
             }
 
@@ -575,6 +614,7 @@ internal static unsafe class RetailSpellbarHooks
         }
         _acTab = tab;
         _acSelected = selected;
+        _acWandId = wandId; _acWandSpell = wandSpell; _acWandSelected = wandSelected;
     }
 
     /// <summary>

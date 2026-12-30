@@ -226,9 +226,16 @@ internal sealed class SpellBarFace : IImGuiPanel
         bool sameTab = RetailSpellbarHooks.AcOpenTab == _tab;
         bool selects = _clickSelects && RetailSpellbarHooks.CanSelect && sameTab;
         uint marked = sameTab ? RetailSpellbarHooks.AcSelectedSpell : 0;
-        for (int i = 0; i < spells.Length; i++)
+        // 2026-12-29: the wand's own spell first, as AC's bar shows it left of the first spell: AC's "first spell"
+        // key selects that slot while a wand with a spell of its own is wielded, and nothing showed it here.
+        uint wandSpell = sameTab ? RetailSpellbarHooks.AcWandSpell : 0;
+        uint wandId = wandSpell != 0 ? RetailSpellbarHooks.AcWandId : 0;
+        bool wandMarked = wandId != 0 && RetailSpellbarHooks.AcWandSelected;
+        int lead = wandId != 0 ? 1 : 0;
+        for (int i = 0; i < spells.Length + lead; i++)
         {
-            uint spell = spells[i];
+            bool wand = i < lead;
+            uint spell = wand ? wandSpell : spells[i - lead];
             var p = new Vector2(start.X + (i % cols) * (cell + gap), start.Y + (i / cols) * (cell + gap));
             ImGuiNET.ImGui.SetCursorScreenPos(p);
             ImGuiNET.ImGui.PushID(i);
@@ -240,6 +247,7 @@ internal sealed class SpellBarFace : IImGuiPanel
             if (hot)
             {
                 string name = PortalSpellTable.TryGetName(spell, out string n) ? n : $"Spell {spell}";
+                if (wand) name = "Your wand's own spell: " + name;
                 SafeImGui.SetItemTooltip(name + (selects
                     ? "\nClick to select it (AC's cast key then casts it); double-click to cast.\nRight-click for the click setting."
                     : "\nClick to cast: on you for a spell cast on yourself, else on your selected target.\nRight-click for the click setting."));
@@ -253,19 +261,27 @@ internal sealed class SpellBarFace : IImGuiPanel
             uint border = justCast ? Teal : hot ? Lighten(BtnBord) : BtnBord;
             dl.AddRect(p, p + new Vector2(cell, cell), border, 3, ImDrawFlags.None, justCast || hot ? 2f : 1f);
             // AC's own mark: a square round the spell its bar has selected in this tab (its cast key casts it).
-            if (marked != 0 && spell == marked)
+            if (wand)   // a gold corner: it is the wand's, not one of the tab's spells
+                dl.AddTriangleFilled(p, p + new Vector2(cell * 0.38f, 0), p + new Vector2(0, cell * 0.38f), Amber);
+            if (wand ? wandMarked : !wandMarked && marked != 0 && spell == marked)
             {
                 dl.AddRect(p - new Vector2(1, 1), p + new Vector2(cell + 1, cell + 1), 0xFF000000u, 0, ImDrawFlags.None, 3.5f);
                 dl.AddRect(p - new Vector2(1, 1), p + new Vector2(cell + 1, cell + 1), 0xFFFFFFFFu, 0, ImDrawFlags.None, 2f);
             }
-            if (selects)
+            if (wand)
+            {
+                // Using the wand casts its spell, as AC's cast key does with this slot selected.
+                if (selects && !twice) { if (click) RetailSpellbarHooks.SelectNowOrRequest(RetailSpellbarHooks.WandSlot); }
+                else if (twice || click) AcMainThreadQueue.EnqueueUseObject(wandId);
+            }
+            else if (selects)
             {
                 if (twice) Cast(spell, now);
                 else if (click) RetailSpellbarHooks.SelectNowOrRequest(spell);
             }
             else if (click) Cast(spell, now);
         }
-        int rows = SpellBarModel.Rows(spells.Length, cols);
+        int rows = SpellBarModel.Rows(spells.Length + lead, cols);
         ImGuiNET.ImGui.SetCursorScreenPos(start);
         ImGuiNET.ImGui.Dummy(new Vector2(cols * (cell + gap) - gap, Math.Max(0, rows * (cell + gap) - gap)));
     }
