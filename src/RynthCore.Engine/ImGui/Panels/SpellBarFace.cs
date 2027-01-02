@@ -229,6 +229,56 @@ internal sealed class SpellBarFace : IImGuiPanel
 
     // ── The icons ────────────────────────────────────────────────────────
 
+    // Dragging a spell to another place in its tab (2027-01-01): the place it was picked up from (-1: no drag),
+    // its spell, and the tab it belongs to. RetailSpellbarHooks.MoveNow does the move with AC's own routines.
+    private int _dragFrom = -1, _dragTab = -1;
+    private uint _dragSpell;
+
+    /// <summary>
+    /// A drag in progress: the spell's icon under the pointer, a line where it would go, and on letting go the
+    /// move itself. Dropped outside the icons, or on its own place, nothing changes.
+    /// </summary>
+    private void DrawDrag(uint[] spells, int lead, int cols, float cell, float gap, Vector2 start, ImDrawListPtr dl, long now)
+    {
+        if (_dragFrom < 0) return;
+        if (_dragTab != _tab || _dragFrom >= spells.Length || spells[_dragFrom] != _dragSpell) { _dragFrom = -1; return; }   // the tab changed under it
+        Vector2 m = ImGuiNET.ImGui.GetMousePos();
+        // The place under the pointer: the cell whose square holds it, among the tab's own spells.
+        int target = -1;
+        float pitch = cell + gap;
+        int col = (int)MathF.Floor((m.X - start.X) / pitch), row = (int)MathF.Floor((m.Y - start.Y) / pitch);
+        if (m.X >= start.X && m.Y >= start.Y && col >= 0 && col < cols && row >= 0)
+        {
+            int slot = row * cols + col - lead;
+            if (slot >= 0 && slot < spells.Length) target = slot;
+            else if (slot >= spells.Length && row * cols + col < SpellBarModel.Rows(spells.Length + lead, cols) * cols) target = spells.Length - 1;
+        }
+        if (target >= 0 && target != _dragFrom)
+        {
+            // The line on the side the spell will land: before the target when moving left, after it when moving right.
+            int at = target + lead;
+            var p = new Vector2(start.X + (at % cols) * pitch, start.Y + (at / cols) * pitch);
+            float x = target > _dragFrom ? p.X + cell + gap * 0.5f : p.X - gap * 0.5f;
+            dl.AddLine(new Vector2(x, p.Y - 1), new Vector2(x, p.Y + cell + 1), Teal, 2.5f);
+        }
+        var fg = ImGuiNET.ImGui.GetForegroundDrawList();
+        var g = m - new Vector2(cell * 0.5f, cell * 0.5f);
+        if (ScriptIcons.TryGet(ScriptIconKind.Spell, _dragSpell, out IntPtr tex))
+            fg.AddImage(tex, g, g + new Vector2(cell, cell), Vector2.Zero, Vector2.One, 0xD0FFFFFFu);
+        fg.AddRect(g, g + new Vector2(cell, cell), Teal, 3, ImDrawFlags.None, 2f);
+
+        if (ImGuiNET.ImGui.IsMouseDown(ImGuiMouseButton.Left)) return;
+        uint spell = _dragSpell; int from = _dragFrom;
+        _dragFrom = -1;
+        if (target < 0 || target == from) return;
+        if (!RetailSpellbarHooks.MoveNow(_tab, spell, target, out string why))
+        {
+            _message = "Couldn't move it: " + why;
+            _messageColor = Amber;
+            _messageUntilMs = now + 3000;
+        }
+    }
+
     private void DrawIcons(uint[] spells, float k, bool busy, long now)
     {
         float cell = 28 * k, gap = 3 * k;
@@ -254,17 +304,25 @@ internal sealed class SpellBarFace : IImGuiPanel
             ImGuiNET.ImGui.SetCursorScreenPos(p);
             ImGuiNET.ImGui.PushID(i);
             bool click = ImGuiNET.ImGui.InvisibleButton("##spell", new Vector2(cell, cell));
-            bool hot = ImGuiNET.ImGui.IsItemHovered();
-            bool twice = hot && ImGuiNET.ImGui.IsMouseDoubleClicked(ImGuiMouseButton.Left);
+            // Held and pulled more than a few pixels: a drag starts (one of the tab's spells, never the wand's own).
+            if (!wand && _dragFrom < 0 && RetailSpellbarHooks.CanMove && ImGuiNET.ImGui.IsItemActive()
+                && ImGuiNET.ImGui.IsMouseDragging(ImGuiMouseButton.Left, 5f * k))
+            {
+                _dragFrom = i - lead; _dragSpell = spell; _dragTab = _tab;
+            }
+            if (_dragFrom >= 0) click = false;   // letting go ends the drag; it is not a click
+            bool hot = ImGuiNET.ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
+            bool twice = hot && _dragFrom < 0 && ImGuiNET.ImGui.IsMouseDoubleClicked(ImGuiMouseButton.Left);
             ClickMenu();
             ImGuiNET.ImGui.PopID();
-            if (hot)
+            if (hot && _dragFrom < 0)
             {
                 string name = PortalSpellTable.TryGetName(spell, out string n) ? n : $"Spell {spell}";
                 if (wand) name = "Your wand's own spell: " + name;
                 SafeImGui.SetItemTooltip(name + (selects
                     ? "\nClick to select it (AC's cast key then casts it); double-click to cast.\nRight-click for the click setting."
-                    : "\nClick to cast: on you for a spell cast on yourself, else on your selected target.\nRight-click for the click setting."));
+                    : "\nClick to cast: on you for a spell cast on yourself, else on your selected target.\nRight-click for the click setting.")
+                    + (!wand && RetailSpellbarHooks.CanMove ? "\nDrag it to move it within this tab." : ""));
             }
 
             if (ScriptIcons.TryGet(ScriptIconKind.Spell, spell, out IntPtr tex))
@@ -296,6 +354,7 @@ internal sealed class SpellBarFace : IImGuiPanel
             }
             else if (click) Cast(spell, now);
         }
+        DrawDrag(spells, lead, cols, cell, gap, start, dl, now);
         int rows = SpellBarModel.Rows(spells.Length + lead, cols);
         ImGuiNET.ImGui.SetCursorScreenPos(start);
         ImGuiNET.ImGui.Dummy(new Vector2(cols * (cell + gap) - gap, Math.Max(0, rows * (cell + gap) - gap)));

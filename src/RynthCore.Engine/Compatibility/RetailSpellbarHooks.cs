@@ -124,6 +124,101 @@ internal static unsafe class RetailSpellbarHooks
     ];
     private static IntPtr _setSelected;
 
+    // Moving a spell within a tab (2027-01-01: dragging on the Rynth spell bar), with AC's own routines on the
+    // tab's SpellCastSubMenu, exactly what AC's bar runs when a spell is dragged on it:
+    //   SpellCastSubMenu::RemoveFavorite(spell)        0x004C7000, ret 4: PlayerModule::RemoveSpellFavorite(spell, tab)
+    //                                                  (0x005D5A60) and the server (Event_RemoveSpellFavorite 0x006A26B0)
+    //   SpellCastSubMenu::AddFavorite(spell, index)    0x004C70B0, ret 8: PlayerModule::AddSpellFavorite(spell, index,
+    //                                                  tab) (0x005D5460) and the server (Event_AddSpellFavorite 0x006A1D90)
+    //   SpellCastSubMenu::UpdateFromPlayerModule()     0x004C7160: the tab's icons again from the list
+    // The first two share their opening; each pattern carries its own tail (the pushes before the PlayerModule call).
+    private const int RemoveFavoriteFallbackVa = 0x004C7000, AddFavoriteFallbackVa = 0x004C70B0, UpdateFromModuleFallbackVa = 0x004C7160;
+    private static readonly byte?[] FavoriteOpening =
+    [
+        0x83, 0xEC, 0x14, 0x53, 0x55, 0x56, 0x57, 0x8D, 0x44, 0x24, 0x10, 0x50, 0x8B, 0xD9, 0x8D, 0x4C, 0x24, 0x18, 0x68,
+        null, null, null, null, 0x33
+    ];
+    private static readonly byte?[] RemoveFavoriteTail =
+    [
+        0x8B, 0x74, 0x24, 0x1C, 0x3B, 0xF7, 0x74, 0x29, 0x3B, 0xEF, 0x7C, 0x1E, 0x8B, 0x4B, 0x14, 0x8B, 0x7C, 0x24, 0x28,
+        0x51, 0x57, 0x8D, 0x4E, 0x04
+    ];
+    private static readonly byte?[] AddFavoriteTail =
+    [
+        0x8B, 0x74, 0x24, 0x1C, 0x3B, 0xF7, 0x74, 0x2F, 0x3B, 0xEF, 0x7C, 0x24, 0x8B, 0x4B, 0x14, 0x8B, 0x7C, 0x24, 0x2C,
+        0x8B, 0x6C, 0x24, 0x28, 0x51, 0x57, 0x55, 0x8D, 0x4E, 0x04
+    ];
+    private static readonly byte?[] UpdateFromModulePattern =
+    [
+        0x81, 0xEC, 0x48, 0x01, 0x00, 0x00, 0x53, 0x55, 0x8B, 0xD9, 0x8B, 0x4B, 0x04, 0x56, 0x33, 0xED, 0x57,
+        0x89, 0x5C, 0x24, 0x18, 0x89, 0x6B, 0x10
+    ];
+    private const int FavoriteTailOffset = 0x6A;
+    private static IntPtr _removeFavorite, _addFavorite, _updateFromModule;
+
+    /// <summary>The opening, a gap of any bytes, then the tail at <see cref="FavoriteTailOffset"/>.</summary>
+    private static byte?[] FavoritePattern(byte?[] tail)
+    {
+        var p = new byte?[FavoriteTailOffset + tail.Length];
+        Array.Copy(FavoriteOpening, p, FavoriteOpening.Length);
+        Array.Copy(tail, 0, p, FavoriteTailOffset, tail.Length);
+        return p;
+    }
+
+    /// <summary>The three routines were found: a spell can be moved within its tab.</summary>
+    public static bool CanMove => _removeFavorite != IntPtr.Zero && _addFavorite != IntPtr.Zero && _updateFromModule != IntPtr.Zero;
+
+    /// <summary>
+    /// Moves <paramref name="spell"/> to place <paramref name="toIndex"/> (0-based) of <paramref name="tab"/>, as
+    /// dragging it on AC's own bar does: AC's lists, the server and AC's bar all change. AC's main thread, in the
+    /// world, with AC's spell bar found; false (and nothing done) otherwise. <paramref name="why"/> says why not.
+    /// </summary>
+    public static bool MoveNow(int tab, uint spell, int toIndex, out string why)
+    {
+        why = "";
+        if (!CanMove) { why = "this client's spell bar routines weren't found"; return false; }
+        if (spell == 0 || tab < 0 || tab >= SpellBarModel.TabCount) { why = "no such spell or tab"; return false; }
+        if (!_ready || _logoffInProgress || !MainThreadGuard.IsOnMainThread()) { why = "AC's spell bar isn't ready"; return false; }
+        uint[]? now = AcSpellFavorites.Tabs is { } tabs && tab < tabs.Length ? tabs[tab] : null;
+        int from = now == null ? -1 : Array.IndexOf(now, spell);
+        if (from < 0) { why = "that spell isn't on this tab"; return false; }
+        toIndex = Math.Clamp(toIndex, 0, now!.Length - 1);
+        if (toIndex == from) return true;
+        for (int i = 0; i < Windows.Length; i++)
+        {
+            ref Window w = ref Windows[i];
+            if (w.Instance == IntPtr.Zero || w.Spellcasting == IntPtr.Zero || !StillAlive(w)) continue;
+            IntPtr menu = SubMenu(w.Spellcasting, tab);
+            if (menu == IntPtr.Zero || !ClientObjectHooks.IsReadableSpan(menu, SubMenuStride)) break;
+            IntPtr list = Marshal.ReadIntPtr(menu, 4);
+            if (list == IntPtr.Zero || !ClientObjectHooks.IsReadableSpan(list, 0x614)) break;
+            // The sub menu knows its own tab (+0x14): the one AC's routines will change. It must be ours.
+            if (Marshal.ReadInt32(menu, 0x14) != tab) { why = "AC's spell bar tabs aren't where expected"; return false; }
+            uint selected = unchecked((uint)Marshal.ReadInt32(menu, SubMenuSelectedOffset));
+            byte wandFlag = Marshal.ReadByte(menu, SubMenuEndowmentOffset);
+            try
+            {
+                ((delegate* unmanaged[Thiscall]<IntPtr, uint, void>)_removeFavorite)(menu, spell);
+                ((delegate* unmanaged[Thiscall]<IntPtr, uint, int, void>)_addFavorite)(menu, spell, toIndex);
+                ((delegate* unmanaged[Thiscall]<IntPtr, void>)_updateFromModule)(menu);
+                // The selection as it was (the icons were rebuilt): the same spell, or the wand's slot.
+                if (_setSelected != IntPtr.Zero && wandFlag == 0 && selected != 0)
+                    ((delegate* unmanaged[Thiscall]<IntPtr, uint, void>)_setSelected)(menu, selected);
+                RynthLog.Compat($"RetailSpellbarHooks: spell {spell} moved from place {from + 1} to {toIndex + 1} on tab {tab + 1}.");
+            }
+            catch (Exception ex)
+            {
+                RynthLog.Compat($"RetailSpellbarHooks: moving spell {spell} on tab {tab + 1} threw {ex.GetType().Name}: {ex.Message}");
+                why = "AC's spell bar refused it";
+                return false;
+            }
+            AcSpellFavorites.ReadNow();
+            return true;
+        }
+        why = "AC's spell bar wasn't found";
+        return false;
+    }
+
     private const int CombatPanelWindowType = 0x10000054, SpellcastingType = 0x10000015;
     private const int TableOffset = 0x5FC, CountOffset = 0x604, CurrentOffset = 0x608, Stride = 12, MaxPanels = 64;
     private const int RegionFlagsOffset = 0xA4, RegionVisibleBit = 0x2;
@@ -336,6 +431,9 @@ internal static unsafe class RetailSpellbarHooks
         _updateEndowment = ResolveOptional(text, "gmSpellcastingUI::UpdateEndowmentIcon", EndowmentPattern, EndowmentFallbackVa);
         _updateCastTooltip = ResolveOptional(text, "gmSpellcastingUI::UpdateCastButtonTooltip", CastTooltipPattern, CastTooltipFallbackVa);
         _setSelected = ResolveOptional(text, "SpellCastSubMenu::SetSelected", SetSelectedPattern, SetSelectedFallbackVa);
+        _removeFavorite = ResolveOptional(text, "SpellCastSubMenu::RemoveFavorite", FavoritePattern(RemoveFavoriteTail), RemoveFavoriteFallbackVa);
+        _addFavorite = ResolveOptional(text, "SpellCastSubMenu::AddFavorite", FavoritePattern(AddFavoriteTail), AddFavoriteFallbackVa);
+        _updateFromModule = ResolveOptional(text, "SpellCastSubMenu::UpdateFromPlayerModule", UpdateFromModulePattern, UpdateFromModuleFallbackVa);
         _ready = true;
         _status = $"ready (SetVisible @ 0x{r.Address.ToInt32():X8}).";
         RynthLog.Compat($"RetailSpellbarHooks: {_status} Hide retail spell bar={_hide}.");
